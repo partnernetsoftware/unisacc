@@ -41,6 +41,19 @@ static int run(char **v, const char *cwd, char *const *env) {
     return rc;
 }
 static int has(const char *s) { return strstr(out, s) != 0; }
+static int worktree_keys(const char *pin) {
+    sy_dir_t d;
+    if (sy_dir_open(&d, pin)) return -1;
+    int count = 0, rc;
+    while ((rc = sy_dir_next(&d)) == 1) {
+        char bin[760];
+        if (strncmp(d.name, "wc-", 3)) continue;
+        if (cx_fmt(bin, sizeof bin, "%s/%s/devsvc", pin, d.name)) { rc = -1; break; }
+        if (sy_is_reg(bin) == 1) count++;
+    }
+    sy_dir_close(&d);
+    return rc ? -1 : count;
+}
 /* std and ext packages are materialized, not tracked: a git clone or archive of the repo has none, so
    every fixture tree gets them from its own tools/std-bootstrap.sh before anything compiles in it. */
 static int boot(const char *dir, const char *product) {
@@ -405,7 +418,7 @@ static int group(int g) {
         ck(rc == 2 && has("pinned-core-unavailable") && !has("unexpected-worktree-core"), "unborn-head-refuses-implicit-worktree-core");
         env[2] = missing;
         rc = run(v, fx, env);
-        ck(rc == 2 && !has("unexpected-worktree-core"), "unusable-git-refuses-implicit-worktree-core");
+        ck(rc == 2 && has("pinned-core-unavailable") && !has("unexpected-worktree-core"), "unusable-git-refuses-implicit-worktree-core");
     }
     if (g == 'f') {
         char path[640];
@@ -422,10 +435,41 @@ static int group(int g) {
         char *explicit_dev[] = {"sh", rel_product, "tools/devsvc.cx", "--", "--dev", "status", 0};
         rc = run(normal, fx, envv);
         ck(rc == 0 && has("fixture-committed-core") && !has("fixture-working-core"), "dirty-core-does-not-affect-normal-window");
+        int k0 = worktree_keys(pin);
+        char second[660], copy[1700]; F(second, sizeof second, "%s-c2", fx);
+        F(copy, sizeof copy, "mkdir '%s' && cp -a cx ext tools cxroot.tsv unisacc.com '%s/'", second, second);
+        char *copyv[] = {"sh", "-c", copy, 0};
+        if (k0 < 0 || ovf || run(copyv, fx, 0)) return 2;
         rc = run(explicit_dev, fx, envv);
         ck(rc == 0 && has("fixture-working-core") && !has("fixture-committed-core"), "dev-opt-in-runs-working-core");
+        int k1 = worktree_keys(pin);
+        ck(k1 == k0 + 1, "explicit-dev-caches-by-content");
+        char *warm[] = {"sh", rel_product, "tools/devsvc.cx", "--", 0};
+        (void)run(warm, second, envv);
+        long start = sy_now_ms();
+        rc = run(explicit_dev, second, envv);
+        long second_ms = sy_now_ms() - start;
+        ck(rc == 0 && has("fixture-working-core") && second_ms < 3000 && worktree_keys(pin) == k1,
+           "explicit-dev-second-root-hits-under-3s");
+        printf("NOTE\texplicit-dev-second-root-ms\t%ld\n", second_ms);
         rc = run(normal, fx, envv);
         ck(rc == 0 && has("fixture-committed-core") && !has("fixture-working-core"), "developer-opt-in-does-not-affect-next-normal-window");
+        const char *changed = "int main(void) { puts(\"fixture-changed-core\"); return 0; }\n";
+        if (sy_write_atomic(path, changed, strlen(changed), 0644)) return 2;
+        rc = run(explicit_dev, fx, envv);
+        int k2 = worktree_keys(pin);
+        ck(rc == 0 && has("fixture-changed-core") && k2 == k1 + 1, "explicit-dev-source-change-rebuilds");
+        char *touch_map[] = {"sh", "-c", "printf '\\n# fixture key change\\n' >> cxroot.tsv", 0};
+        if (run(touch_map, fx, 0)) return 2;
+        rc = run(explicit_dev, fx, envv);
+        int k3 = worktree_keys(pin);
+        ck(rc == 0 && has("fixture-changed-core") && k3 == k2 + 1, "explicit-dev-cxroot-change-rebuilds");
+        F(path, sizeof path, "%s/tools/cxlib/flowexec.cx", fx);
+        if (ovf || sy_chmod(path, 0)) return 2;
+        rc = run(explicit_dev, fx, envv);
+        int k4 = worktree_keys(pin);
+        if (sy_chmod(path, 0644)) return 2;
+        ck(rc == 0 && has("fixture-changed-core") && k4 == k3, "explicit-dev-unreadable-file-refuses-key");
     }
     if (g == 'b') {
     /* (3) 夹具工作副本的核心改成语法错,普通调用仍成功 */
