@@ -3,6 +3,8 @@
 #pragma cx use cxlib.ckrun
 #pragma cx use sysx.process
 #pragma cx use cxlib.projectroot
+#pragma cx use cxlib.repoidentity
+#pragma cx use mem.heap
 #pragma cx use sys.fs
 #pragma cx use sys.io
 #pragma cx use sys.posix
@@ -35,6 +37,50 @@ static int fixture_run(const char *cwd, char **av, np_result *r) {
 static int verdict(int ok, const char *name, const np_result *r) {
     if (!ok) sy_eprintf("%s: rc=%d stdout=%s\nstderr=%s\n", name, r->rc, r->out ? r->out : "", r->err ? r->err : "");
     return ckk_ok(ok, name);
+}
+
+static int copy_input(const char *src, const char *dst, const char *rel) {
+    char from[4600], to[4600];
+    size_t n = 0;
+    if (cx_fmt(from, sizeof from, "%s/%s", src, rel) ||
+        cx_fmt(to, sizeof to, "%s/%s", dst, rel)) return 1;
+    char *body = cx_read(from, &n);
+    if (!body) return 1;
+    int rc = cx_write(to, body, n);
+    mm_free(body);
+    return rc;
+}
+
+static int repo_identity(const char *src, const char *parent, const char *project, char *launcher) {
+    char checker[4600], why[512];
+    const char *workflow = ".github/workflows/probe.yml";
+    char *av[] = {"sh", launcher, checker, "--", "--cached", 0};
+    char *stage[] = {"add", "--", ".github/workflows/host-only.yml",
+                     "unisacc/.github/workflows/probe.yml", "unisacc/release/evidence/receipt.tsv", 0};
+    char *stage_workflow[] = {"add", "--", "unisacc/.github/workflows/probe.yml", 0};
+    np_result r = {0};
+    if (cx_fmt(checker, sizeof checker, "%s/tools/check-repo-identity.cx", src) ||
+        mkdir_under(parent, ".github") || mkdir_under(parent, ".github/workflows") ||
+        mkdir_under(project, ".github") || mkdir_under(project, ".github/workflows") ||
+        mkdir_under(project, "tools") || mkdir_under(project, "release") || mkdir_under(project, "release/evidence") ||
+        copy_input(src, project, "build/repo-identity.tsv") ||
+        copy_input(src, project, "build/repo-identity-scope.tsv") ||
+        copy_input(src, project, "tools/repo-identity.sh") ||
+        put(parent, ".github/workflows/host-only.yml", ri_slug()) ||
+        put(project, "release/evidence/receipt.tsv", ri_legacy_asset_slug()) ||
+        put(project, workflow, "name: fixture\n") ||
+        pr_git(parent, stage, why, sizeof why, 10)) return !ckk_ok(0, "repo-identity-prefix-fixture");
+    int rc = fixture_run(project, av, &r);
+    int fail = !verdict(!rc && r.out && strstr(r.out, "CHECK_REPO_IDENTITY"), "repo-identity-ignores-parent-and-historical-receipt", &r);
+    np_free(&r);
+    if (put(project, workflow, ri_slug()) ||
+        pr_git(parent, stage_workflow, why, sizeof why, 10)) return !ckk_ok(0, "repo-identity-stage-active-workflow");
+    rc = fixture_run(project, av, &r);
+    fail |= !verdict(rc == 1 && r.err && strstr(r.err, ".github/workflows/probe.yml:") &&
+                     strstr(r.err, "REPO_IDENTITY\tHARDCODED") && !strstr(r.err, "host-only.yml") &&
+                     !strstr(r.err, "receipt.tsv"), "repo-identity-refuses-prefixed-active-workflow", &r);
+    np_free(&r);
+    return fail;
 }
 
 static int large_package(const char *project, char *launcher, char *layer) {
@@ -109,6 +155,7 @@ int main(void) {
         fail |= !verdict(!rc && r.out && strstr(r.out, "BUMP\tgx.a\tadopt\t"), "layer-api-exports-staged-prefix-unit", &r);
         np_free(&r);
         fail |= !ckk_ok(large_package(project, launcher, layer), "layer-api-freeze-includes-unit-past-127");
+        fail |= repo_identity(src, fixture, project, launcher);
         int bad = 0;
         int checks = ckk_okcount(&bad);
         sy_printf("CHECK_PREFIX_RELOCATION\tchecks=%d\tfailed=%d\n", checks, bad);
