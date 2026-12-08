@@ -78,7 +78,7 @@ typedef struct {
 static ht_row g_rows[512];
 static int g_nrows = 0;
 static int g_base_total = 0;
-static int g_base_release = 1;
+static int g_base_release = 2;
 static int g_findings = 0;
 
 static void ht_emit(const char *rule, const char *detail) {
@@ -108,7 +108,7 @@ static int ht_load_ledger(const char *path) {
     size_t n = 0;
     char *b = cx_read(path, &n);
     if (!b) return -1;
-    g_nrows = 0; g_base_total = 0; g_base_release = 1;
+    g_nrows = 0; g_base_total = 0; g_base_release = 2;
     size_t i = 0;
     while (i < n) {
         size_t s = i;
@@ -168,14 +168,22 @@ static void ht_scan_file(const char *root, const char *rel) {
         int len = (int)(i - s);
         if (len > 0 && b[s + len - 1] == '\r') len--;
         const char *tool = ht_match_tool_argv(b + s, len);
+        if (!tool) {
+            /* Also detect host compiler invoked via variable ccpath in argv initializers (e.g. hostseed-step.cx) */
+            char tmp[512]; int cl = len < 511 ? len : 511;
+            mm_copy(tmp, 512, b + s, cl); tmp[cl] = 0;
+            if (strstr(tmp, "ccpath") && (strstr(tmp, ",ccpath,") || strstr(tmp, ", ccpath,") || strstr(tmp, "{ccpath,")))
+                tool = "var-ccpath";
+        }
         if (tool && g_nsites < 512) {
             char key[256];
-            if (!cx_fmt(key, sizeof key, "%s:\"%s\"", rel, tool)) {
+            int is_var = !strcmp(tool, "var-ccpath");
+            if (!cx_fmt(key, sizeof key, is_var ? "%s:%s" : "%s:\"%s\"", rel, tool)) {
                 int dup = 0;
                 for (int k = 0; k < g_nsites; k++) if (!strcmp(g_sites[k].site, key)) { dup = 1; break; }
                 if (!dup) {
                     tx_copy(g_sites[g_nsites].site, sizeof g_sites[g_nsites].site, key, strlen(key));
-                    tx_copy(g_sites[g_nsites].tool, sizeof g_sites[g_nsites].tool, tool, strlen(tool));
+                    tx_copy(g_sites[g_nsites].tool, sizeof g_sites[g_nsites].tool, is_var ? "cc" : tool, is_var ? 2 : strlen(tool));
                     g_nsites++;
                 }
             }
@@ -281,11 +289,12 @@ static int cmd_write(const char *root, const char *ledger) {
     }
     FILE *f = fopen(ledger, "wb");
     if (!f) { fprintf(stderr, "REFUSE host-toolchain: cannot write %s\n", ledger); return 2; }
-    fprintf(f, "# baseline_total=%d baseline_release=1\n", g_nsites);
+    fprintf(f, "# baseline_total=%d baseline_release=2\n", g_nsites);
     fprintf(f, "id\tsite\ttool\targv_class\tclass\tships\tidentity\texit_plan\tadded\n");
     for (int i = 0; i < g_nsites; i++) {
         int is_wf = !strncmp(g_sites[i].site, ".github/workflows/", 18);
-        const char *acls = is_wf ? "workflow-run" : "argv0-literal";
+        int is_var = (strstr(g_sites[i].site, ":var-ccpath") != 0);
+        const char *acls = is_wf ? "workflow-run" : (is_var ? "var-ccpath" : "argv0-literal");
         const char *cls = is_wf ? "ci" :
                           (!strncmp(g_sites[i].site, "tools/check-", 12) || !strncmp(g_sites[i].site, "tests/", 6)) ? "test" :
                           (!strncmp(g_sites[i].site, "tools/chain-", 12)) ? "chain" : "dev";
@@ -294,6 +303,8 @@ static int cmd_write(const char *root, const char *ledger) {
         const char *eplan = "-";
         if (!strncmp(g_sites[i].site, "tools/tape-sidecar-build.cx:", 28)) {
             cls = "release"; ships = "tapemode.so"; ident = "pinned"; eplan = "v0.3-native-asm-executor";
+        } else if (!strncmp(g_sites[i].site, "tools/hostseed-step.cx:", 23)) {
+            cls = "release"; ships = "hostseed"; ident = "pinned"; eplan = "v0.3-selfhost-no-hostseed";
         }
         fprintf(f, "ht-%03d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t2026-12-09\n",
             i + 1, g_sites[i].site, g_sites[i].tool, acls, cls, ships, ident, eplan);

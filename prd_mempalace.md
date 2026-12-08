@@ -96,3 +96,4 @@ flowchart TD
 ## v0.1.20 argv 越界原缺陷记录 (历史)
 
 - 缺陷。启动代码 `_start` 把 argv 指针无上界复制进 `.bss __argvv 32768` (4096 槽)。argc 达到 4096 起覆盖其后的全局数据, argv[argc] 的 NULL 也不再保证; 约 6300 到 7600 起段错误, 阈值随运行浮动 (-run 实测 6340/6341 与 7535/7536, 落盘 ELF 6858/6859)。公开 0.1.18 与 0.1.19 同样崩溃。源头 `exec/facts/parse-constants.tsv` 的 HEADER (经 k2-gen2, k2-libraryenv 的 lm_header_text 进网)。红灯 `tests/cases/argv_bound/check.c -- PRODUCT SCRATCH`, 现为 ARGV_BOUND_FAIL, 未登记批次, 修复时登记。修法方向: 启动时 argc>=4096 明确拒绝, 不放大数组; 需重生成事实表与网并重建产品, 本次未做。
+- 决定(2026-12-09): `build/host-toolchain.tsv` 的 `baseline_release` 由 1 调至 2(新增 `tools/hostseed-step.cx:var-ccpath`, `class=release`, `ships=hostseed`, `identity=pinned`, `exit_plan=v0.3-selfhost-no-hostseed`), 同步扩展 `tools/host-toolchain.cx` R1 捕获 `var-ccpath` 变量调用; 回滚办法为撤回该提交并还原基线 1。
