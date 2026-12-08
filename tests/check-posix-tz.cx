@@ -1,0 +1,92 @@
+/* Linux x86_64 runtime check. Run from the repository root:
+ * sh DRIVER tests/check-posix-tz.cx -- DRIVER ABS_SCRATCH_DIR [ABS_TIME_HEADER]
+ * Without the optional header, tests the driver's actual carried header. */
+typedef struct { const char *tz, *jan, *jul, *dst; } Row;
+
+static int run(const char *tag, char **av, int seconds) {
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, seconds, &out, &n);
+    if (rc) {
+        fprintf(stderr, "%s rc=%d\n", tag, rc);
+        if (n) fwrite(out, 1, n, stderr);
+    }
+    free(out);
+    return rc;
+}
+
+static int compile(char *driver, char *header, char *mode, char *unit,
+                   char *source, char *out) {
+    char *av[16];
+    int n = 0;
+    av[n++] = "sh"; av[n++] = driver; av[n++] = "-b"; av[n++] = "lnx/x86_64";
+    if (header) { av[n++] = "-include"; av[n++] = header; }
+    av[n++] = mode;
+    if (unit) { av[n++] = "-c"; av[n++] = "-funit"; av[n++] = unit; }
+    av[n++] = source; av[n++] = "-o"; av[n++] = out; av[n] = 0;
+    return run(source, av, 8);
+}
+
+static int date(char *bin, const Row *r) {
+    char env[270];
+    if (cx_fmt(env, sizeof env, "TZ=%s", r->tz)) return 1;
+    char *av[] = {"env", "LC_ALL=C", env, bin, (char *)r->jan, (char *)r->jul, (char *)r->dst, 0};
+    return run(r->tz, av, 1) != 0;
+}
+
+int main(int argc, char **argv) {
+    static const Row rows[] = {
+        {"XST-3:30", "2024-01-01 03:30:00 +0330 XST", "2024-07-01 03:30:00 +0330 XST", "00"},
+        {"XST3:30", "2023-12-31 20:30:00 -0330 XST", "2024-06-30 20:30:00 -0330 XST", "00"},
+        {"XST+3:30", "2023-12-31 20:30:00 -0330 XST", "2024-06-30 20:30:00 -0330 XST", "00"},
+        {"XST-5", "2024-01-01 05:00:00 +0500 XST", "2024-07-01 05:00:00 +0500 XST", "00"},
+        {"XST5", "2023-12-31 19:00:00 -0500 XST", "2024-06-30 19:00:00 -0500 XST", "00"},
+        {"<+033>-3:30:15", "2024-01-01 03:30:15 +0330 +033", "2024-07-01 03:30:15 +0330 +033", "00"},
+        {"XST0:0:1", "2023-12-31 23:59:59 -0000 XST", "2024-06-30 23:59:59 -0000 XST", "00"},
+        {"XST-24:59:59", "2024-01-02 00:59:59 +2459 XST", "2024-07-02 00:59:59 +2459 XST", "00"},
+        {"ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEF0", "2024-01-01 00:00:00 +0000 ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEF", "2024-07-01 00:00:00 +0000 ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEF", "00"},
+        {"America/New_York", "2023-12-31 19:00:00 -0500 EST", "2024-06-30 20:00:00 -0400 EDT", "01"},
+        {":America/New_York", "2023-12-31 19:00:00 -0500 EST", "2024-06-30 20:00:00 -0400 EDT", "01"},
+        {"/usr/share/zoneinfo/Asia/Kolkata", "2024-01-01 05:30:00 +0530 IST", "2024-07-01 05:30:00 +0530 IST", "00"},
+    };
+    static const char *invalid[] = {"", "UTC", "GMT", ":XST-3:30", "XST-3:60", "XST-3:30!", "XST99", "XST-3:",
+        "XST+", "XST3:0:60", "XST3:0:0:0", "<AB>0", "<ABC-0", "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFG0", "XST12345678901234567890", "XST-3XDT,M3.2.0,M11.1.0"};
+    char dir[4096], single[4096], owner[4096], consumer[4096], joined[4096], bound[258];
+    if ((argc != 3 && argc != 4) || argv[2][0] != '/' ||
+        (argc == 4 && argv[3][0] != '/') || cx_fmt(dir, sizeof dir, "%s/posix-tz-XXXXXX", argv[2])) return 2;
+    if ((mkdir(argv[2], 0700) && errno != EEXIST) || !mkdtemp(dir)) {
+        perror("POSIX_TZ scratch directory");
+        return 2;
+    }
+    if (cx_fmt(single, sizeof single, "%s/single", dir) || cx_fmt(owner, sizeof owner, "%s/owner.o", dir) ||
+        cx_fmt(consumer, sizeof consumer, "%s/consumer.o", dir) || cx_fmt(joined, sizeof joined, "%s/joined", dir)) return 2;
+    char *driver = argv[1], *header = argc == 4 ? argv[3] : 0;
+    const char *opts[] = {"-ftrim-libc", "-fno-trim-libc"};
+    int count = 0, fail = 0;
+    if (access("/usr/share/zoneinfo/America/New_York", R_OK) || access("/usr/share/zoneinfo/Asia/Kolkata", R_OK)) {
+        fputs("POSIX_TZ_REFUSE missing named-zone data\n", stderr);
+        cx_rmtree(dir);
+        return 2;
+    }
+    for (int mode = 0; mode < 2; mode++) {
+        if (compile(driver, header, (char *)opts[mode], 0, "tests/cases/posix-tz.c", single)) { fail++; break; }
+        for (int i = 0; i < (int)(sizeof rows / sizeof rows[0]); i++) { fail += date(single, &rows[i]); count++; }
+        Row r = {0, "2024-01-01 00:00:00 +0000 UTC", "2024-07-01 00:00:00 +0000 UTC", "00"};
+        for (int i = 0; i < (int)(sizeof invalid / sizeof invalid[0]); i++) { r.tz = invalid[i]; fail += date(single, &r); count++; }
+        bound[0] = 'X'; bound[1] = 'S'; bound[2] = 'T';
+        for (int i = 3; i < 257; i++) bound[i] = '0';
+        bound[257] = 0; r.tz = bound; fail += date(single, &r); count++;
+        bound[256] = 0;
+        r.jan = "2024-01-01 00:00:00 +0000 XST"; r.jul = "2024-07-01 00:00:00 +0000 XST";
+        fail += date(single, &r); count++;
+    }
+    char *link[] = {"sh", driver, "-b", "lnx/x86_64", "-o", joined, owner, consumer, 0};
+    char *shared[] = {"env", "LC_ALL=C", "TZ=XST-3:30:15", joined, 0};
+    int rt = !compile(driver, header, "-ftrim-libc", "-DRT_UNIT", "tests/cases/posix-tz-unit.c", owner) &&
+             !compile(driver, header, "-ftrim-libc", "-DRT_EXTERN", "tests/cases/posix-tz-extern.c", consumer) &&
+             !run("link", link, 8) && !run("RT_UNIT/RT_EXTERN shared zone", shared, 2);
+    if (!rt) fail++;
+    cx_rmtree(dir);
+    printf("CHECK_POSIX_TZ\tcases=%d\tshared=%d\tfailed=%d\n", count, rt, fail);
+    return count != 60 || fail != 0;
+}
