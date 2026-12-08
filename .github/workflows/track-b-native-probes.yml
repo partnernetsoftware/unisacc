@@ -313,10 +313,99 @@ jobs:
           ./unisacc.com "$WORK/sys_stdin_probe.cx" -- < /dev/null
           ./unisacc.com "$WORK/win_privdir_probe.cx" -- "${LOCALAPPDATA:-C:/Users/runneradmin/AppData/Local}/unisacc-tb-priv-$$"
           ./unisacc.com "$WORK/win_b6_probe.cx" --
+          echo "WIN_CACHE_ENV LOCALAPPDATA=${LOCALAPPDATA:-} TEMP=${TEMP:-} TMP=${TMP:-} HOME=${HOME:-}"
+          mkdir -p "$WORK/cache_win"
           t0=$(date +%s%3N)
-          ./unisacc.com "$WORK/hello.cx" --
+          UNISACC_CACHE_DIR="$WORK/cache_win" ./unisacc.com "$WORK/hello.cx" --
           t1=$(date +%s%3N)
-          ./unisacc.com "$WORK/hello.cx" --
+          echo "=== WIN_CACHE_AFTER_COLD ==="
+          ls -la "$WORK/cache_win" || true
+          UNISACC_CACHE_DIR="$WORK/cache_win" ./unisacc.com "$WORK/hello.cx" --
           t2=$(date +%s%3N)
-          echo "WIN_TIMING	cold_ms=$((t1 - t0))	warm_ms=$((t2 - t1))"
+          echo "WIN_TIMING_EXPLICIT	cold_ms=$((t1 - t0))	warm_ms=$((t2 - t1))"
+          t3=$(date +%s%3N)
+          ./unisacc.com "$WORK/hello.cx" --
+          t4=$(date +%s%3N)
+          ./unisacc.com "$WORK/hello.cx" --
+          t5=$(date +%s%3N)
+          echo "WIN_TIMING_DEFAULT	cold_ms=$((t4 - t3))	warm_ms=$((t5 - t4))"
+          rm -rf "$WORK"
+
+  win-arm64-b6:
+    needs: build-win-candidate
+    runs-on: windows-11-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: track-b-win-candidate-${{ github.run_id }}
+          path: .
+      - name: Prepare candidate launcher
+        shell: bash
+        run: |
+          set -eu
+          cp ./unisacc.exe ./unisacc.com
+          chmod +x ./unisacc.com ./unisacc.exe
+          echo "WIN_ARM64_LAUNCHER_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Run native B6 + 2a probe on windows-11-arm
+        shell: bash
+        run: |
+          set -eu
+          WORK="./tmp-tb-win-arm64-$$"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          cat > "$WORK/win_b6_probe.cx" <<'EOF'
+          #pragma cx use sys.proc
+          #pragma cx use sys.posix
+          #pragma cx use sys.fs
+          int main(void) {
+              sy_spawn_t o;
+              sy_exit_t st;
+              char *av1[] = {"cmd.exe", "/c", "exit", "7", 0};
+              sy_spawn_init(&o); o.argv = av1; o.deadline_ms = 5000;
+              int r1 = sy_proc_run(&o, &st);
+              printf("ARM64_B6_EXIT\tr=%d\texited=%d\tcode=%d\n", r1, st.exited, st.code);
+              if (r1 != 0 || !st.exited || st.code != 7) return 21;
+              char *av2[] = {"cmd.exe", "/c", "echo", "a b", "c\"d", "e\\", 0};
+              sy_spawn_init(&o); o.argv = av2; o.deadline_ms = 5000;
+              int r2 = sy_proc_run(&o, &st);
+              printf("ARM64_B6_QUOTE\tr=%d\tcode=%d\n", r2, st.code);
+              if (r2 != 0 || st.code != 0) return 22;
+              char *av3[] = {"C:\\nonexistent_unisacc_bin_99999.exe", 0};
+              sy_spawn_init(&o); o.argv = av3; o.deadline_ms = 5000;
+              int r3 = sy_proc_run(&o, &st);
+              printf("ARM64_B6_ENOENT\tr=%d\n", r3);
+              if (r3 != -2) return 23;
+              char *av4[] = {"cmd.exe", "/c", "ping", "-n", "15", "127.0.0.1", 0};
+              sy_spawn_init(&o); o.argv = av4; o.in_fd = SY_STDIO_NULL; o.out_fd = SY_STDIO_NULL; o.deadline_ms = 800;
+              int r4 = sy_proc_run(&o, &st);
+              printf("ARM64_B6_DEADLINE\tr=%d\ttimed_out=%d\n", r4, st.timed_out);
+              if (r4 != 0 || !st.timed_out) return 24;
+              sy_dir_t d;
+              int r5 = sy_dir_open(&d, ".");
+              int cnt = 0, bad_dot = 0;
+              if (r5 == 0) {
+                  while (sy_dir_next(&d) == 1) {
+                      cnt++;
+                      if (d.name[0] == '.' && (d.name[1] == 0 || (d.name[1] == '.' && d.name[2] == 0))) bad_dot = 1;
+                  }
+                  sy_dir_close(&d);
+              }
+              printf("ARM64_B2A_DIR\tr=%d\tcnt=%d\tbad_dot=%d\n", r5, cnt, bad_dot);
+              if (r5 != 0 || cnt <= 0 || bad_dot) return 25;
+              printf("WIN_ARM64_B6_2A_PASS\n");
+              return 0;
+          }
+          EOF
+          ./unisacc.com "$WORK/win_b6_probe.cx" --
           rm -rf "$WORK"
