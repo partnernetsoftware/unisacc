@@ -213,8 +213,21 @@ static int merge_phase(int argc,char **argv){
 static void verify_merge(const char *target,const char *phase,np_buf *identity){
  char p[4400],h[65];if(cx_fmt(p,sizeof p,"%s.control/ready.tsv",phase))die("merge ready path");digest(p,h);add(identity,"merge_ready_sha",h);read_fields(p,"whole-front-merge-v1");if(strcmp(field("prepared"),prepared)||strcmp(field("target"),target)||strcmp(field("phase"),phase))die("merge provenance");int n=(int)number(field("parts"));if(n<1||n>WF_MAX)die("merge parts");char dirs[WF_MAX][4400];char *v[WF_MAX+7];v[0]="whole-front";v[1]="merge";v[2]=prepared;v[3]=(char *)target;v[4]=(char *)phase;for(int i=0;i<n;i++){char key[64];if(cx_fmt(key,sizeof key,"part_%d",i))die("merge key");canonical(field(key),dirs[i]);v[5+i]=dirs[i];}v[5+n]="--resume";v[6+n]=0;free(receipt_text);resume_call(merge_phase,6+n,v);char after[65];digest(p,after);if(strcmp(h,after))die("merge receipt changed");
 }
+static int is_no_stub(const char *dest){
+ char p[4400];path(p,dest,"no-stub.txt");
+ if(sy_exists(p)!=1)return 0;
+ size_t n=0;char *s=load(p,&n);
+ int ok=(n==4&&!memcmp(s,"none",4));
+ free(s);return ok;
+}
 static void stub_result(const char *dest,np_buf *r){
- char p[4400],h[65];const char *files[]={"stub.c","replay.phase","stub-path.txt"};for(int i=0;i<3;i++){path(p,dest,files[i]);long n=digest(p,h);if(n<=0)die("empty stub product");add(r,files[i],h);}
+ char p[4400],h[65];
+ if(is_no_stub(dest)){
+  const char *files[]={"no-stub.txt","replay.phase"};
+  for(int i=0;i<2;i++){path(p,dest,files[i]);long n=digest(p,h);if(n<=0)die("empty no-stub product");add(r,files[i],h);}
+  add(r,"no_stub","1");dir_identity(dest,r,"output_dev_ino");return;
+ }
+ const char *files[]={"stub.c","replay.phase","stub-path.txt"};for(int i=0;i<3;i++){path(p,dest,files[i]);long n=digest(p,h);if(n<=0)die("empty stub product");add(r,files[i],h);}
  path(p,dest,"stub-path.txt");size_t n;char *text=load(p,&n);if(!n||n>=4400||memchr(text,0,n)||memchr(text,'\n',n)||memchr(text,'\r',n))die("stub path text");char source[4400];if(mm_copy(source,sizeof source,text,(long)n))die("stub path bound");source[n]=0;free(text);
  char legacy[4400];path(legacy,tmpdir,"unisacc-forward-entry.c");path(p,dest,"replay.phase.forward.c");
  if(!strcmp(source,p)){
@@ -225,7 +238,7 @@ static void stub_result(const char *dest,np_buf *r){
 }
 static int stub_phase(int argc,char **argv){
  if((argc!=6&&argc!=7)||(argc==7&&strcmp(argv[6],"--resume"))||!*argv[3]||strlen(argv[3])>64||strpbrk(argv[3],"\t\r\n"))die("usage: stub PREPARED_DIR TARGET PHASE NEW_OUT [--resume]");int resume=argc==7;long long start=phase_now();physical(argv[2],prepared);char phase[4400],dest[4400];physical(argv[4],phase);new_name(argv[5],dest);phase_control(dest,resume);np_buf before={0},merge_before={0},merge_after={0},r={0};inputs_for(&before,argv[3]);verify_merge(argv[3],phase,&merge_before);char h[65];digest(phase,h);add(&merge_before,"phase_sha",h);
- if(!resume){char *v[128+7],log[4400];int k=0;v[k++]=worker_image;v[k++]="stub";v[k++]=pkg;v[k++]=argv[3];v[k++]=phase;v[k++]=dest;for(int i=0;i<cf_root_count();i++)v[k++]=root_args[i];v[k]=0;run(v,root,log);}else{char p[4400],h[65];path(p,dest,"stub.c");if(digest(p,h)<=0)die("resume without stub product identity");path(p,dest,"replay.phase");if(digest(p,h)<=0)die("resume without stub product identity");}
+ if(!resume){char *v[128+7],log[4400];int k=0;v[k++]=worker_image;v[k++]="stub";v[k++]=pkg;v[k++]=argv[3];v[k++]=phase;v[k++]=dest;for(int i=0;i<cf_root_count();i++)v[k++]=root_args[i];v[k]=0;run(v,root,log);}else{char p[4400],h[65];if(!is_no_stub(dest)){path(p,dest,"stub.c");if(digest(p,h)<=0)die("resume without stub product identity");}path(p,dest,"replay.phase");if(digest(p,h)<=0)die("resume without stub product identity");}
  same_inputs_for(&before,argv[3]);verify_merge(argv[3],phase,&merge_after);digest(phase,h);add(&merge_after,"phase_sha",h);if(merge_before.n!=merge_after.n||memcmp(merge_before.p,merge_after.p,merge_before.n))die("merge changed during stub");np_puts(&r,"whole-front-stub-v1\nstatus\tPREPARED\nscope\tdevelopment-materials-no-qualification\n");add(&r,"prepared",prepared);add(&r,"target",argv[3]);add(&r,"phase",phase);add(&r,"output",dest);np_put(&r,before.p,before.n);np_put(&r,merge_before.p,merge_before.n);stub_result(dest,&r);dir_identity(control,&r,"control_dev_ino");phase_ready(&r,resume,phase_now()-start);free(before.p);free(merge_before.p);free(merge_after.p);free(r.p);printf("PREPARED\twhole-front\tstub=%s\tresume=%s/ready.tsv\tno-qualification\n",dest,control);return 0;
 }
 /* Image materialization consumes the compiler's native B path, not a second emitter. */
@@ -233,6 +246,7 @@ static void image_stub(const char *target,const char *phase,const char *stub,np_
  char p[4400],h[65],after[65];
  if(cx_fmt(p,sizeof p,"%s.control/ready.tsv",stub))die("stub ready path");digest(p,h);add(id,"prev_ready_sha",h);
  char *v[]={"whole-front","stub",prepared,(char *)target,(char *)phase,(char *)stub,"--resume",0};resume_call(stub_phase,7,v);digest(p,after);if(strcmp(h,after))die("stub receipt changed");
+ if(is_no_stub(stub)){add(id,"no_stub","1");digest(phase,h);add(id,"phase_sha",h);dir_identity(stub,id,"stub_dev_ino");return;}
  path(p,stub,"stub-path.txt");size_t n;char *s=load(p,&n);char actual[4400];
  if(!n||n>=sizeof actual||tx_copy(actual,sizeof actual,s,n))die("forwarding stub path bound");free(s);
  char a[65],b[65];digest(actual,a);path(p,stub,"stub.c");digest(p,b);if(strcmp(a,b))die("dv_fwd_file bytes differ from stub.c");add(id,"real_stub_sha",a);add(id,"real_stub_path",actual);digest(phase,h);add(id,"phase_sha",h);dir_identity(stub,id,"stub_dev_ino");
