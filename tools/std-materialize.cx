@@ -30,7 +30,7 @@
 
 static char g_root[2048] = ".", g_pkgs[2048], g_cache[2048], g_scope[32] = "all";
 static const char *g_only[32];
-static int g_nonly, g_link, g_snapshot, g_copy;
+static int g_nonly, g_link, g_snapshot, g_copy, g_sync;
 
 static int refuse(const char *reason, const char *pkg, const char *detail) {
     printf("STD_MAT\tREFUSE\treason=%s\tpackage=%s\tdetail=%s\n", reason, pkg ? pkg : "-", detail ? detail : "-");
@@ -78,13 +78,19 @@ static int wanted(const char *pkg) {
     return 0;
 }
 
-/* every caller's argv starts with `timeout 60` */
-static int run_quiet(char **timeout_argv) {
-    char out[4096];
-    int cut = 0;
-    out[0] = 0;
-    int rc = sy_run(timeout_argv, out, sizeof out, &cut);
-    if (rc) fprintf(stderr, "std-materialize: %s rc=%d %s\n", timeout_argv[2], rc, out);
+/* Run argv with cx's own 60s process-group deadline (no external `timeout` binary). */
+static int run_quiet(char **argv) {
+    sy_spawn_t o;
+    sy_exit_t st;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.in_fd = SY_STDIO_NULL;
+    o.out_fd = SY_STDIO_NULL;
+    o.err_fd = SY_STDIO_INHERIT;
+    o.deadline_ms = 60000;
+    int r = sy_proc_run(&o, &st);
+    int rc = r ? r : sy_exit_code(&st);
+    if (rc) fprintf(stderr, "std-materialize: %s rc=%d timed_out=%d\n", argv[0], rc, st.timed_out);
     return rc;
 }
 
@@ -128,7 +134,7 @@ static int ensure_tree(const char *commit, const char *pkg, const char *up, char
     if (cx_fmt(tar, sizeof tar, "%s.tar", tmp) || cx_fmt(spec, sizeof spec, "%s", commit)) return -1;
     {
         int a = 0;
-        av[a++] = "timeout"; av[a++] = "60"; av[a++] = "git"; av[a++] = "--no-replace-objects";
+        av[a++] = "git"; av[a++] = "--no-replace-objects";
         av[a++] = "--literal-pathspecs"; av[a++] = "-C"; av[a++] = g_pkgs; av[a++] = "archive";
         av[a++] = "--format=tar"; av[a++] = "-o"; av[a++] = tar; av[a++] = spec; av[a++] = "--";
         for (int k = 0; k < np; k++) av[a++] = paths[k];
@@ -136,7 +142,7 @@ static int ensure_tree(const char *commit, const char *pkg, const char *up, char
         if (run_quiet(av)) { sy_remove_all(tmp); cx_fmt(why, wcap, "git-archive:%s:%s", commit, up); return -1; }
     }
     {
-        char *av[] = {"timeout", "60", "tar", "-x", "-f", tar, "-C", tmp, 0};
+        char *av[] = {"tar", "-x", "-f", tar, "-C", tmp, 0};
         int rc = run_quiet(av);
         sy_unlink(tar);
         if (rc) { sy_remove_all(tmp); cx_fmt(why, wcap, "tar-extract:%s", tar); return -1; }
@@ -289,9 +295,30 @@ static int manifest_leaves_present(const char *pkg, const char *mp) {
     int rc = each_row(pkg, leaf_absent, (void *)mp);
     return rc < 0 ? -1 : rc ? 0 : 1;
 }
-typedef struct { const char *src, *dst, *pkg; } CopyCtx;
+typedef struct { const char *src, *dst, *pkg, *up; } CopyCtx;
+/* --sync helper: return 1 if bytes (y, yn) match any previously cached pin commit for UP/REL. */
+static int matches_cached_old_pin(const char *up, const char *rel, const unsigned char *y, int64_t yn) {
+    sy_dir_t d;
+    if (!g_cache[0] || !up || !up[0] || sy_dir_open(&d, g_cache) != 0) return 0;
+    int found = 0, next;
+    while ((next = sy_dir_next(&d)) == 1) {
+        if (tx_len(d.name, 64) != 40) continue;
+        char cand[3000];
+        if (cx_fmt(cand, sizeof cand, "%s/%s/%s/%s", g_cache, d.name, up, rel)) continue;
+        unsigned char *ob = 0;
+        int64_t on = 0;
+        if (!sy_read_file(cand, &ob, &on, 1 << 26)) {
+            if (on == yn && (yn == 0 || mm_same(ob, y, (long)yn))) found = 1;
+            mm_free(ob);
+            if (found) break;
+        }
+    }
+    sy_dir_close(&d);
+    return found;
+}
 /* --copy: one manifest row, from the verified cache dir into the mirror dir.  An existing target must
-   already hold the same bytes (or link text); anything else is a conflict, never overwritten. */
+   already hold the same bytes (or link text); anything else is a conflict, never overwritten.
+   --sync: if an existing target matches a previously cached old pin (no local edits), replace it. */
 static int copy_row(const char *rel, const char *mode, void *ctx) {
     CopyCtx *c = (CopyCtx *)ctx;
     char s[3000], t[3000], a[1024], bt[1024];
@@ -316,15 +343,18 @@ static int copy_row(const char *rel, const char *mode, void *ctx) {
         int64_t xn = 0, yn = 0;
         int same = st.kind == 'f' && !sy_read_file(s, &x, &xn, 1 << 26) && !sy_read_file(t, &y, &yn, 1 << 26) &&
                    xn == yn && (xn == 0 || mm_same(x, y, (long)xn));
+        int can_sync = (!same && g_sync && st.kind == 'f' && y && matches_cached_old_pin(c->up, rel, y, yn));
         if (x) mm_free(x);
         if (y) mm_free(y);
-        return same ? 0 : refuse("copy-conflict", c->pkg, t);
+        if (same) return 0;
+        if (!can_sync) return refuse("copy-conflict", c->pkg, t);
+        if (sy_unlink(t)) return refuse("unlink", c->pkg, t);
     }
     if (sy_copy(s, t, 0644) || sy_chmod(t, tx_eqz(mode, "100755") ? 0755 : 0644)) return refuse("copy", c->pkg, t);
     return 0;
 }
 
-static int place_link(const char *pkg, const char *mirror, const char *dir, char *lout, int lcap) {
+static int place_link(const char *pkg, const char *up, const char *mirror, const char *dir, char *lout, int lcap) {
     char lp[2400], cur[2400];
     sy_stat_t st;
     if (cx_fmt(lp, sizeof lp, "%s/%s", g_root, mirror)) return refuse("path", pkg, mirror);
@@ -337,7 +367,7 @@ static int place_link(const char *pkg, const char *mirror, const char *dir, char
         if (rc == 0 && st.kind != 'l' && st.kind != 'd') return refuse("mirror-is-real", pkg, lp);
         if (rc && rc != -2) return refuse("lstat", pkg, lp);
         if (sy_mkdir_all(lp, 0755)) return refuse("mkdir", pkg, lp);
-        CopyCtx c = {dir, lp, pkg};
+        CopyCtx c = {dir, lp, pkg, up};
         int er = each_row(pkg, copy_row, &c);
         return er < 0 ? refuse("manifest-row", pkg, mirror) : er ? 1 : 0;
     }
@@ -419,7 +449,7 @@ static int materialize(void) {
                     else {
                         char lp[2400];
                         lp[0] = 0;
-                        int pl = g_link ? place_link(pkg, mirror, dir, lp, sizeof lp) : 0;
+                        int pl = g_link ? place_link(pkg, up, mirror, dir, lp, sizeof lp) : 0;
                         if (pl == -3) { /* skipped: tracked mirror kept */ }
                         else if (pl) { bad++; }
                         else if (g_link) printf("STD_MAT\tOK\tpackage=%s\tcommit=%s\tfiles=%d\tdir=%s\tlink=%s\n", pkg, commit, files, dir, lp);
@@ -450,6 +480,7 @@ int main(int argc, char **argv) {
         if (tx_eqz(a, "--link")) { g_link = 1; continue; }
         if (tx_eqz(a, "--snapshot")) { g_link = 1; g_snapshot = 1; continue; }
         if (tx_eqz(a, "--copy")) { g_link = 1; g_snapshot = 1; g_copy = 1; continue; }
+        if (tx_eqz(a, "--sync")) { g_link = 1; g_snapshot = 1; g_copy = 1; g_sync = 1; continue; }
         if (i + 1 >= argc) { fprintf(stderr, "std-materialize: %s needs a value\n", a); return 2; }
         const char *v = argv[++i];
         if (tx_eqz(a, "--root")) { if (cx_fmt(g_root, sizeof g_root, "%s", v)) return 2; }

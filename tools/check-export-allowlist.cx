@@ -1,0 +1,128 @@
+/* Audit every indexed path against build/export-allowlist.tsv.
+ * --archive-pathspecs emits NUL-separated pathspecs after the same audit.
+ * Pass them as arguments after `git archive REV --`; do not split on whitespace.
+ */
+#pragma cx use text.text
+#pragma cx use mem.heap
+
+#define RULE_CAP 128
+
+typedef struct { const char *path; long n; int allow; } ExportRule;
+static ExportRule rules[RULE_CAP];
+static int nr;
+
+static int valid_scope(const char *s, long n) {
+    long part = 0;
+    for (long i = 0; i <= n; i++) {
+        if (i == n || s[i] == '/') {
+            long width = i - part;
+            if (!width || tx_same(s + part, width, ".", 1) || tx_same(s + part, width, "..", 2)) return 0;
+            part = i + 1;
+        } else {
+            char c = s[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  c == '-' || c == '_' || c == '.')) return 0;
+        }
+    }
+    return 1;
+}
+
+static const ExportRule *exact(const char *path, long n) {
+    for (int i = 0; i < nr; i++)
+        if (tx_same(path, n, rules[i].path, rules[i].n)) return rules + i;
+    return 0;
+}
+
+static int classify(const char *path, long n) {
+    long root_n = tx_chr(path, n, '/');
+    const ExportRule *root = exact(path, root_n < 0 ? n : root_n);
+    if (!root) return -1;
+    if (!root->allow) return 0;
+    for (int i = 0; i < nr; i++) {
+        const ExportRule *r = rules + i;
+        if (!r->allow && r->n > root->n && tx_prefix(path, n, r->path, r->n) &&
+            (n == r->n || path[r->n] == '/')) return 0;
+    }
+    return 1;
+}
+
+static int load(const char *table, long n) {
+    for (long at = 0; at < n;) {
+        const char *row = table + at;
+        long width = tx_chr(row, n - at, '\n');
+        if (width < 0) width = n - at;
+        at += width + 1;
+        if (!width || row[0] == '#') continue;
+        long po, pl, ao, al, ro, rl;
+        if (nr == RULE_CAP || tx_fields(row, width, '\t') != 3 ||
+            tx_field(row, width, '\t', 0, &po, &pl) || tx_field(row, width, '\t', 1, &ao, &al) ||
+            tx_field(row, width, '\t', 2, &ro, &rl) || !rl || !valid_scope(row + po, pl) || exact(row + po, pl)) return 1;
+        int allow = tx_same(row + ao, al, "allow", 5);
+        if (!allow && !tx_same(row + ao, al, "exclude", 7)) return 1;
+        rules[nr].path = row + po;
+        rules[nr].n = pl;
+        rules[nr++].allow = allow;
+    }
+    int allow_roots = 0;
+    for (int i = 0; i < nr; i++) {
+        const ExportRule *r = rules + i;
+        long slash = tx_chr(r->path, r->n, '/');
+        if (slash >= 0) {
+            const ExportRule *parent = exact(r->path, slash);
+            if (r->allow || !parent || !parent->allow) return 1;
+        } else if (r->allow) allow_roots++;
+    }
+    return allow_roots == 0;
+}
+
+int main(int argc, char **argv) {
+    int paths = argc == 2 && tx_eqz(argv[1], "--archive-pathspecs");
+    if (argc != 1 && !paths) return 2;
+    size_t tn = 0, n = 0;
+    char *table = (char *)cx_read("build/export-allowlist.tsv", &tn), *tracked = 0;
+    char *git[] = {"git", "ls-files", "--cached", "--deduplicate", "-z", 0};
+    int allowed = 0, excluded = 0, unknown = 0;
+    if (!table || load(table, (long)tn)) {
+        fprintf(stderr, "EXPORT_ALLOWLIST\tREFUSE\tinvalid-policy\n");
+        free(table);
+        return 2;
+    }
+    if (cx_runv_timeout(git, 10, &tracked, &n) || !tracked || !n || tracked[n - 1] != 0) {
+        fprintf(stderr, "EXPORT_ALLOWLIST\tREFUSE\tindex-unavailable\n");
+        free(table);
+        free(tracked);
+        return 2;
+    }
+    for (size_t at = 0; at < n;) {
+        const char *path = tracked + at;
+        long width = tx_chr(path, (long)(n - at), 0);
+        int verdict = classify(path, width);
+        if (verdict == 1) allowed++;
+        else if (verdict == 0) excluded++;
+        else {
+            fprintf(stderr, "EXPORT_ALLOWLIST\tUNCLASSIFIED\t%s\n", path);
+            unknown++;
+        }
+        at += (size_t)width + 1;
+    }
+    static const char missing[] = "export-unknown-root-probe/path.txt";
+    if (classify(missing, sizeof missing - 1) != -1) {
+        fprintf(stderr, "EXPORT_ALLOWLIST\tREFUSE\tunclassified-root-control-accepted\n");
+        unknown++;
+    }
+    if (!unknown && paths) {
+        for (int i = 0; i < nr; i++) {
+            const ExportRule *r = rules + i;
+            if (!r->allow && tx_chr(r->path, r->n, '/') < 0) continue;
+            if (!r->allow) fputs(":(exclude,literal)", stdout);
+            else fputs(":(literal)", stdout);
+            fwrite(r->path, 1, (size_t)r->n, stdout);
+            fputc(0, stdout);
+        }
+    } else {
+        printf("CHECK_EXPORT_ALLOWLIST\tallowed=%d\texcluded=%d\tunclassified=%d\n", allowed, excluded, unknown);
+    }
+    free(tracked);
+    free(table);
+    return unknown != 0;
+}

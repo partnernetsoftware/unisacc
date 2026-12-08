@@ -1695,6 +1695,30 @@ static int pc_lane_integration_ref(void) {
     if (ref) mm_free(ref);
     return ok;
 }
+/* The private index is the proposed commit, not the shared worktree.
+ * Only cc may change integration controls on a numbered version. */
+static int pc_version_roster_guard(void) {
+    char *bv[] = {"git", "symbolic-ref", "-q", "HEAD", 0};
+    long n = 0;
+    char *br = slurp_run(bv, &n);
+    int version = 0;
+    if (br && n > 11 && br[n - 1] == '\n' && tx_prefix(br, n, "refs/heads/", 11)) {
+        br[n - 1] = 0;
+        version = dg_is_version_branch(br + 11);
+    }
+    if (br) mm_free(br);
+    if (!version || pc_lane_integration_ref()) return 0;
+    char *dv[] = {"git", "diff", "--cached", "--no-renames", "--name-only", "-z", "--",
+        "exec/facts/derive.tsv", "build/version-integrators.tsv", "build/freeze.tsv", 0};
+    char *names = slurp_run(dv, &n);
+    if (!names || n) {
+        sy_eprintf("precommit: BLOCKED version-roster-protected-path path=%s\n", names ? names : "-");
+        if (names) mm_free(names);
+        return 1;
+    }
+    mm_free(names);
+    return 0;
+}
 
 static int pc_same_merge_anchor(const char *anchor) {
     char *args[] = {"git", "rev-parse", "--path-format=absolute", "--git-common-dir", 0};
@@ -3649,10 +3673,8 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
                         continue;
                     }
                     int output = dg_in_list(outl, srcz + pa, pl);
-                    /* Manually regenerated artifacts must validate even when
-                       they are the only staged changes. Writable rows retain
-                       their existing input-only selection. */
-                    if (output ? no_writer : dg_matches_globs(db + at + o5, l5, srcz + pa, pl)) {
+                    /* Outputs must validate even when they are the only staged changes. */
+                    if (output || dg_matches_globs(db + at + o5, l5, srcz + pa, pl)) {
                         hit = 1;
                         break;
                     }
@@ -4851,7 +4873,8 @@ static int pc_populate_isolated_tree(const char *iso) {
         "ledger-add.cx", "tool-index.cx", "links-gen.cx", 0
     };
     static const char * const subdirs[] = { "tools", "tests", 0 };
-    int i;
+    char pinp[1400];
+    int i, has_pins = (!cx_fmt(pinp, sizeof pinp, "%s/build/ext-package-pins.tsv", iso) && sy_exists(pinp) == 1);
     for (i = 0; link_items[i]; i++) {
         char dp[1400], sp[1400];
         sy_stat_t st;
@@ -4867,6 +4890,10 @@ static int pc_populate_isolated_tree(const char *iso) {
         char dp[1400], sp[1400];
         sy_stat_t st, dst_st;
         int have_dst;
+        /* When the staged tree carries build/ext-package-pins.tsv, cx/ and ext/ must come
+         * strictly from the staged index plus verified offline std-materialize (--copy),
+         * never merged from a potentially dirty or different-branch worktree. */
+        if (has_pins && (tx_eqz(copy_items[i], "cx") || tx_eqz(copy_items[i], "ext"))) continue;
         if (cx_fmt(dp, sizeof dp, "%s/%s", iso, copy_items[i])) return -1;
         have_dst = (sy_lstat(dp, &dst_st) == 0);
         if (have_dst && dst_st.kind != 'l' && dst_st.kind != 'd') continue;
@@ -4936,6 +4963,42 @@ static int pc_populate_isolated_tree(const char *iso) {
             }
         }
         sy_dir_close(&d);
+    }
+    if (has_pins) {
+        char mt_tool[1400], uc_bin[1400], bd_bin[1400], mout[8192];
+        int mcut = 0, mrc = -1;
+        mt_tool[0] = 0; uc_bin[0] = 0; bd_bin[0] = 0; mout[0] = 0;
+        if (sy_exists("./tools/std-materialize.cx") == 1) (void)cx_fmt(mt_tool, sizeof mt_tool, "./tools/std-materialize.cx");
+        else if (wt[0] && !cx_fmt(mt_tool, sizeof mt_tool, "%s/tools/std-materialize.cx", wt) && sy_exists(mt_tool) == 1) {}
+        else if (w[0] && !cx_fmt(mt_tool, sizeof mt_tool, "%s/tools/std-materialize.cx", w) && sy_exists(mt_tool) == 1) {}
+        else mt_tool[0] = 0;
+        if (sy_exists("./unisacc.com") == 1) (void)cx_fmt(uc_bin, sizeof uc_bin, "./unisacc.com");
+        else if (wt[0] && !cx_fmt(uc_bin, sizeof uc_bin, "%s/unisacc.com", wt) && sy_exists(uc_bin) == 1) {}
+        else if (w[0] && !cx_fmt(uc_bin, sizeof uc_bin, "%s/unisacc.com", w) && sy_exists(uc_bin) == 1) {}
+        else uc_bin[0] = 0;
+        if (sy_exists("./tools/bound") == 1) (void)cx_fmt(bd_bin, sizeof bd_bin, "./tools/bound");
+        else if (wt[0] && !cx_fmt(bd_bin, sizeof bd_bin, "%s/tools/bound", wt) && sy_exists(bd_bin) == 1) {}
+        else if (w[0] && !cx_fmt(bd_bin, sizeof bd_bin, "%s/tools/bound", w) && sy_exists(bd_bin) == 1) {}
+        else bd_bin[0] = 0;
+        if (!mt_tool[0] || !uc_bin[0]) {
+            sy_eprintf("precommit: BLOCKED ratchets-materialize missing std-materialize.cx or unisacc.com\n");
+            return -1;
+        }
+        if (bd_bin[0]) {
+            char *av_mt[] = { bd_bin, "22", "env", "-u", "GIT_DIR", "-u", "GIT_INDEX_FILE",
+                              "-u", "GIT_WORK_TREE", "sh", uc_bin, mt_tool,
+                              "--", "materialize", "--root", (char *)iso, "--copy", 0 };
+            mrc = sy_run(av_mt, mout, sizeof mout, &mcut);
+        } else {
+            char *av_mt[] = { "env", "-u", "GIT_DIR", "-u", "GIT_INDEX_FILE",
+                              "-u", "GIT_WORK_TREE", "sh", uc_bin, mt_tool,
+                              "--", "materialize", "--root", (char *)iso, "--copy", 0 };
+            mrc = sy_run(av_mt, mout, sizeof mout, &mcut);
+        }
+        if (mrc != 0) {
+            sy_eprintf("precommit: BLOCKED ratchets-materialize failed (rc=%d cut=%d): %s\n", mrc, mcut, mout);
+            return -1;
+        }
     }
     return 0;
 }
@@ -5298,13 +5361,22 @@ static int ext_pin_staged_gate(const char *plan_dir) {
                               srev, "--", "build/ext-package-pins.tsv", "build/ext-package-files", "ext",
                               has_cx ? "cx" : 0, 0 };
             char *av_tx[] = { "./tools/bound", "4", "tar", "-xf", tarf, "-C", snap, 0 };
+            char *av_mt[] = { "./tools/bound", "22", "env", "-u", "GIT_DIR", "-u", "GIT_INDEX_FILE",
+                              "-u", "GIT_WORK_TREE", "sh", "./unisacc.com", "./tools/std-materialize.cx",
+                              "--", "materialize", "--root", snap, "--copy", 0 };
             char *av_vf[] = { "./tools/bound", "22", "sh", "./unisacc.com", "./tools/ext-package-pin.cx", "--",
                               "verify", "--repo", ".", "--rev", srev, "--root", snap, 0 };
-            char aout[256];
-            int acut = 0;
+            char aout[256], mout[2048];
+            int acut = 0, mcut = 0;
             out[0] = 0;
+            mout[0] = 0;
             if (sy_run(av_ar, aout, sizeof aout, &acut) == 0 && !acut &&
                 sy_run(av_tx, aout, sizeof aout, &acut) == 0 && !acut) {
+                /* Materialize untracked pinned packages (including mixed dirs like ext/sysx and
+                 * ext/textx that keep repo-owned leaves) from verified local cx-pkgs/cache into snap.
+                 * Always run ext-package-pin verify afterward so every manifest, digest, and missing
+                 * mirror check is enforced authoritatively against the staged tree and snap. */
+                (void)sy_run(av_mt, mout, sizeof mout, &mcut);
                 vrc = sy_run(av_vf, out, sizeof out, &vcut);
             } else {
                 (void)cx_fmt(out, sizeof out, "archive-or-extract-failed");
@@ -5684,6 +5756,11 @@ int main(int argc, char **argv) {
         }
     }
     if (pc_capture_work_top() != 0) { pc_mark_block("isolate", "getcwd-failed"); pc_emit_gate_fail(); return 1; }
+    if (pc_version_roster_guard()) {
+        pc_mark_block("version-roster", "version-roster-protected-path");
+        pc_emit_gate_fail();
+        return 1;
+    }
     pc_freeze_scope();
     if (argc == 1 && isolate_staged_tree() != 0) { pc_mark_block("isolate", "staged-tree-setup"); pc_emit_gate_fail(); return 1; }
     pc_detect_lane_sync();

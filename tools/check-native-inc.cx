@@ -40,17 +40,18 @@ static int run(char *out, size_t cap, const char *a1, const char *a2) {
     rc = r.rc; { size_t k = r.outn < cap - 1 ? r.outn : cap - 1; if (mm_copy(out, (long)cap, r.out, (long)k)) return 98; out[k] = 0; }
     np_free(&r); return rc;
 }
-static int ni_has(const char *p, const char *fields) {
-    size_t n = strlen(fields);
+static int ni_count(const char *p, const char *fields) {
+    size_t n = strlen(fields); int cnt = 0;
     while (*p) {
         const char *e = strchr(p, '\n');
         size_t row = e ? (size_t)(e - p) : strlen(p);
-        if (row >= n && !memcmp(p, fields, n) && (row == n || p[n] == '\t')) return 1;
+        if (row >= n && !memcmp(p, fields, n) && (row == n || p[n] == '\t')) cnt++;
         if (!e) break;
         p = e + 1;
     }
-    return 0;
+    return cnt;
 }
+static int ni_has(const char *p, const char *fields) { return ni_count(p, fields) > 0; }
 int main(void) {
     char out[16384], *tdeps; size_t n, i; char first[4400]; int rc;
     if (!realpath(".", root)) return 2;
@@ -86,9 +87,32 @@ int main(void) {
     if (copy1("tools/native-gen.cx") || appendb("tools/cxlib/nativeshared.cx", "\n")) return 2;
     rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 1 && ni_has(out, "DRIFT\tgen"), "generator-library");   /* a library the generator is built from */
     if (copy1("tools/cxlib/nativeshared.cx")) return 2;
-    /* hot table keyed under another net shape (the 13439 vs 13412 regression): every registered (ns,nq) lacks hot rows */
-    { char p[4600]; if (cx_fmt(p, sizeof p, "%s/exec/facts/native-hot.tsv", fx)) return 2; if (cx_write(p, "1\t1\t1\t1\t1\t1\n", 12)) return 2; }
-    rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 1 && ni_has(out, "DRIFT\thot-key-missing\tns=13421 nq=11170"), "hot-key-missing");
+    /* hot table missing one registered (ns,nq) shape: remove all rows for the first key present and assert only that key drifts */
+    {
+        char p[4600], want[128], *hot = 0, *kept = 0; size_t hn = 0, kn = 0; int tns = 0, tnq = 0, have_key = 0, deleted = 0;
+        if (cx_fmt(p, sizeof p, "%s/exec/facts/native-hot.tsv", fx) || !(hot = cx_read(p, &hn))) return 2;
+        kept = malloc(hn + 1); if (!kept) { free(hot); return 2; }
+        for (char *c = hot; c < hot + hn;) {
+            char *e = c; int a = 0, b = 0, parsed;
+            while (e < hot + hn && *e != '\n') e++;
+            parsed = (*c != '#' && sscanf(c, "%d %d", &a, &b) == 2);
+            if (parsed && !have_key) { tns = a; tnq = b; have_key = 1; }
+            if (parsed && have_key && a == tns && b == tnq) {
+                deleted++;
+            } else {
+                size_t len = (size_t)(e - c) + (e < hot + hn ? 1 : 0);
+                if (len && mm_copy(kept + kn, (long)(hn + 1 - kn), c, (long)len)) { free(kept); free(hot); return 2; }
+                kn += len;
+            }
+            c = e < hot + hn ? e + 1 : e;
+        }
+        kept[kn] = 0;
+        if (cx_write(p, kept, kn)) { free(kept); free(hot); return 2; }
+        free(kept); free(hot);
+        if (cx_fmt(want, sizeof want, "DRIFT\thot-key-missing\tns=%d nq=%d", tns, tnq)) return 2;
+        rc = run(out, sizeof out, "--check", 0);
+        ni_ck(have_key && deleted > 0 && rc == 1 && ni_has(out, want) && ni_count(out, "DRIFT\thot-key-missing") == 1, "hot-key-missing");
+    }
     if (copy1("exec/facts/native-hot.tsv")) return 2;
     { char p[4600]; if (cx_fmt(p, sizeof p, "%s/exec/facts/native-nets.tsv", fx)) return 2; if (cx_write(p, "# empty\n", 8)) return 2; }
     rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 1 && ni_has(out, "DRIFT\tgen") && ni_has(out, "DRIFT\tinc-not-stamped"), "stamp-emptied");

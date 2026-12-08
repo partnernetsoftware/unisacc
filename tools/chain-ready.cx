@@ -1651,21 +1651,31 @@ static int parse2_preflight(const char *repo, const char *rev, const char *tmp, 
     char **steps[] = {pack,extract,build,recipe};
     const char *names[] = {"snapshot","extract","build","gen-shared-e3"};
     int limits[] = {6,5,16,10};
-    int ok = 1;
+    int ok = 1, np_rc = 0;
+    why[0] = 0;
     for (int i = 0; i < 4; i++) {
         stage = names[i];
-        ok = !np_run(steps[i], i == 0 ? repo : tmp, 0, limits[i], &r, why, sizeof why) &&
-            !r.rc && !r.residue;
+        why[0] = 0;
+        np_rc = np_run(steps[i], i == 0 ? repo : tmp, 0, limits[i], &r, why, sizeof why);
+        ok = !np_rc && !r.rc && !r.residue;
         if (!ok) break;
         np_free(&r);
     }
     sy_stat_t st;
-    if (ok && !sy_lstat(json,&st) && st.kind == 'f' && st.size > 0)
+    const char *json_st = "unchecked";
+    if (ok) {
+        if (sy_lstat(json, &st)) json_st = "missing";
+        else if (st.kind != 'f') json_st = "nonreg";
+        else if (st.size <= 0) json_st = "empty";
+        else json_st = "ok";
+    }
+    if (ok && json_st[0] == 'o')
         cx_fmt(ev,640,"base=%s rev=%s gen-shared-e3 rc=0",base,tip);
     else {
         char detail[180];
         line_with(r.err ? r.err : "", (long)r.errn, "seed-gen:", detail, sizeof detail);
-        cx_fmt(ev,640,"READY=no %s rc=%d rev=%s %s %s",stage,r.rc,tip,detail,fix);
+        cx_fmt(ev,640,"READY=no %s rc=%d np_rc=%d residue=%d why=%s json=%s rev=%s %s %s",
+               stage,r.rc,np_rc,r.residue,why[0]?why:"-",json_st,tip,detail,fix);
         ok = 0;
     }
     np_free(&r);
@@ -1969,8 +1979,10 @@ static int rf_cand_commit(const char *repo, const char *ver, char *dst, int cap)
     X(CR_G_17_ROOT_PUBLIC, "17-root-public") \
     X(CR_G_18_PARSE2_GEN, "18-parse2-gen") \
     X(CR_G_19A_PREFLIGHT_SIXTARGET, "19a-preflight-sixtarget") \
+    X(CR_G_19A_PREFLIGHT_SIXTARGET_A2, "19a-preflight-sixtarget-a2") \
     X(CR_G_15_GEN_ALL, "15-gen-all") \
     X(CR_G_19A_PREFLIGHT_SIXTARGET_B1, "19a-preflight-sixtarget-b1") \
+    X(CR_G_19A_PREFLIGHT_SIXTARGET_B1B, "19a-preflight-sixtarget-b1b") \
     X(CR_G_19A_PREFLIGHT_SIXTARGET_B2, "19a-preflight-sixtarget-b2") \
     X(CR_G_19B_PREFLIGHT_SNAP, "19b-preflight-snap") \
     X(CR_G_19_CHAIN_PREFLIGHT, "19-chain-preflight") \
@@ -2090,7 +2102,8 @@ static int cr_collect_and_validate_only(int argc, char **argv, const char **only
                     tx_eqz(argv[a], "--rev") || tx_eqz(argv[a], "--preflight-table") || tx_eqz(argv[a], "--preflight-bound-s") ||
                     tx_eqz(argv[a], "--chain-base") || tx_eqz(argv[a], "--disk-free-gb") || tx_eqz(argv[a], "--pik1-capture-cap") ||
                     tx_eqz(argv[a], "--stage") || tx_eqz(argv[a], "--run-id") || tx_eqz(argv[a], "--receipt-dir") ||
-                    tx_eqz(argv[a], "--prerun-plan") || tx_eqz(argv[a], "--ident-helper-sha256")) && a + 1 < argc) {
+                    tx_eqz(argv[a], "--prerun-plan") || tx_eqz(argv[a], "--ident-helper-sha256") ||
+                    tx_eqz(argv[a], "--sixtarget-compiler")) && a + 1 < argc) {
             a++;
         }
     }
@@ -2116,22 +2129,25 @@ static int cr_want_gid(const char *only, int gid) {
     return cr_want_item(only, cr_gname(gid));
 }
 
-#define CR_STAGE_COUNT 13
+#define CR_STAGE_COUNT 16
 typedef struct { const char *name; int first_gid, last_gid; } CrStageSpec;
 static const CrStageSpec cr_stage_specs[CR_STAGE_COUNT] = {
-    {"derive-a",        CR_G_1_REV,                       CR_G_2A_DERIVE},
-    {"derive-b",        CR_G_2A_DERIVE2,                  CR_G_2A_DERIVE4},
-    {"derive-c",        CR_G_2A_DERIVE5,                  CR_G_2A_DERIVE8},
-    {"ratchets",        CR_G_2B_RATCHETS,                 CR_G_2B_RATCHETS},
-    {"tri-chain-a",     CR_G_3A_CXMOD_TRI,                CR_G_3A_CXMOD_TRI_EXPORTS},
-    {"tri-chain-b",     CR_G_3B_CX0_EXTRACT,              CR_G_4_P1},
-    {"tri-chain-c",     CR_G_5_CANDIDATE_CHAIN,           CR_G_5_CANDIDATE_CHAIN5},
-    {"env-root",        CR_G_6_AFFECTED,                  CR_G_14_ROOT_RECORD},
-    {"gen-preflight-a", CR_G_16_DISK_FREE,                CR_G_19A_PREFLIGHT_SIXTARGET},
-    {"gen-preflight-b", CR_G_15_GEN_ALL,                  CR_G_19A_PREFLIGHT_SIXTARGET_B1},
-    {"gen-preflight-c", CR_G_19A_PREFLIGHT_SIXTARGET_B2,  CR_G_21_VERSEQ_GEN},
-    {"union-a",         CR_G_22_PREMERGE_UNION,           CR_G_22_PREMERGE_UNION5},
-    {"union-b",         CR_G_23_FREEZE_ARMED,             CR_G_25_TOOLS_COMPILE_SHARDS}
+    {"derive-a",         CR_G_1_REV,                       CR_G_2A_DERIVE},
+    {"derive-b",         CR_G_2A_DERIVE2,                  CR_G_2A_DERIVE4},
+    {"derive-c",         CR_G_2A_DERIVE5,                  CR_G_2A_DERIVE8},
+    {"ratchets",         CR_G_2B_RATCHETS,                 CR_G_2B_RATCHETS},
+    {"tri-chain-a",      CR_G_3A_CXMOD_TRI,                CR_G_3A_CXMOD_TRI_EXPORTS},
+    {"tri-chain-b",      CR_G_3B_CX0_EXTRACT,              CR_G_4_P1},
+    {"tri-chain-c",      CR_G_5_CANDIDATE_CHAIN,           CR_G_5_CANDIDATE_CHAIN5},
+    {"env-root",         CR_G_6_AFFECTED,                  CR_G_14_ROOT_RECORD},
+    {"gen-preflight-a",  CR_G_16_DISK_FREE,                CR_G_19A_PREFLIGHT_SIXTARGET},
+    {"gen-preflight-a2", CR_G_19A_PREFLIGHT_SIXTARGET_A2,  CR_G_19A_PREFLIGHT_SIXTARGET_A2},
+    {"gen-preflight-b",  CR_G_15_GEN_ALL,                  CR_G_15_GEN_ALL},
+    {"gen-preflight-b2", CR_G_19A_PREFLIGHT_SIXTARGET_B1,  CR_G_19A_PREFLIGHT_SIXTARGET_B1},
+    {"gen-preflight-b3", CR_G_19A_PREFLIGHT_SIXTARGET_B1B, CR_G_19A_PREFLIGHT_SIXTARGET_B1B},
+    {"gen-preflight-c",  CR_G_19A_PREFLIGHT_SIXTARGET_B2,  CR_G_21_VERSEQ_GEN},
+    {"union-a",          CR_G_22_PREMERGE_UNION,           CR_G_22_PREMERGE_UNION5},
+    {"union-b",          CR_G_23_FREEZE_ARMED,             CR_G_25_TOOLS_COMPILE_SHARDS}
 };
 
 static int cr_only_has_exact(const char *csv, const char *gate) {
@@ -2453,6 +2469,8 @@ static int check_version_scope(const char *repo, const char *revarg, const char 
     return 1;
 }
 
+static const char *cr_sixtarget_compiler = 0;
+
 /* chain-preflight.cx bounds each node to its table timeout_s (<=55s) via tools/bound; each shard invocation is also process-group bounded to bound_s (default 55s) */
 static void prep_19_preflight_job(Job *jb, char **v_storage, const char *repo, const char *root, const char *revarg, const char *pftable, const char *shard, const char *bound_s) {
     int k = 0;
@@ -2464,6 +2482,11 @@ static void prep_19_preflight_job(Job *jb, char **v_storage, const char *repo, c
     v_storage[k++] = "--rev"; v_storage[k++] = (char *)(revarg && revarg[0] ? revarg : "HEAD");
     if (shard && shard[0]) { v_storage[k++] = "--shard"; v_storage[k++] = (char *)shard; }
     if (pftable && pftable[0]) { v_storage[k++] = "--table"; v_storage[k++] = (char *)pftable; }
+    if (shard && tx_prefix(shard, (long)tx_len(shard, 32), "sixtarget", 9) &&
+        cr_sixtarget_compiler && cr_sixtarget_compiler[0]) {
+        v_storage[k++] = "--sixtarget-compiler";
+        v_storage[k++] = (char *)cr_sixtarget_compiler;
+    }
     v_storage[k] = 0;
     for (int i = 0; i <= k; i++) jb->argv[i] = v_storage[i];
 }
@@ -3583,6 +3606,19 @@ int main(int argc, char **argv) {
             else if (tx_eqz(argv[a], "--root") && a + 1 < argc) rootarg = argv[++a];
             else if (tx_eqz(argv[a], "--rev") && a + 1 < argc) revarg = argv[++a];
             else if (tx_eqz(argv[a], "--preflight-table") && a + 1 < argc) pftable = argv[++a];
+            else if (tx_eqz(argv[a], "--sixtarget-compiler")) {
+                if (a + 1 >= argc || !argv[a + 1][0]) {
+                    fprintf(stderr, "chain-ready: --sixtarget-compiler requires PATH\n");
+                    return 2;
+                }
+                const char *sc = argv[++a];
+                sy_stat_t scst;
+                if (sy_stat(sc, &scst) != 0 || scst.kind != 'f') {
+                    fprintf(stderr, "chain-ready: --sixtarget-compiler not found: %s\n", sc);
+                    return 2;
+                }
+                cr_sixtarget_compiler = sc;
+            }
             else if (tx_eqz(argv[a], "--preflight-bound-s") && a + 1 < argc) {
                 int64_t bv = -1;
                 if (tx_to_i64(argv[a + 1], (long)tx_len(argv[a + 1], 16), 10, &bv) || bv < 1 || bv > (int)(cl_batch_budget_ms() / 1000)) {
@@ -3923,9 +3959,9 @@ int main(int argc, char **argv) {
             if (tb[1]) free(tb[1]);
         }
     }
-    Job pf_async_a = {0}, pf_async_b1 = {0}, pf_async_b2 = {0}, pf_async_snap = {0};
-    char *pf_av_a[24], *pf_av_b1[24], *pf_av_b2[24], *pf_av_snap[24];
-    int pf_started_a = 0, pf_started_b1 = 0, pf_started_b2 = 0, pf_started_snap = 0;
+    Job pf_async_a = {0}, pf_async_a2 = {0}, pf_async_b1 = {0}, pf_async_b1b = {0}, pf_async_b2 = {0}, pf_async_snap = {0};
+    char *pf_av_a[24], *pf_av_a2[24], *pf_av_b1[24], *pf_av_b1b[24], *pf_av_b2[24], *pf_av_snap[24];
+    int pf_started_a = 0, pf_started_a2 = 0, pf_started_b1 = 0, pf_started_b1b = 0, pf_started_b2 = 0, pf_started_snap = 0;
     /* run: concurrency scaled by CPU cores and degraded under high load; sy_poll event-driven completion */
     {   int done = 0, running = 0, running_der = 0, running_solo = 0, ncores = 0, load1 = 0;
         int max_running = calc_max_running(&ncores, &load1);
@@ -3995,7 +4031,9 @@ int main(int argc, char **argv) {
         /* Under --stage (gen-preflight-a/b/c), start only that stage's preflight shard(s) concurrently with its sibling gates. */
         if (stage_arg) {
             int p19_a = cr_only_has_exact(only, cr_gname(CR_G_19A_PREFLIGHT_SIXTARGET));
+            int p19_a2 = cr_only_has_exact(only, cr_gname(CR_G_19A_PREFLIGHT_SIXTARGET_A2));
             int p19_b1 = cr_only_has_exact(only, cr_gname(CR_G_19A_PREFLIGHT_SIXTARGET_B1));
+            int p19_b1b = cr_only_has_exact(only, cr_gname(CR_G_19A_PREFLIGHT_SIXTARGET_B1B));
             int p19_b2 = cr_only_has_exact(only, cr_gname(CR_G_19A_PREFLIGHT_SIXTARGET_B2));
             int p19_snap = cr_only_has_exact(only, cr_gname(CR_G_19B_PREFLIGHT_SNAP));
             if (p19_a) {
@@ -4003,10 +4041,20 @@ int main(int argc, char **argv) {
                 start(&pf_async_a);
                 pf_started_a = 1;
             }
+            if (p19_a2) {
+                prep_19_preflight_job(&pf_async_a2, pf_av_a2, repo, rootarg ? rootarg : repo, revarg, pftable, "sixtarget-a2", pf_bound_s);
+                start(&pf_async_a2);
+                pf_started_a2 = 1;
+            }
             if (p19_b1) {
                 prep_19_preflight_job(&pf_async_b1, pf_av_b1, repo, rootarg ? rootarg : repo, revarg, pftable, "sixtarget-b1", pf_bound_s);
                 start(&pf_async_b1);
                 pf_started_b1 = 1;
+            }
+            if (p19_b1b) {
+                prep_19_preflight_job(&pf_async_b1b, pf_av_b1b, repo, rootarg ? rootarg : repo, revarg, pftable, "sixtarget-b1b", pf_bound_s);
+                start(&pf_async_b1b);
+                pf_started_b1b = 1;
             }
             if (p19_b2) {
                 prep_19_preflight_job(&pf_async_b2, pf_av_b2, repo, rootarg ? rootarg : repo, revarg, pftable, "sixtarget-b2", pf_bound_s);
@@ -4272,18 +4320,22 @@ int main(int argc, char **argv) {
         int w19_full = WANT_G(CR_G_19_CHAIN_PREFLIGHT);
         /* Poll the roster even when the default entry emits only the aggregate row. */
         int w19_a = WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET) && only != 0;
+        int w19_a2 = WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET_A2) && only != 0;
         int w19_b1 = WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET_B1) && only != 0;
+        int w19_b1b = WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET_B1B) && only != 0;
         int w19_b2 = WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET_B2) && only != 0;
         int w19_snap = WANT_G(CR_G_19B_PREFLIGHT_SNAP) && only != 0;
-        /* In --stage gen-preflight-c, 19-chain-preflight aggregates b2+snap (a and b1 run in gen-preflight-a/b). */
+        /* In --stage gen-preflight-c, 19-chain-preflight aggregates b2+snap (a, a2, b1, b1b run in gen-preflight-a/a2/b2/b3). */
         int full_needs_all = w19_full && !stage_arg;
         int need_a = full_needs_all || w19_a;
+        int need_a2 = full_needs_all || w19_a2;
         int need_b1 = full_needs_all || w19_b1;
+        int need_b1b = full_needs_all || w19_b1b;
         int need_b2 = full_needs_all || w19_b2;
         int need_snap = w19_full || w19_snap;
-        char ev_a[640] = {0}, ev_b1[640] = {0}, ev_b2[640] = {0}, ev_snap[640] = {0};
-        long ms_a = 0, ms_b1 = 0, ms_b2 = 0, ms_snap = 0;
-        int ok_a = 1, ok_b1 = 1, ok_b2 = 1, ok_snap = 1;
+        char ev_a[640] = {0}, ev_a2[640] = {0}, ev_b1[640] = {0}, ev_b1b[640] = {0}, ev_b2[640] = {0}, ev_snap[640] = {0};
+        long ms_a = 0, ms_a2 = 0, ms_b1 = 0, ms_b1b = 0, ms_b2 = 0, ms_snap = 0;
+        int ok_a = 1, ok_a2 = 1, ok_b1 = 1, ok_b1b = 1, ok_b2 = 1, ok_snap = 1;
         if (need_a) {
             if (pf_started_a) {
                 finish(&pf_async_a);
@@ -4296,6 +4348,18 @@ int main(int argc, char **argv) {
                 ms_a = sy_now_ms() - t0;
             }
         }
+        if (need_a2) {
+            if (pf_started_a2) {
+                finish(&pf_async_a2);
+                ok_a2 = judge_19_preflight_job(&pf_async_a2, repo, revarg, since, tver, "sixtarget-a2", pf_bound_s, ev_a2, sizeof ev_a2);
+                ms_a2 = pf_async_a2.ms;
+                if (pf_async_a2.out) mm_free(pf_async_a2.out);
+            } else {
+                long t0 = sy_now_ms();
+                ok_a2 = run_19_preflight(repo, rootarg ? rootarg : repo, revarg, since, tver, pftable, "sixtarget-a2", pf_bound_s, ev_a2, sizeof ev_a2);
+                ms_a2 = sy_now_ms() - t0;
+            }
+        }
         if (need_b1) {
             if (pf_started_b1) {
                 finish(&pf_async_b1);
@@ -4306,6 +4370,18 @@ int main(int argc, char **argv) {
                 long t0 = sy_now_ms();
                 ok_b1 = run_19_preflight(repo, rootarg ? rootarg : repo, revarg, since, tver, pftable, "sixtarget-b1", pf_bound_s, ev_b1, sizeof ev_b1);
                 ms_b1 = sy_now_ms() - t0;
+            }
+        }
+        if (need_b1b) {
+            if (pf_started_b1b) {
+                finish(&pf_async_b1b);
+                ok_b1b = judge_19_preflight_job(&pf_async_b1b, repo, revarg, since, tver, "sixtarget-b1b", pf_bound_s, ev_b1b, sizeof ev_b1b);
+                ms_b1b = pf_async_b1b.ms;
+                if (pf_async_b1b.out) mm_free(pf_async_b1b.out);
+            } else {
+                long t0 = sy_now_ms();
+                ok_b1b = run_19_preflight(repo, rootarg ? rootarg : repo, revarg, since, tver, pftable, "sixtarget-b1b", pf_bound_s, ev_b1b, sizeof ev_b1b);
+                ms_b1b = sy_now_ms() - t0;
             }
         }
         if (need_b2) {
@@ -4333,13 +4409,15 @@ int main(int argc, char **argv) {
             }
         }
         if (w19_a) row_judged_g(CR_G_19A_PREFLIGHT_SIXTARGET, ok_a, ev_a, ms_a);
+        if (w19_a2) row_judged_g(CR_G_19A_PREFLIGHT_SIXTARGET_A2, ok_a2, ev_a2, ms_a2);
         if (w19_b1) row_judged_g(CR_G_19A_PREFLIGHT_SIXTARGET_B1, ok_b1, ev_b1, ms_b1);
+        if (w19_b1b) row_judged_g(CR_G_19A_PREFLIGHT_SIXTARGET_B1B, ok_b1b, ev_b1b, ms_b1b);
         if (w19_b2) row_judged_g(CR_G_19A_PREFLIGHT_SIXTARGET_B2, ok_b2, ev_b2, ms_b2);
         if (w19_snap) row_judged_g(CR_G_19B_PREFLIGHT_SNAP, ok_snap, ev_snap, ms_snap);
         if (w19_full) {
-            int ok_all = ok_a && ok_b1 && ok_b2 && ok_snap;
-            const char *ev_all = !ok_a ? ev_a : !ok_b1 ? ev_b1 : !ok_b2 ? ev_b2 : ev_snap;
-            row_judged_g(CR_G_19_CHAIN_PREFLIGHT, ok_all, ev_all, ms_a + ms_b1 + ms_b2 + ms_snap);
+            int ok_all = ok_a && ok_a2 && ok_b1 && ok_b1b && ok_b2 && ok_snap;
+            const char *ev_all = !ok_a ? ev_a : !ok_a2 ? ev_a2 : !ok_b1 ? ev_b1 : !ok_b1b ? ev_b1b : !ok_b2 ? ev_b2 : ev_snap;
+            row_judged_g(CR_G_19_CHAIN_PREFLIGHT, ok_all, ev_all, ms_a + ms_a2 + ms_b1 + ms_b1b + ms_b2 + ms_snap);
         }
     }
     /* A candidate Root is advisory. The release's previous-public asset registration is required. */

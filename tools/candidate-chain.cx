@@ -4582,6 +4582,54 @@ int main(int argc, char **argv) {
                                 die_rc(124, "snap archive", snap);
                             }
                             if (!src) {
+                                char pins[4400], mat_tool[4400], mat_std[4400];
+                                if (!cx_fmt(pins, sizeof pins, "%s/build/ext-package-pins.tsv", stage) &&
+                                    sy_exists(pins) == 1) {
+                                    int mat_fail = 0, mat_rc = 2;
+                                    if (cx_fmt(mat_tool, sizeof mat_tool, "%s/tools/std-materialize.cx", root) ||
+                                        cx_fmt(mat_std, sizeof mat_std, "%s/cx/sys/fs.cx", root) ||
+                                        sy_exists(mat_tool) != 1 || sy_exists(mat_std) != 1) {
+                                        fprintf(stderr, "candidate-chain: trusted materialized std-materialize unavailable in %s\n", root);
+                                        mat_fail = 1;
+                                    }
+                                    if (!mat_fail) {
+                                        char *sav[] = {(char *)"git", (char *)"status", (char *)"--porcelain", (char *)"--", (char *)"tools/std-materialize.cx", 0};
+                                        pr_result sr;
+                                        int st = pr_run("snap-std-materialize-status", sav, root, 0, 10, &sr);
+                                        if (st || sr.residue || sr.rc != 0 || sr.outn > 0) {
+                                            fprintf(stderr, "candidate-chain: refusing dirty std-materialize in %s\n", root);
+                                            mat_fail = 1;
+                                            if (st && sr.timed_out && !sr.residue) mat_rc = 124;
+                                        }
+                                        pr_free(&sr);
+                                    }
+                                    if (!mat_fail) {
+                                        char *mav[] = {
+                                            (char *)"env", (char *)"-u", (char *)"GIT_DIR",
+                                            (char *)"-u", (char *)"GIT_INDEX_FILE",
+                                            (char *)"-u", (char *)"GIT_WORK_TREE",
+                                            (char *)"sh", lpath, mat_tool, (char *)"--",
+                                            (char *)"materialize", (char *)"--root", stage, (char *)"--copy", 0
+                                        };
+                                        pr_result mr;
+                                        int mt = pr_run("snap-std-materialize", mav, root, 0, 30, &mr);
+                                        if (mt || mr.residue || mr.rc != 0) {
+                                            if (mr.err && mr.errn > 0) fwrite(mr.err, 1, mr.errn, stderr);
+                                            if (mr.out && mr.outn > 0) fwrite(mr.out, 1, mr.outn, stderr);
+                                            fprintf(stderr, "candidate-chain: snap std-materialize failed for %s\n", rev);
+                                            mat_fail = 1;
+                                            if (mt && mr.timed_out && !mr.residue) mat_rc = 124;
+                                        }
+                                        pr_free(&mr);
+                                    }
+                                    if (mat_fail) {
+                                        char *rmv[] = {(char *)"rm", (char *)"-rf", stage, 0};
+                                        (void)runv_secs(rmv, 15);
+                                        (void)sy_unlink(owner);
+                                        sy_close(lockfd);
+                                        die_rc(mat_rc, "REFUSE snapshot std-materialize", snap);
+                                    }
+                                }
                                 char smark[4400], srec[4400];
                                 if (csl_copy_tape(root, stage) ||
                                     cx_fmt(smark, sizeof smark, "%s/.release-rev", stage) ||

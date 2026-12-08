@@ -82,30 +82,30 @@ static const char *md_m1_why(int id) {
     return T[id];
 }
 
-static unsigned long md_fnv(unsigned long h, const unsigned char *p, unsigned long n) {
-    unsigned long i;
-    for (i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211UL; }
+static md_off md_fnv(md_off h, const unsigned char *p, md_off n) {
+    md_off i;
+    for (i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
     return h;
 }
 
-static int md_tabsum(const unsigned char *b, unsigned long len, unsigned long *out) {
+static int md_tabsum(const unsigned char *b, md_off len, md_off *out) {
     int mm_copy(void *dst, long dcap, const void *src, long n);
     MdImgHead h;
-    unsigned long ns, nstr, s, k, off[8], sz[8];
+    md_off ns, nstr, s, k, off[8], sz[8];
     if (len < sizeof h) return 1;
     mm_copy(&h, sizeof h, b, sizeof h);
     h.tabsum = 0;
     if (h.m.ns <= 0 || h.m.nstr < 0) return 1;
-    ns = (unsigned long)(md_off)(size_t)h.m.ns; nstr = (unsigned long)(md_off)(size_t)h.m.nstr;
-    off[0] = (unsigned long)(md_off)(size_t)h.m.str;   sz[0] = (nstr + 1) * 8;
-    off[1] = (unsigned long)(md_off)(size_t)h.m.strl;  sz[1] = (nstr + 1) * 4;
-    off[2] = (unsigned long)(md_off)(size_t)h.m.rowc;  sz[2] = ns * 4;
-    off[3] = (unsigned long)(md_off)(size_t)h.m.smode; sz[3] = ns * 4;
-    off[4] = (unsigned long)(md_off)(size_t)h.m.rowk;  sz[4] = ns * 8;
-    off[5] = (unsigned long)(md_off)(size_t)h.m.rown;  sz[5] = ns * 8;
-    off[6] = (unsigned long)(md_off)(size_t)h.m.rowq;  sz[6] = ns * 8;
-    off[7] = (unsigned long)(md_off)(size_t)h.m.retok; sz[7] = ns * 8;
-    s = md_fnv(14695981039346656037UL, (const unsigned char *)&h, sizeof h);
+    ns = (md_off)(size_t)h.m.ns; nstr = (md_off)(size_t)h.m.nstr;
+    off[0] = (md_off)(size_t)h.m.str;   sz[0] = (nstr + 1) * 8;
+    off[1] = (md_off)(size_t)h.m.strl;  sz[1] = (nstr + 1) * 4;
+    off[2] = (md_off)(size_t)h.m.rowc;  sz[2] = ns * 4;
+    off[3] = (md_off)(size_t)h.m.smode; sz[3] = ns * 4;
+    off[4] = (md_off)(size_t)h.m.rowk;  sz[4] = ns * 8;
+    off[5] = (md_off)(size_t)h.m.rown;  sz[5] = ns * 8;
+    off[6] = (md_off)(size_t)h.m.rowq;  sz[6] = ns * 8;
+    off[7] = (md_off)(size_t)h.m.retok; sz[7] = ns * 8;
+    s = md_fnv(14695981039346656037ULL, (const unsigned char *)&h, sizeof h);
     for (k = 0; k < 8; k++) {
         if (!off[k] || off[k] > len || sz[k] > len - off[k]) return 1;
         s = md_fnv(s, b + off[k], sz[k]);
@@ -182,7 +182,7 @@ static void md_img_walk(const CxModel *m, MdIb *ib) {
     h.m.packed = m->packed ? (void *)(size_t)ib_res(ib, ns * 64) : 0;
     h.total = ib->at;
     if (ib->b) {
-        unsigned long sum = 0;
+        md_off sum = 0ULL;
         mm_copy(ib->b, sizeof h, &h, sizeof h);
         if (!md_tabsum(ib->b, ib->at, &sum)) ((MdImgHead *)ib->b)->tabsum = sum;
     }
@@ -238,7 +238,7 @@ int cxmd_from_image(CxDecode *d, unsigned char *img, unsigned long len, int mapp
     int bad = 0;
     if (!d || !img || len < sizeof(MdImgHead) || !mm_same(h->magic, "UNIMI1\0\0", 8) ||
         h->total != len || h->model_size != sizeof(CxModel)) return 1;
-    {   unsigned long sum = 0;
+    {   md_off sum = 0ULL;
         if (md_tabsum(img, len, &sum) || sum != h->tabsum) return 1;
     }
     m = h->m;
@@ -290,12 +290,85 @@ int cxmd_from_image(CxDecode *d, unsigned char *img, unsigned long len, int mapp
     return 0;
 }
 
+static int md_m1_varint(const unsigned char *data, long length, long *at, long long *out) {
+    unsigned long long v = 0ULL;
+    long p = *at;
+    int shift = 0, k;
+    for (k = 0; k < 10; k++) {
+        int c;
+        if (p >= length) return 1;
+        c = data[p++];
+        if (k == 9 && c > 1) return 1;
+        v |= (unsigned long long)(c & 127) << shift;
+        if (c < 128) {
+            if (k && !c) return 1;
+            *at = p;
+            *out = (long long)((v >> 1) ^ (0ULL - (v & 1ULL)));
+            return 0;
+        }
+        shift += 7;
+    }
+    return 1;
+}
+
+static unsigned long long md_m1_sat_add(unsigned long long a, unsigned long long b, unsigned long long lim) {
+    if (a >= lim || b >= lim - a) return lim;
+    return a + b;
+}
+
+static unsigned long long md_m1_sat_mul(unsigned long long a, unsigned long long b, unsigned long long lim) {
+    if (!a || !b) return 0ULL;
+    if (a > lim / b) return lim;
+    return a * b;
+}
+
+static long md_m1_estimate_cap(const unsigned char *data, long length, long base) {
+    unsigned long long lim = (unsigned long long)MDM1_MAX_BUF;
+    unsigned long long ubase = (unsigned long long)base;
+    unsigned long long ulen = length > 0L ? (unsigned long long)length : 0ULL;
+    unsigned long long min_extra = md_m1_sat_mul(ulen, 12ULL, lim);
+    unsigned long long min_cap;
+    if (min_extra < 65536ULL) min_extra = 65536ULL;
+    min_cap = md_m1_sat_add(ubase, min_extra, lim);
+    if (data && length >= 14L &&
+        data[0] == 'U' && data[1] == 'N' && data[2] == 'I' && data[3] == 'N' &&
+        data[4] == 'E' && data[5] == 'T' && data[6] == 'B' && data[7] == '1' &&
+        data[8] == 'N') {
+        long at = 9L;
+        long long ns = 0LL, nq = 0LL, nrg = 0LL, nstr = 0LL, start = 0LL, top = 0LL;
+        if (!md_m1_varint(data, length, &at, &ns) &&
+            !md_m1_varint(data, length, &at, &nq) &&
+            !md_m1_varint(data, length, &at, &nrg) &&
+            !md_m1_varint(data, length, &at, &nstr) &&
+            !md_m1_varint(data, length, &at, &start) &&
+            !md_m1_varint(data, length, &at, &top) &&
+            ns > 0LL && nq > 0LL && nrg >= 0LL && nstr >= 0LL &&
+            start >= 0LL && start < ns &&
+            ns <= (long long)length && nq <= (long long)length && nstr <= (long long)length &&
+            nstr != 2147483647LL && top >= ns - 1LL && top != 2147483647LL) {
+            unsigned long long meta_extra = 0ULL;
+            unsigned long long est;
+            meta_extra = md_m1_sat_add(meta_extra, md_m1_sat_mul((unsigned long long)ns, 256ULL, lim), lim);
+            meta_extra = md_m1_sat_add(meta_extra, md_m1_sat_mul((unsigned long long)nq, 960ULL, lim), lim);
+            meta_extra = md_m1_sat_add(meta_extra, md_m1_sat_mul((unsigned long long)nstr, 64ULL, lim), lim);
+            if (meta_extra > min_extra) {
+                est = md_m1_sat_add(ubase, meta_extra, lim);
+                est = (est + 7ULL) & ~7ULL;
+                if (est > lim) est = lim;
+                return (long)est;
+            }
+            return (long)min_cap;
+        }
+    }
+    return (long)min_cap;
+}
+
 static int md_m1_parse_to_image(CxDecode *d, const unsigned char *data, long length,
                                 unsigned char **img_out, unsigned long *img_len_out) {
     int mm_copy(void *dst, long dcap, const void *src, long n);
     int mm_fill(void *dst, long dcap, int byte, long n);
     const TapeUnitSpec *sp = md_m1_spec();
-    long cap, base, extra;
+    long cap, base;
     int attempt;
     *img_out = 0;
     *img_len_out = 0;
@@ -304,11 +377,13 @@ static int md_m1_parse_to_image(CxDecode *d, const unsigned char *data, long len
         d->why = "invalid model input";
         return -2;
     }
+    if (length > MDM1_MAX_BUF - (long)MDM1_HDR_SIZE - 7L) {
+        cxml_release(&d->model, d->release);
+        d->why = "out of memory";
+        return 8;
+    }
     base = ((long)MDM1_HDR_SIZE + length + 7L) & ~7L;
-    extra = length * 12L;
-    if (extra < 65536L) extra = 65536L;
-    cap = base + extra;
-    if (cap > MDM1_MAX_BUF) cap = MDM1_MAX_BUF;
+    cap = md_m1_estimate_cap(data, length, base);
     if (cap < base) {
         cxml_release(&d->model, d->release);
         d->why = "out of memory";
@@ -399,7 +474,7 @@ int cxmd_decode(CxDecode *d, const unsigned char *data, long length) {
     int sy_unmap(void *p, long n);
     long long layout_begin = mc_phase_begin();
     char key[65];
-    int keyed = 0, rc;
+    int keyed = 0, rc, sf_dirfd = -1, sf_lockfd = -1, sf_rc = -1;
     unsigned char *img = 0;
     unsigned long n = 0;
     if (!d || !d->allocate || !d->release || length < 0L || length > 2147483647L || (length > 0L && !data)) {
@@ -420,15 +495,33 @@ int cxmd_decode(CxDecode *d, const unsigned char *data, long length) {
             img = 0;
             n = 0;
         }
+        sf_rc = mc_image_flight_begin(key, &sf_dirfd, &sf_lockfd);
+        if (sf_rc == 1 || sf_rc == 2) {
+            if (mc_image_map(key, &img, &n) == 1) {
+                if (cxmd_from_image(d, img, n, 1) == 0) {
+                    if (sf_rc == 1) mc_image_flight_end(sf_dirfd, sf_lockfd);
+                    mc_image_note((unsigned long)length, n, 1);
+                    mc_phase_end("layout", layout_begin, 0);
+                    return 0;
+                }
+                sy_unmap(img - mc_image_pad(), (long)(n + mc_image_pad()));
+                img = 0;
+                n = 0;
+            }
+        }
     }
     cxml_release(&d->model, d->release);
     d->why = 0;
     rc = md_m1_parse_to_image(d, data, length, &img, &n);
-    if (rc) return rc;
+    if (rc) {
+        if (sf_rc == 1) mc_image_flight_end(sf_dirfd, sf_lockfd);
+        return rc;
+    }
     if (keyed) {
         mc_image_put(key, img, n);
         mc_image_note((unsigned long)length, n, 0);
     }
+    if (sf_rc == 1) mc_image_flight_end(sf_dirfd, sf_lockfd);
     if (cxmd_from_image(d, img, n, 0) != 0) {
         d->release(img);
         cxml_release(&d->model, d->release);

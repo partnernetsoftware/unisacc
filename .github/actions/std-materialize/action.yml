@@ -15,6 +15,10 @@ inputs:
     description: Path of the unisacc.com launcher; the materialize step is skipped while it does not exist
     required: false
     default: ./unisacc.com
+  require:
+    description: When 'true', fail hard on checkout/materialize errors and assert 5 std dirs + manifest digest == pin table col 6
+    required: false
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -25,7 +29,7 @@ runs:
         if [ -d cx-pkgs/.git ]; then echo "have=1" >> "$GITHUB_OUTPUT"; else echo "have=0" >> "$GITHUB_OUTPUT"; fi
     - name: Checkout pinned std packages (cx-pkgs)
       if: steps.have.outputs.have != '1'
-      continue-on-error: true
+      continue-on-error: ${{ inputs.require != 'true' }}
       uses: actions/checkout@v4
       with:
         repository: partnernetsoftware/cx-pkgs
@@ -35,12 +39,21 @@ runs:
         persist-credentials: false
     - name: Materialize std packages
       shell: bash
-      continue-on-error: true
+      continue-on-error: ${{ inputs.require != 'true' }}
       env:
         LAUNCHER: ${{ inputs.launcher }}
+        REQUIRE: ${{ inputs.require }}
       run: |
         set -eu
         if [ ! -d cx-pkgs/.git ]; then echo "std-materialize: cx-pkgs not checked out (token?)"; exit 1; fi
         echo "UNISACC_CXPKGS=$GITHUB_WORKSPACE/cx-pkgs" >> "$GITHUB_ENV"
         if [ ! -f "$LAUNCHER" ]; then echo "std-materialize: launcher $LAUNCHER not yet available; call again after it exists"; exit 0; fi
         UNISACC_CXPKGS="$GITHUB_WORKSPACE/cx-pkgs" UNISACC_LAUNCHER="$LAUNCHER" sh tools/std-bootstrap.sh --snapshot
+        if [ "$REQUIRE" = "true" ]; then
+          for pkg in core mem stream sys text; do
+            test -d "cx/$pkg" || { echo "std-materialize: missing cx/$pkg"; exit 1; }
+            want=$(awk -F'\t' -v p="$pkg" '$1==p{print $6}' build/ext-package-pins.tsv)
+            got=$(sha256sum "build/ext-package-files/$pkg.tsv" | awk '{print $1}')
+            [ -n "$want" ] && [ "$got" = "$want" ] || { echo "std-materialize: manifest digest mismatch for $pkg (want=$want got=$got)"; exit 1; }
+          done
+        fi

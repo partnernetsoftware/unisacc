@@ -1,14 +1,19 @@
-/* tools/libc-decl-scan.cx -- 扫 include/*.h 和 FFI 桩实现头的函数声明、宏常量与类型名,标注是否出现在 exec/facts/libc99posix.tsv,生成 build/libc-decls.tsv。
+/* tools/libc-decl-scan.cx -- 递归扫 include/ 下的头文件声明、宏常量与类型名,标注是否出现在 exec/facts/libc99posix.tsv,生成 build/libc-decls.tsv。
  *
  *   cx tools/libc-decl-scan.cx -- --write [--root DIR]   重算并写 build/libc-decls.tsv
  *   cx tools/libc-decl-scan.cx -- --check [--root DIR]   重算并逐字节比对,不一致打印 DIFF 并 rc 1
  *   cx tools/libc-decl-scan.cx -- --summary [--root DIR] 打印各头的 no 数与总占比
+ *   cx tools/libc-decl-scan.cx -- --forward-check [--target TARGET] [--root DIR]
+ *       检查单元对象路径实际引用的六目标转发合同；可单独验证一个发射目标。
+ *   cx tools/libc-decl-scan.cx -- --forward-inventory   仅报告当前缺口,供集成者写精确基线。
  *
  * 列:header name kind(func|macro|type) in_libc99posix(yes|no) line。同头同名同类只记首次出现行;
  * 注释与字符串先抹成空白;函数体内的内容不扫;条件编译分支一律都扫(这是声明盘点,不是预处理)。 */
 #pragma unisa use sys.io
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
+#pragma cx use sys.env
+#pragma cx use sys.proc
 #pragma unisa use text.text
 #pragma unisa use text.fmt
 #pragma unisa use mem.heap
@@ -213,26 +218,41 @@ static void load_facts(void) {
     mm_free(b);
 }
 
-static void scan_dir(void) {
+/* Follow tracked directories, never directory symlinks. Preserve include-relative names. */
+static int collect_headers(const char *rel, int top) {
     sy_dir_t d;
-    char dir[700];
-    int i, j;
-    (void)gk_tracked_load(root);
-    if (cx_fmt(dir, sizeof dir, "%s/include", root) || sy_dir_open(&d, dir)) return;
-    while (sy_dir_next(&d) == 1) {
-        char relh[300];
-        if ((d.kind != 'f' && d.kind != 'l') || d.name_n < 3 || !mm_same(d.name + d.name_n - 2, ".h", 2)) continue;
-        if (cx_fmt(relh, sizeof relh, "include/%s", d.name) || !gk_tracked_has(relh)) continue;
-        if (nh < MAXH) hnames[nh++] = cs_dupn(d.name, d.name_n);
+    char path[700];
+    int rc;
+    if (cx_fmt(path, sizeof path, "%s/%s", root, rel)) return -ENAMETOOLONG;
+    rc = sy_dir_open(&d, path);
+    if (top && rc == -ENOENT) return 0;
+    if (rc < 0) return rc;
+    while ((rc = sy_dir_next(&d)) == 1) {
+        char child[320];
+        int header = (d.kind == 'f' || d.kind == 'l') && d.name_n > 2 &&
+                     mm_same(d.name + d.name_n - 2, ".h", 2);
+        if (d.kind != 'd' && !header) continue;
+        if (cx_fmt(child, sizeof child, "%s/%s", rel, d.name)) { rc = -ENAMETOOLONG; break; }
+        if (!gk_tracked_has(child)) continue;
+        if (d.kind == 'd') {
+            rc = collect_headers(child, 0);
+            if (rc < 0) break;
+        } else {
+            if (nh == MAXH) { rc = -EOVERFLOW; break; }
+            hnames[nh] = cs_dupn(child + 8, tx_len(child + 8, sizeof child - 8));
+            if (!hnames[nh]) { rc = -ENOMEM; break; }
+            nh++;
+        }
     }
     sy_dir_close(&d);
-    static const char *ffi = "sys/_ffi_forward.h";
-    char ffi_path[760];
-    sy_stat_t ffi_stat;
-    if (nh < MAXH && gk_tracked_has("include/sys/_ffi_forward.h") &&
-        !cx_fmt(ffi_path, sizeof ffi_path, "%s/%s", dir, ffi) &&
-        !sy_lstat(ffi_path, &ffi_stat) && (ffi_stat.kind == 'f' || ffi_stat.kind == 'l'))
-        hnames[nh++] = cs_dupn(ffi, tx_len(ffi, 256));
+    return rc;
+}
+
+static int scan_dir(void) {
+    int i, j, rc;
+    (void)gk_tracked_load(root);
+    rc = collect_headers("include", 1);
+    if (rc < 0) return rc;
     for (i = 1; i < nh; i++) {                      /* 插入排序,字节序 */
         char *t = hnames[i];
         long tn = tx_len(t, 256);
@@ -254,6 +274,414 @@ static void scan_dir(void) {
         scan_header(i, b, n);
         mm_free(b);
     }
+    return 0;
+}
+
+static const char *const targets[] = {
+    "lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
+};
+enum { FT = sizeof targets / sizeof targets[0], FM = 2048 };
+enum { FC_OWN = 1, FC_WRAP, FC_NA, FC_EXPORT, FC_SYSCALL, FC_LOCAL };
+typedef struct {
+    char *file, *name;
+    unsigned char kind[FT];
+    int body, intrinsic;
+} ForwardRow;
+static ForwardRow rows[FM];
+static int nr;
+typedef struct { int row, line; } ForwardRef;
+static ForwardRef refs[FM];
+static int nrefs;
+typedef struct { char *name, *site, *reason; int target, seen; } ForwardGap;
+static ForwardGap gaps[FM];
+static int ngaps;
+enum { FW_STRICT = 4, FW_INVENTORY, FW_RATCHET };
+
+static int target_index(const char *name) {
+    for (int t = 0; t < FT; t++) if (cs_streq(name, targets[t])) return t;
+    return -1;
+}
+
+/* Split a row in place. No escaping is allowed in the facts format. */
+static int columns(char *p, char **v, int cap) {
+    int n = 1;
+    v[0] = p;
+    for (; *p; p++) if (*p == '\t') {
+        if (n == cap) return 0;
+        *p = 0;
+        v[n++] = p + 1;
+    }
+    return n == cap;
+}
+
+static int forward_kind(const char *s, int n) {
+    if (cs_word_eq(s, n, "cx-own")) return FC_OWN;
+    if (cs_word_eq(s, n, "host-wrap")) return FC_WRAP;
+    if (cs_word_eq(s, n, "n/a")) return FC_NA;
+    if (cs_word_eq(s, n, "host-export")) return FC_EXPORT;
+    if (cs_word_eq(s, n, "syscall")) return FC_SYSCALL;
+    return 0;
+}
+
+static char *forward_table(const char *rel, long *n) {
+    char path[700];
+    if (cx_fmt(path, sizeof path, "%s/%s", root, rel)) return 0;
+    return cs_slurp(path, n);
+}
+
+/* Direct calls to names lowered by the frontend are not host references. */
+static int forward_intrinsics(void) {
+    long n;
+    char *b = forward_table("exec/parse2/startup-names.tsv", &n);
+    if (!b) {
+        char path[700];
+        return !cx_fmt(path, sizeof path, "%s/exec/parse2/startup-names.tsv", root) && sy_exists(path) == 0;
+    }
+    char *p = b;
+    for (long i = 0; i < n; i++) if (b[i] == '\n') {
+        b[i] = 0;
+        if (*p && *p != '#') {
+            char *v[3];
+            if (!columns(p, v, 3)) { mm_free(b); return 0; }
+            if (cs_streq(v[0], "builtins")) for (int r = 0; r < nr; r++)
+                if (cs_streq(v[2], rows[r].name)) rows[r].intrinsic = 1;
+        }
+        p = b + i + 1;
+    }
+    int complete = p == b + n;
+    mm_free(b);
+    return complete;
+}
+
+static int forward_load(void) {
+    long n, j;
+    char *map = forward_table("build/core-libc-map.tsv", &n), *p = map;
+    if (!map) return 0;
+    for (j = 0; j < n; j++) if (map[j] == '\n') {
+        map[j] = 0;
+        if (*p && *p != '#') {
+            char *v[5];
+            if (!columns(p, v, 5)) return 0;
+            if (!cs_streq(v[0], "core_file")) {
+                if (nr == FM || !*v[0] || v[0][0] == '/' || cs_fnd(v[0], "..") ||
+                    (!cs_streq(v[3], "host") && !cs_streq(v[3], "libc"))) return 0;
+                rows[nr].file = v[0];
+                rows[nr++].name = v[2];
+            }
+        }
+        p = map + j + 1;
+    }
+    if (p != map + n || !nr) return 0;
+    char *facts_text = forward_table("exec/facts/libc99posix.tsv", &n);
+    if (!facts_text) return 0;
+    p = facts_text;
+    for (j = 0; j < n; j++) if (facts_text[j] == '\n') {
+        facts_text[j] = 0;
+        if (*p && *p != '#') {
+            char *v[4 + FT];
+            unsigned char k[FT];
+            if (!columns(p, v, 4 + FT)) return 0;
+            for (int t = 0; t < FT; t++) {
+                const char *s = v[3], *e = s;
+                if (cs_streq(s, "per-cell")) {
+                    s = e = v[4 + t];
+                    while (*e && *e != ':') e++;
+                    if (*e != ':') return 0;
+                } else while (*e) e++;
+                k[t] = forward_kind(s, (int)(e - s));
+                if (!k[t]) return 0;
+            }
+            for (int r = 0; r < nr; r++) if (cs_streq(rows[r].name, v[0]))
+                for (int t = 0; t < FT; t++) rows[r].kind[t] = k[t];
+        }
+        p = facts_text + j + 1;
+    }
+    int complete = p == facts_text + n;
+    mm_free(facts_text);
+    return complete && forward_intrinsics();
+}
+
+static int gaps_load(void) {
+    long n;
+    char *b = forward_table("build/libc-forward-gaps.tsv", &n);
+    if (!b) return 0;
+    char *p = b;
+    for (long i = 0; i < n; i++) if (b[i] == '\n') {
+        b[i] = 0;
+        if (p == b) {
+            if (!cs_streq(p, "symbol\ttarget\tcaller\treason\towner\texpiry")) return 0;
+        } else {
+            char *v[6];
+            if (ngaps == FM || !columns(p, v, 6)) return 0;
+            int t = target_index(v[1]);
+            const char *colon = cs_fnd(v[2], ":");
+            if (t < 0 || !*v[0] || !colon || colon == v[2] ||
+                colon[1] < '1' || colon[1] > '9' || !*v[3] || !*v[4] || !*v[5]) return 0;
+            for (const char *q = colon + 1; *q; q++) if (*q < '0' || *q > '9') return 0;
+            for (int k = 0; k < ngaps; k++) if (gaps[k].target == t &&
+                cs_streq(gaps[k].name, v[0]) && cs_streq(gaps[k].site, v[2])) return 0;
+            ForwardGap *g = &gaps[ngaps++];
+            g->name = v[0]; g->target = t; g->site = v[2]; g->reason = v[3];
+        }
+        p = b + i + 1;
+    }
+    return n > 0 && p == b + n;
+}
+
+static int gap_matches(int t, const char *name, const char *site, const char *why) {
+    for (int k = 0; k < ngaps; k++) {
+        ForwardGap *g = &gaps[k];
+        if (g->target == t && cs_streq(g->name, name) && cs_streq(g->site, site) && cs_streq(g->reason, why)) {
+            g->seen = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int white(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+static int forward_find(int lo, int hi, const char *s, long n) {
+    for (int r = lo; r < hi; r++) if (cs_word_eq(s, n, rows[r].name)) return r;
+    return -1;
+}
+
+/* A C probe bypasses the CX module planner, which only accepts a single
+   preprocessing unit. Mark the original text separately from expanded headers.
+   Markers around includes live under the same #if as the include itself. */
+static int forward_probe(const char *file, const char *probe, int lo, int hi) {
+    static const char on[] = "\n__lc_caller_on__\n", off[] = "\n__lc_caller_off__\n";
+    long n, i = 0, used = 0;
+    int line = 1;
+    char *src = forward_table(file, &n);
+    if (!src) return 0;
+    if (n <= 0 || n > (1L << 20)) { mm_free(src); return 0; }
+    long cap = n * 10 + 128;
+    char *clean = cs_dupn(src, n);
+    char *dst = mm_alloc((size_t)cap);
+    if (!clean || !dst) { mm_free(src); mm_free(clean); mm_free(dst); return 0; }
+    cs_strip_comments(clean, n);
+    if (tx_suffix(file, tx_len(file, 640), ".cx", 3)) {
+        static const char prelude[] = "#include <cx.h>\n";
+        mm_copy(dst, cap, prelude, sizeof prelude - 1);
+        used = sizeof prelude - 1;
+    }
+    mm_copy(dst + used, cap - used, on, sizeof on - 1);
+    used += sizeof on - 1;
+    while (i < n) {
+        long end = i, k = i, a, mark = i;
+        int include = 0;
+        while (end < n) {
+            if (src[end++] == '\n' && (end < 2 || src[end - 2] != '\\')) break;
+        }
+        while (k < end && white(clean[k]) && clean[k] != '\n') k++;
+        if (k < end && clean[k++] == '#') {
+            while (k < end && white(clean[k])) k++;
+            a = k;
+            while (k < end && cs_idch(clean[k])) k++;
+            include = cs_word_eq(clean + a, k - a, "include");
+            mark = end;
+            if (cs_word_eq(clean + a, k - a, "define")) {
+                while (k < end && white(clean[k])) k++;
+                while (k < end && cs_idch(clean[k])) k++;
+                if (k < end && clean[k] == '(') {
+                    while (k < end && clean[k] != ')') k++;
+                    if (k < end) k++;
+                }
+                mark = k;
+            }
+        }
+        if (include) {
+            if (mm_copy(dst + used, cap - used, off, sizeof off - 1)) goto bad;
+            used += sizeof off - 1;
+        }
+        /* Prefix mapped tokens before CPP, including local macro replacement
+           lists. An unused macro or inactive branch never emits its marker. */
+        long p = i;
+        while (p < end) {
+            if (p >= mark && cs_idstart(clean[p])) {
+                long q = p + 1;
+                while (q < end && cs_idch(clean[q])) q++;
+                if (forward_find(lo, hi, clean + p, q - p) >= 0) {
+                    if (cx_fmt(dst + used, cap - used, " __lc_loc_%d ", line)) goto bad;
+                    used += tx_len(dst + used, 32);
+                }
+                if (mm_copy(dst + used, cap - used, src + p, q - p)) goto bad;
+                used += q - p; p = q;
+            } else {
+                if (used == cap) goto bad;
+                if (src[p] == '\n') line++;
+                dst[used++] = src[p++];
+            }
+        }
+        if (include) {
+            if (mm_copy(dst + used, cap - used, on, sizeof on - 1)) goto bad;
+            used += sizeof on - 1;
+        }
+        i = end;
+    }
+    int ok = cx_write(probe, dst, (size_t)used) == 0;
+    mm_free(dst); mm_free(clean); mm_free(src);
+    return ok;
+bad:
+    mm_free(dst); mm_free(clean); mm_free(src);
+    return 0;
+}
+
+
+static int forward_tokens(char *s, long n, int lo, int hi) {
+    int caller = 0, depth = 0, parens = 0, st = 0, init = 0;
+    int head = -1, body = -1, wrap = 0, body_static = 0;
+    int line = 0;
+    char prev = 0;
+    cs_strip_comments(s, n);
+    for (long i = 0; i < n;) {
+        char c = s[i];
+        if (white(c)) { i++; continue; }
+        if (cs_idstart(c)) {
+            long a = i++, next;
+            while (i < n && cs_idch(s[i])) i++;
+            next = i;
+            while (next < n && white(s[next])) next++;
+            if (cs_word_eq(s + a, i - a, "__lc_caller_on__")) { caller = 1; line = 0; continue; }
+            if (cs_word_eq(s + a, i - a, "__lc_caller_off__")) { caller = 0; line = 0; continue; }
+            if (i - a > 9 && tx_prefix(s + a, i - a, "__lc_loc_", 9)) {
+                line = 0;
+                for (long q = a + 9; q < i; q++) {
+                    if (s[q] < '0' || s[q] > '9' || line > (1 << 20)) return 0;
+                    line = line * 10 + s[q] - '0';
+                }
+                continue;
+            }
+            if (c == 's' && depth == 0 && parens == 0 && cs_word_eq(s + a, i - a, "static")) st = 1;
+            if (body >= 0 && c == '_' && next < n && s[next] == '(' &&
+                (cs_word_eq(s + a, i - a, "__hostcall") || cs_word_eq(s + a, i - a, "__hostcall12"))) wrap = 1;
+            int r = forward_find(lo, hi, s + a, i - a);
+            if (r >= 0 && prev != '.') {
+                if (caller && (depth || init) && !(rows[r].intrinsic && next < n && s[next] == '(')) {
+                    if (nrefs == FM || !line) return 0;
+                    refs[nrefs].row = r; refs[nrefs++].line = line;
+                }
+                if (depth == 0 && !parens && !init && next < n && s[next] == '(') head = r;
+            }
+            prev = c;
+            continue;
+        }
+        if (c == '(') parens++;
+        else if (c == ')' && parens > 0) parens--;
+        else if (c == '{') {
+            if (!depth) {
+                body = !init && !parens ? head : -1;
+                body_static = st;
+                wrap = 0;
+            }
+            depth++;
+        } else if (c == '}' && depth && !--depth) {
+            if (body >= 0) rows[body].body = body_static ? (wrap ? FC_WRAP : FC_OWN) : FC_LOCAL;
+            head = body = -1; st = init = 0;
+        } else if (c == ';' && !depth && !parens) { head = -1; st = init = 0; }
+        else if (c == '=' && !depth && !parens) init = 1;
+        prev = c;
+        i++;
+    }
+    return 1;
+}
+
+static int forward_target(int t, int mode, const char *scratch) {
+    char probe[700], inc[700];
+    int refused = 0, checked = 0;
+    if (cx_fmt(probe, sizeof probe, "%s/probe.c", scratch) ||
+        cx_fmt(inc, sizeof inc, "%s/include", root)) return 2;
+    for (int lo = 0; lo < nr;) {
+        int hi = lo + 1;
+        char *file = rows[lo].file;
+        char quote[700], *buf = 0;
+        long pn = tx_len(file, sizeof quote);
+        size_t nn = 0;
+        while (hi < nr && cs_streq(rows[hi].file, file)) hi++;
+        while (pn > 0 && file[pn - 1] != '/') pn--;
+        if (cx_fmt(quote, sizeof quote, "%s/%.*s", root, (int)pn, file) || !forward_probe(file, probe, lo, hi)) return 2;
+        char *av[] = {"sh", "./unisacc.com", "-E", "--target", (char *)targets[t],
+                      "-D__UNISA_FTRIM_LIBC=0", "-nostdinc", "-I", inc, "-iquote", quote, probe, 0};
+        int rc = cx_runv_timeout(av, 5, &buf, &nn);
+        if (rc || !buf || !nn) {
+            sy_eprintf("FORWARD_ERROR\t%s\t%s\tpreprocess=%d\n%s\n", targets[t], file, rc, buf ? buf : "");
+            mm_free(buf);
+            return 2;
+        }
+        for (int k = lo; k < hi; k++) rows[k].body = 0;
+        nrefs = 0;
+        int decoded = forward_tokens(buf, (long)nn, lo, hi);
+        mm_free(buf);
+        if (!decoded) { sy_eprintf("FORWARD_ERROR\t%s\t%s\tmissing-reference-location\n", targets[t], file); return 2; }
+        checked += hi - lo;
+        for (int k = 0; k < nrefs; k++) {
+            ForwardRow *r = &rows[refs[k].row];
+            const char *why = 0;
+            if (r->kind[t] == FC_NA) why = "n/a-has-reference";
+            else if (r->kind[t] == FC_WRAP && r->body != FC_WRAP) why = "not-host-wrap";
+            else if (!r->body) why = "bare-host-export";
+            if (why) {
+                char site[800];
+                int dup = 0;
+                for (int q = 0; q < k; q++) if (refs[q].row == refs[k].row && refs[q].line == refs[k].line) dup = 1;
+                if (dup) continue;
+                if (cx_fmt(site, sizeof site, "%s:%d", file, refs[k].line)) return 2;
+                if (mode == FW_INVENTORY) {
+                    const char *owner = t < 4 ? "ompcdx2" : "agy0";
+                    const char *expiry = t < 2 ? "linux-wrap-follow-up" : t < 4 ? "v0.2.18" : "next-sys-pin";
+                    sy_printf("FORWARD_GAP\t%s\t%s\t%s\t%s\t%s\t%s\n", r->name, targets[t], site, why, owner, expiry);
+                } else if (mode == FW_RATCHET && gap_matches(t, r->name, site, why))
+                    sy_printf("FORWARD_KNOWN\t%s\t%s\t%s\t%s\n", targets[t], site, r->name, why);
+                else {
+                    sy_printf("FORWARD_REFUSE\t%s\t%s\t%s\t%s\tline=%d\n", targets[t], file, r->name, why, refs[k].line);
+                    refused++;
+                }
+            }
+        }
+        lo = hi;
+    }
+    if (mode == FW_RATCHET) for (int k = 0; k < ngaps; k++) if (gaps[k].target == t && !gaps[k].seen) {
+        sy_printf("FORWARD_STALE\t%s\t%s\t%s\t%s\n", targets[t], gaps[k].site, gaps[k].name, gaps[k].reason);
+        refused++;
+    }
+    sy_printf("FORWARD_TARGET\t%s\tchecked=%d\trefused=%d\n", targets[t], checked, refused);
+    return refused != 0;
+}
+
+static int forward_one(int t, int mode) {
+    char scratch[700];
+    if (!forward_load()) { sy_eprintf("FORWARD_ERROR\tinvalid facts or caller map\n"); return 2; }
+    if (mode == FW_RATCHET && !gaps_load()) { sy_eprintf("FORWARD_ERROR\tinvalid libc-forward-gaps.tsv\n"); return 2; }
+    if (sy_mkdtemp(sy_tmpdir(), "libc-forward-", scratch, sizeof scratch)) return 2;
+    int rc = forward_target(t, mode, scratch);
+    if (cx_rmtree(scratch)) return 2;
+    if (!rc) sy_printf("FORWARD_CHECK\tok\n");
+    return rc;
+}
+
+/* Isolate each target and keep the complete check within the derive window. */
+static int forward_all(int mode) {
+    int pid[FT], fd[FT], rc = 0;
+    const char *flag = mode == FW_RATCHET ? "--forward-ratchet" : mode == FW_INVENTORY ? "--forward-inventory" : "--forward-check";
+    for (int t = 0; t < FT; t++) {
+        char *av[] = {"./tools/bound", "26", "sh", "./unisacc.com", "tools/libc-decl-scan.cx", "--",
+                      (char *)flag, "--target", (char *)targets[t], "--root", (char *)root, 0};
+        pid[t] = sy_spawn_pipe(av, 0, 0, &fd[t], 0);
+        if (pid[t] < 0) { sy_eprintf("FORWARD_ERROR\t%s\tspawn=%d\n", targets[t], pid[t]); rc = 2; }
+    }
+    for (int t = 0; t < FT; t++) if (pid[t] > 0) {
+        char buf[4096];
+        long n;
+        int exited = 0, code = 2;
+        while ((n = sy_read(fd[t], buf, sizeof buf)) > 0)
+            if (sy_write_all(1, buf, n) < 0) rc = 2;
+        sy_close(fd[t]);
+        int w = sy_wait_status(pid[t], 0, &exited, &code, 0);
+        if (n < 0 || w != pid[t] || !exited || code > 1) rc = 2;
+        else if (code && !rc) rc = 1;
+    }
+    return rc;
 }
 
 static int emit(const char *rel, char *buf, long n, int write_mode) {
@@ -281,20 +709,32 @@ static int emit(const char *rel, char *buf, long n, int write_mode) {
 
 int main(int argc, char **argv) {
     int a, mode = 0, i;
+    const char *target = 0;
     const char *hdr = "# header\tname\tkind\tin_libc99posix\tline\n";
     for (a = 1; a < argc; a++) {
         if (cs_streq(argv[a], "--write")) mode = 1;
         else if (cs_streq(argv[a], "--check")) mode = 2;
         else if (cs_streq(argv[a], "--summary")) mode = 3;
+        else if (cs_streq(argv[a], "--forward-check")) mode = FW_STRICT;
+        else if (cs_streq(argv[a], "--forward-inventory")) mode = FW_INVENTORY;
+        else if (cs_streq(argv[a], "--forward-ratchet")) mode = FW_RATCHET;
+        else if (cs_streq(argv[a], "--target") && a + 1 < argc) target = argv[++a];
         else if (cs_streq(argv[a], "--root") && a + 1 < argc) root = argv[++a];
-        else { sy_printf("usage: libc-decl-scan.cx -- --write|--check|--summary [--root DIR]\n"); return 2; }
+        else goto usage;
     }
-    if (!mode) { sy_printf("usage: libc-decl-scan.cx -- --write|--check|--summary [--root DIR]\n"); return 2; }
+    if (!mode || (target && mode < FW_STRICT)) goto usage;
+    if (target) {
+        i = target_index(target);
+        if (i < 0) goto usage;
+        return forward_one(i, mode);
+    }
+    if (mode >= FW_STRICT) return forward_all(mode);
     out = mm_alloc(OUTCAP);
     mm_copy(out, OUTCAP, hdr, tx_len(hdr, 100));
     outn = tx_len(hdr, 100);
     load_facts();
-    scan_dir();
+    i = scan_dir();
+    if (i < 0) { sy_eprintf("REFUSE\tinclude-scan\trc=%d\n", i); return 2; }
     if (mode == 3) {
         for (i = 0; i < nh; i++) if (hall[i]) sy_printf("GAP\t%s\tno=%d\tall=%d\n", hnames[i], hno[i], hall[i]);
         sy_printf("TOTAL\trows=%d\tno=%d\n", total, nno);
@@ -303,6 +743,19 @@ int main(int argc, char **argv) {
     {
         int rc = emit("build/libc-decls.tsv", out, outn, mode == 1);
         if (mode == 1 && !rc) sy_printf("WROTE\trows=%d\tno=%d\theaders=%d\n", total, nno, nh);
+        if (mode == 2) {
+            char path[700];
+            if (cx_fmt(path, sizeof path, "%s/build/core-libc-map.tsv", root)) return 2;
+            int mapped = sy_exists(path);
+            if (mapped < 0 || (mapped == 0 && cs_streq(root, "."))) return 2;
+            if (mapped == 1) {
+                int gate = forward_all(FW_RATCHET);
+                if (gate > rc) rc = gate;
+            }
+        }
         return rc;
     }
+usage:
+    sy_printf("usage: libc-decl-scan.cx -- --write|--check|--summary|--forward-check|--forward-inventory|--forward-ratchet [--target TARGET] [--root DIR]\n");
+    return 2;
 }

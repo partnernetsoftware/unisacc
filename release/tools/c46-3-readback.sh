@@ -7,12 +7,13 @@ ROOT=${1:?repository root}; TAG=${2:?release tag}; OUT=${3:?new absolute output 
 DRAFT=${READBACK_EXPECT_DRAFT:-false}
 case "$DRAFT" in true|false) ;; *) exit 2;; esac
 cd "$ROOT"
+. ./tools/repo-identity.sh
 mkdir "$OUT"
-gh release view "$TAG" --repo partnernetsoftware/unisacc --json tagName,isDraft,isPrerelease,targetCommitish --jq "if .isDraft == $DRAFT and .isPrerelease == false and .targetCommitish == \"44182b4059d51191cb021241c666b521bf34b2ad\" then . else error(\"release metadata mismatch\") end"
+gh release view "$TAG" --repo "$REPO_SLUG" --json tagName,isDraft,isPrerelease,targetCommitish --jq "if .isDraft == $DRAFT and .isPrerelease == false and .targetCommitish == \"44182b4059d51191cb021241c666b521bf34b2ad\" then . else error(\"release metadata mismatch\") end"
 if [ "$DRAFT" = false ]; then
-  test "$(gh api "repos/partnernetsoftware/unisacc/git/ref/tags/$TAG" --jq .object.sha)" = 44182b4059d51191cb021241c666b521bf34b2ad
+  test "$(gh api "repos/$REPO_SLUG/git/ref/tags/$TAG" --jq .object.sha)" = 44182b4059d51191cb021241c666b521bf34b2ad
 fi
-gh release download "$TAG" --repo partnernetsoftware/unisacc --dir "$OUT"
+gh release download "$TAG" --repo "$REPO_SLUG" --dir "$OUT"
 (cd "$OUT" && printf '%s\n' \
  '884adfef1815e87750c86c7036d3074552a66ce18dfa855588ab279c2aa99fcf  unisacc.com' \
  '29e13aeb8c62a09c0323a9d86dcd51ab8b35684696264b3fc66571d79654ef6c  pkg.bin' \

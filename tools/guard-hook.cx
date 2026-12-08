@@ -183,13 +183,12 @@ static int ver_branch_ok(const char *nm0, int allow_main) {
     char *nm = strip_q(nm0);
     if (!*nm || hasc(nm, '$') || hasc(nm, '`')) return 1;
     if (allow_main && eq(nm, "main")) return 1;
-    if (sw(nm, "devsvc") || own_canonical_lane(nm)) return 1;
     return nm[0] == 'v' && rs_version(nm + 1);
 }
 static char GB[512];
 static const char *branch_bad(const char *nm, int allow_main) {
     if (ver_branch_ok(nm, allow_main)) return 0;
-    if (cx_fmt(GB, sizeof GB, "git 创建分支 %s:请用 devsvc branch create --owner OWNER --unit UNIT 从任务表建分支(版本分支仅限 vX.Y.Z,补丁放 ~/.local/share/unisacc/research/)", strip_q(nm)) != 0) GB[0] = 0;
+    if (cx_fmt(GB, sizeof GB, "git 创建分支 %s:只准 vX.Y.Z 版本分支,工作树 .claude/worktrees/vX.Y.Z(所有者 2026-12-08 令),不建自定义名分支", strip_q(nm)) != 0) GB[0] = 0;
     return GB;
 }
 static int in_repo_dir(const char *d) { long rl = sl(REPO); return !*d || eq(d, REPO) || (sw(d, REPO) && d[rl] == '/'); }
@@ -278,7 +277,7 @@ static int owner_is_cc(const char *ow_raw) {
     const char *s = drop_pane_pfx(n);
     return eq(s, "cc");
 }
-static char *resolve_window_wtree(const char *ow_raw, const char *cur, char **hint_out) {
+static char *resolve_window_wtree(const char *ow_raw, const char *cur) {
     char *n = norm_ow_str(ow_raw);
     const char *s = drop_pane_pfx(n);
     char *prefix = cat2(REPO, "/.claude/worktrees/");
@@ -294,30 +293,11 @@ static char *resolve_window_wtree(const char *ow_raw, const char *cur, char **hi
                 rc = sy_lstat(legacy, &st);
                 if (!rc) wt = legacy;
             }
-            if (hint_out) *hint_out = wt;
             if (rc != -ENOENT && (rc || st.kind != 'd')) return 0;
             return wt;
         }
     }
-    {
-        char *cwt = own_wtree_root(cur);
-        if (cwt) {
-            if (hint_out) *hint_out = cwt;
-            return cwt;
-        }
-    }
-    if (hint_out) {
-        const char *ag = envs("UNISACC_AGENT");
-        char *an = norm_ow_str(ag ? ag : "");
-        const char *as = drop_pane_pfx(an);
-        if (*as && !eq(as, "cc")) {
-            char *leaf = sw(as, "w-") || sw(as, "v-") ? sdup(as) : cat2("w-", as);
-            *hint_out = cat2(prefix, leaf);
-        } else {
-            *hint_out = cat2(prefix, "w-<DEVSVC_OWNER>");
-        }
-    }
-    return 0;
+    return own_wtree_root(cur);
 }
 /* 共享检出防误操作写守卫(威胁模型:防止协作窗口误写共享检出或非本窗口工作树,非对抗边界;
  * 调用方自报的 DEVSVC_OWNER 仅作协作窗口路由标识,不作身份认证;
@@ -357,10 +337,22 @@ static char *canon_strict(const char *base, const char *p) {
     }
     return *done ? done : sdup("/");
 }
-static char *shared_checkout_refuse_msg(const char *ow_raw, const char *hint_wt) {
+static const char *version_worktree_hint(const char *cur) {
+    char *prefix = cat2(REPO, "/.claude/worktrees/");
+    if (cur && sw(cur, prefix)) {
+        const char *leaf = cur + sl(prefix), *end = leaf;
+        while (*end && *end != '/') end++;
+        if (leaf[0] == 'v') {
+            char *name = dupn(leaf, end - leaf);
+            if (rs_version(name + 1)) return cat2(prefix, name);
+        }
+    }
+    return ".claude/worktrees/v<X.Y.Z>";
+}
+static char *shared_checkout_refuse_msg(const char *ow_raw, const char *cur) {
     char *ow_n = norm_ow_str(ow_raw);
-    return fmt("共享检出写保护(协作窗口防误操作守卫,调用方自报 DEVSVC_OWNER=%s,非身份认证):非集成者不得写共享检出或非本窗口工作树,请用 devsvc branch create --owner OWNER 在本窗口工作树 %s 内修改(只读验收用 devsvc accept-tree --commit REV)",
-               *ow_n ? ow_n : "unset", hint_wt ? hint_wt : ".claude/worktrees/w-<DEVSVC_OWNER>");
+    return fmt("共享检出写保护(协作窗口防误操作守卫,调用方自报 DEVSVC_OWNER=%s,非身份认证):非集成者不得写共享检出或非本窗口工作树,请在版本工作树 %s 内修改(只准 vX.Y.Z 分支与 .claude/worktrees/vX.Y.Z,所有者 2026-12-08 令;只读验收用 devsvc accept-tree --commit REV)",
+               *ow_n ? ow_n : "unset", version_worktree_hint(cur));
 }
 static char *accept_tree_write_bad(const char *raw_path, const char *cur, const char *flow_root) {
     char *p, *base, *can_p;
@@ -380,27 +372,27 @@ static char *accept_tree_write_bad(const char *raw_path, const char *cur, const 
     return 0;
 }
 static char *shared_checkout_write_bad(const char *raw_path, const char *cur, const char *flow_root, const char *ow_raw) {
-    char *p, *base, *can_p, *own_wt, *hint_wt = 0;
+    char *p, *base, *can_p, *own_wt;
     char *at = accept_tree_write_bad(raw_path, cur, flow_root);
     if (at) return at;
     if (owner_is_cc(ow_raw)) return 0;
-    own_wt = resolve_window_wtree(ow_raw, cur, &hint_wt);
-    if (!raw_path || !*raw_path) return shared_checkout_refuse_msg(ow_raw, hint_wt);
+    own_wt = resolve_window_wtree(ow_raw, cur);
+    if (!raw_path || !*raw_path) return shared_checkout_refuse_msg(ow_raw, cur);
     p = repl_home(strip_q(raw_path));
     if (*JOB) p = repl_var(p, "CLAUDE_JOB_DIR", JOB);
-    if (!*p || hasc(p, '$') || hasc(p, '`')) return shared_checkout_refuse_msg(ow_raw, hint_wt);
+    if (!*p || hasc(p, '$') || hasc(p, '`')) return shared_checkout_refuse_msg(ow_raw, cur);
     base = (flow_root && *flow_root) ? repl_home(strip_q(flow_root)) : sdup(cur && *cur ? cur : "");
     if (*JOB && *base) base = repl_var(base, "CLAUDE_JOB_DIR", JOB);
     if (p[0] != '/' && (!*base || base[0] != '/' || hasc(base, '$') || hasc(base, '`')))
-        return shared_checkout_refuse_msg(ow_raw, hint_wt);
+        return shared_checkout_refuse_msg(ow_raw, cur);
     can_p = canon_strict(base, p);
-    if (!can_p) return shared_checkout_refuse_msg(ow_raw, hint_wt);
+    if (!can_p) return shared_checkout_refuse_msg(ow_raw, cur);
     if (!under(can_p, REPO) && !under(can_p, canon(REPO))) return 0;
     if (own_wt) {
         char *can_wt = canon_strict("", own_wt);
         if (can_wt && under(can_p, can_wt) && !eq(can_p, can_wt)) return 0;
     }
-    return shared_checkout_refuse_msg(ow_raw, hint_wt);
+    return shared_checkout_refuse_msg(ow_raw, cur);
 }
 /* a path containing a ".." component before normalization is refused outright */
 static int has_dotdot(const char *p) {
@@ -1189,8 +1181,8 @@ static int sgm_is_all_target(const char *tgt) {
 }
 static int sgm_valid_branch(const char *nm, int legacy_switch) {
     if (!nm || !*nm) return 1;
-    if (eq(nm, "main") || sw(nm, "devsvc")) return 1;
-    if (own_canonical_lane(nm) || (legacy_switch && sw(nm, "v/") && own_agent_lane(nm))) return 1;
+    (void)legacy_switch;
+    if (eq(nm, "main")) return 1;
     if (nm[0] == 'v' && rs_version(nm + 1)) return 1;
     return 0;
 }
@@ -1218,7 +1210,7 @@ static char *sgm_check_branch_name(const char *text) {
                 if (e > q) {
                     char *br = dupn(text + q, e - q);
                     if (!sgm_valid_branch(br, eq(pats[pi], "切分支 ")))
-                        return fmt("SEND-GATE[BRANCH-NAME] 拒绝:不规范分支名 '%s'(仅允许 main / v0.N.M / devsvc* / w/AGENTNAME，兼容旧 v/AGENTNAME)", br, 0);
+                        return fmt("SEND-GATE[BRANCH-NAME] 拒绝:不规范分支名 '%s'(仅允许 main / vX.Y.Z,工作树 .claude/worktrees/vX.Y.Z;所有者 2026-12-08 令)", br, 0);
                 }
                 p = e > q ? e : p + pl;
             } else p++;

@@ -374,6 +374,58 @@ static int materialized_cases(const char *tool, const char *base, int *assertion
     return sy_unsetenv("UNISACC_STD_CACHE") ? 2 : 0;
 }
 
+/* (23) mixed materialized directories: REV tracks only contract-owned leaves (textx deflate.cx or
+ * sysx aliases) while pinned leaves are materialized via --copy into the same directory. */
+static int materialized_mixed_cases(const char *tool, const char *base, int *assertions, int *failed) {
+    const FixturePin tpin = {"textx", "pkgs/textx", "ext/textx", "chain", "build.cx", "/* pinned */\n", 0};
+    const FixturePin spin = {"sysx", "pkgs/sysx", "ext/sysx", "kernel", "run.cx", "/* run */\n", 0};
+    char repo[4400], cache[4400], mdir[4400], leaf[4400], own[4400], extra[4400], out[1024], good[64], noown[64], bad[64];
+    if (cx_fmt(cache, sizeof cache, "%s/mixed-cache", base) || sy_mkdir_all(cache, 0700) ||
+        sy_setenv("UNISACC_STD_CACHE", cache, 1)) return 2;
+
+    /* textx mixed materialized: deflate.cx committed, build.cx copied */
+    if (cx_fmt(repo, sizeof repo, "%s/mixed-textx", base) || sy_mkdir_all(repo, 0700) ||
+        run_git(repo, "init", "-q", 0, out, sizeof out) || fixture_files(repo, &tpin, 1, 0) ||
+        commit_repo(repo, noown, sizeof noown) ||
+        cx_fmt(mdir, sizeof mdir, "%s/ext/textx", repo) || sy_mkdir_all(mdir, 0700) ||
+        cx_fmt(own, sizeof own, "%s/deflate.cx", mdir) || sy_write_file(own, "/* retained */\n", 15, 0644) ||
+        commit_repo(repo, good, sizeof good) ||
+        cx_fmt(leaf, sizeof leaf, "%s/build.cx", mdir) || sy_write_file(leaf, tpin.data, strlen(tpin.data), 0644)) return 2;
+    fixture_expect(tool, repo, good, "chain", "textx", "ext-pin-mixed-textx-ok", "EXT_PIN\tOK\tpackage=textx\t", "EXT_PIN\tREFUSE", 0, assertions, failed);
+    /* forged retained in snapshot when not committed in rev */
+    fixture_expect(tool, repo, noown, "chain", "textx", "ext-pin-mixed-textx-uncommitted-retained-refused",
+                   "reason=unexpected-mirror-file\tpackage=textx\tpath=ext/textx/deflate.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (cx_fmt(extra, sizeof extra, "%s/extra.cx", mdir) || sy_write_file(extra, "x\n", 2, 0644)) return 2;
+    fixture_expect(tool, repo, good, "chain", "textx", "ext-pin-mixed-textx-extra-refused",
+                   "reason=unexpected-mirror-file\tpackage=textx\tpath=ext/textx/extra.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (sy_unlink(extra) || sy_write_file(leaf, "/* tamper */\n", 13, 0644)) return 2;
+    fixture_expect(tool, repo, good, "chain", "textx", "ext-pin-mixed-textx-byte-refused",
+                   "reason=mirror-digest-mismatch\tpackage=textx\tpath=ext/textx/build.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (sy_write_file(leaf, tpin.data, strlen(tpin.data), 0644) || sy_unlink(own)) return 2;
+    fixture_expect(tool, repo, good, "chain", "textx", "ext-pin-mixed-textx-missing-retained-refused",
+                   "reason=mirror-file-missing\tpackage=textx\tpath=deflate.cx", "EXT_PIN\tOK", 1, assertions, failed);
+
+    /* sysx mixed materialized: fd.cx alias committed, run.cx copied */
+    if (cx_fmt(repo, sizeof repo, "%s/mixed-sysx", base) || sy_mkdir_all(repo, 0700) ||
+        run_git(repo, "init", "-q", 0, out, sizeof out) || fixture_files(repo, &spin, 1, 0) ||
+        cx_fmt(mdir, sizeof mdir, "%s/ext/sysx", repo) || sy_mkdir_all(mdir, 0700) ||
+        cx_fmt(own, sizeof own, "%s/fd.cx", mdir) || sy_symlink("../../cx/sys/fd.cx", own) ||
+        commit_repo(repo, good, sizeof good) ||
+        cx_fmt(leaf, sizeof leaf, "%s/run.cx", mdir) || sy_write_file(leaf, spin.data, strlen(spin.data), 0644)) return 2;
+    fixture_expect(tool, repo, good, "kernel", "sysx", "ext-pin-mixed-sysx-ok", "EXT_PIN\tOK\tpackage=sysx\t", "EXT_PIN\tREFUSE", 0, assertions, failed);
+    if (cx_fmt(extra, sizeof extra, "%s/tty.cx", mdir) || sy_symlink("../../cx/sys/tty.cx", extra)) return 2;
+    fixture_expect(tool, repo, good, "kernel", "sysx", "ext-pin-mixed-sysx-uncommitted-alias-refused",
+                   "reason=unexpected-mirror-file\tpackage=sysx\tpath=ext/sysx/tty.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (sy_unlink(extra) || cx_fmt(extra, sizeof extra, "%s/unknown.cx", mdir) || sy_symlink("../../cx/sys/fd.cx", extra)) return 2;
+    fixture_expect(tool, repo, good, "kernel", "sysx", "ext-pin-mixed-sysx-unknown-alias-refused",
+                   "reason=unexpected-mirror-file\tpackage=sysx\tpath=ext/sysx/unknown.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (sy_unlink(extra) || sy_unlink(leaf) || fixture_link(own, "../../cx/text/fd.cx") ||
+        commit_repo(repo, bad, sizeof bad) || sy_write_file(leaf, spin.data, strlen(spin.data), 0644)) return 2;
+    fixture_expect(tool, repo, bad, "kernel", "sysx", "ext-pin-mixed-sysx-retargeted-committed-alias-refused",
+                   "reason=invalid-link-target\tpackage=sysx\tpath=ext/sysx/fd.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    return sy_unsetenv("UNISACC_STD_CACHE") ? 2 : 0;
+}
+
 int main(int argc, char **argv) {
     const char *root = (argc >= 2 && argv[1][0]) ? argv[1] : ".";
     char tool[4400], base[4400], repo[4400], snap[4400], snap_sp[4400], rev[64], rev_empty[64], out[4096];
@@ -741,9 +793,124 @@ int main(int argc, char **argv) {
         } else printf("PASS\text-pin-zero-oid-refused\n");
     }
 
+    /* 19. Off-main cx-pkgs commit -> commit-not-on-main (red), then merge to main -> OK (green) */
+    {
+        char pk[4200], cmd[8192], side_oid[64], rev_om[64], pbuf[512], bout[8192];
+        int cut = 0, rc2 = -1;
+        if (cx_fmt(pk, sizeof pk, "%s/offmain-pk", base)) return 2;
+        if (cx_fmt(cmd, sizeof cmd,
+            "set -e; mkdir -p %s; cd %s; git init -q -b main .; "
+            "printf 'a\\n' > a; git add a; git -c user.name=t -c user.email=t@t commit -qm init; "
+            "git checkout -q -b side; printf 'b\\n' > b; git add b; git -c user.name=t -c user.email=t@t commit -qm side; "
+            "git rev-parse HEAD; git checkout -q main", pk, pk)) return 2;
+        {
+            char *av[] = {"sh", "-c", cmd, 0};
+            if (sy_run(av, bout, sizeof bout, &cut) != 0) return 2;
+        }
+        if (tx_copy(side_oid, sizeof side_oid, bout, 40)) return 2;
+        if (cx_fmt(pbuf, sizeof pbuf, "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\nsqlite\tcx-pkgs\t%s\tpkgs/sqlite\text/sqlite\t4d200845e6337c3a6ff5f99f36de6b22df2225a5e9018d09b27ce9af71007156\tchain\n", side_oid)) return 2;
+        copy_file(sm, rm, 0644); copy_file(sm, dm, 0644);
+        sy_write_file(rp, pbuf, tx_len(pbuf, sizeof pbuf), 0644);
+        sy_write_file(dp, pbuf, tx_len(pbuf, sizeof pbuf), 0644);
+        if (commit_repo(repo, rev_om, sizeof rev_om) != 0) return 2;
+        {
+            char *av1[] = {"sh", "./unisacc.com", (char *)tool, "--", "verify", "--repo", repo, "--rev", rev_om, "--root", snap, "--cxpkgs", pk, 0};
+            out[0] = 0;
+            rc = sy_run(av1, out, sizeof out, &cut);
+        }
+        int red_ok = (rc == 1 && tx_contains(out, tx_len(out, sizeof out), "reason=commit-not-on-main", 25));
+        if (cx_fmt(cmd, sizeof cmd, "git -C %s merge --no-edit -q side", pk)) return 2;
+        {
+            char *avm[] = {"sh", "-c", cmd, 0};
+            if (sy_run(avm, bout, sizeof bout, &cut) != 0) return 2;
+        }
+        {
+            char *av2[] = {"sh", "./unisacc.com", (char *)tool, "--", "verify", "--repo", repo, "--rev", rev_om, "--root", snap, "--cxpkgs", pk, 0};
+            out[0] = 0;
+            rc2 = sy_run(av2, out, sizeof out, &cut);
+        }
+        assertions++;
+        if (!red_ok || rc2 != 0 || !tx_contains(out, tx_len(out, sizeof out), "EXT_PIN\tOK\tpackage=sqlite", 25)) {
+            failed++; printf("FAIL\text-pin-off-main-refused\tred=%d\trc=%d\trc2=%d\n", red_ok, rc, rc2);
+        } else printf("PASS\text-pin-off-main-refused\n");
+    }
+
+    /* 20. --write / --check roundtrip: tamper one sha -> --check red -> --write restores byte-identical */
+    {
+        char pk[4200], wr[4200], wfiles[4400], wp[4400], wm[4400], cmd[8192], head_oid[64], bout[8192];
+        int cut = 0, rc_w1 = -1, rc_c1 = -1, rc_c2 = -1, rc_w2 = -1, rc_c3 = -1;
+        if (cx_fmt(pk, sizeof pk, "%s/sync-pk", base) ||
+            cx_fmt(wr, sizeof wr, "%s/sync-root", base) ||
+            cx_fmt(wfiles, sizeof wfiles, "%s/build/ext-package-files", wr) ||
+            cx_fmt(wp, sizeof wp, "%s/build/ext-package-pins.tsv", wr) ||
+            cx_fmt(wm, sizeof wm, "%s/build/ext-package-files/sys.tsv", wr)) return 2;
+        if (cx_fmt(cmd, sizeof cmd,
+            "set -e; mkdir -p %s/std/sys/tests; cd %s; git init -q -b main .; "
+            "printf 'int a = 1;\\n' > std/sys/a.cx; printf 'int skip = 2;\\n' > std/sys/tests/skip.cx; "
+            "git add .; git -c user.name=t -c user.email=t@t commit -qm init; "
+            "git rev-parse HEAD", pk, pk)) return 2;
+        {
+            char *av[] = {"sh", "-c", cmd, 0};
+            if (sy_run(av, bout, sizeof bout, &cut) != 0) return 2;
+        }
+        if (tx_copy(head_oid, sizeof head_oid, bout, 40)) return 2;
+        sy_mkdir_all(wfiles, 0700);
+        {
+            char init_pins[512];
+            if (cx_fmt(init_pins, sizeof init_pins,
+                "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\n"
+                "sys\tcx-pkgs\t0000000000000000000000000000000000000000\tstd/sys\tcx/sys\t0000000000000000000000000000000000000000000000000000000000000000\tproduct\n")) return 2;
+            sy_write_file(wp, init_pins, tx_len(init_pins, sizeof init_pins), 0644);
+        }
+        {
+            char *av[] = {"sh", "./unisacc.com", (char *)tool, "--", "--write", "--package", "sys", "--commit", head_oid, "--cxpkgs", pk, "--root", wr, 0};
+            out[0] = 0; rc_w1 = sy_run(av, out, sizeof out, &cut);
+        }
+        {
+            char *av[] = {"sh", "./unisacc.com", (char *)tool, "--", "--check", "--package", "sys", "--cxpkgs", pk, "--root", wr, 0};
+            out[0] = 0; rc_c1 = sy_run(av, out, sizeof out, &cut);
+        }
+        unsigned char *orig_m = 0, *restored_m = 0;
+        int64_t orig_n = 0, restored_n = 0;
+        (void)sy_read_file(wm, &orig_m, &orig_n, 65536);
+        /* Hand-edit one sha character in sys.tsv -> --check must go red */
+        if (orig_m && orig_n > 10) {
+            unsigned char *tampered = mm_alloc(orig_n);
+            for (int64_t k = 0; k < orig_n; k++) tampered[k] = orig_m[k];
+            tampered[orig_n - 2] = (tampered[orig_n - 2] == '0') ? '1' : '0';
+            sy_write_file(wm, (const char *)tampered, orig_n, 0644);
+            mm_free(tampered);
+        }
+        {
+            char *av[] = {"sh", "./unisacc.com", (char *)tool, "--", "--check", "--package", "sys", "--cxpkgs", pk, "--root", wr, 0};
+            out[0] = 0; rc_c2 = sy_run(av, out, sizeof out, &cut);
+        }
+        int drift_red = (rc_c2 == 1 && tx_contains(out, tx_len(out, sizeof out), "EXT_PIN_GEN\tDRIFT", 17));
+        {
+            char *av[] = {"sh", "./unisacc.com", (char *)tool, "--", "--write", "--package", "sys", "--commit", head_oid, "--cxpkgs", pk, "--root", wr, 0};
+            out[0] = 0; rc_w2 = sy_run(av, out, sizeof out, &cut);
+        }
+        {
+            char *av[] = {"sh", "./unisacc.com", (char *)tool, "--", "--check", "--package", "sys", "--cxpkgs", pk, "--root", wr, 0};
+            out[0] = 0; rc_c3 = sy_run(av, out, sizeof out, &cut);
+        }
+        (void)sy_read_file(wm, &restored_m, &restored_n, 65536);
+        int byte_eq = (orig_m && restored_m && orig_n == restored_n &&
+                       tx_same((const char *)orig_m, (long)orig_n, (const char *)restored_m, (long)restored_n) &&
+                       !tx_contains((const char *)orig_m, (long)orig_n, "skip.cx", 7));
+        if (orig_m) mm_free(orig_m);
+        if (restored_m) mm_free(restored_m);
+        assertions++;
+        if (rc_w1 != 0 || rc_c1 != 0 || !drift_red || rc_w2 != 0 || rc_c3 != 0 || !byte_eq) {
+            failed++; printf("FAIL\text-pin-write-check-roundtrip\tw1=%d\tc1=%d\tdrift=%d\tw2=%d\tc3=%d\teq=%d\n",
+                             rc_w1, rc_c1, drift_red, rc_w2, rc_c3, byte_eq);
+        } else printf("PASS\text-pin-write-check-roundtrip\n");
+    }
+
     if (scope_cases(tool, base, &assertions, &failed) || sysx_alias_cases(tool, base, &assertions, &failed) ||
         migration_mirror_cases(tool, base, &assertions, &failed) ||
-        materialized_cases(tool, base, &assertions, &failed)) {
+        materialized_cases(tool, base, &assertions, &failed) ||
+        materialized_mixed_cases(tool, base, &assertions, &failed)) {
         failed++;
         printf("FAIL\text-pin-scope-fixture-setup\n");
     }

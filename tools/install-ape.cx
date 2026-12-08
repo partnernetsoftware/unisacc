@@ -13,8 +13,8 @@
  *      ROOT/unisacc.com in one step; any failure removes the temporary file and leaves unisacc.com as it was.
  * The record of the source sha is ROOT/unisacc.com.ape.sha256 (one line "sha256<TAB>bytes<TAB>name"), written the
  * same way.  unisacc.com stays ignored by git (it is a product); this tool and the record format are what is kept.
- * An identical installed APE reports ALREADY: --write repairs stale build-record bytes/kind/digest and
- * the APE receipt. Clean records are not rewritten. Without --write stale metadata is unchanged.
+ * An identical installed APE reports ALREADY: --write repairs stale SHA/build records and the APE
+ * receipt without replacing the binary. Clean records are not rewritten. Dry runs never repair metadata.
  * Prints INSTALL_APE<TAB>status<TAB>sha256<TAB>bytes; exit 0 ok, 1 refused, 2 usage/IO.
  *
  * Candidate mode (0.0.87 S4: install a chain candidate as the local Root before it is public):
@@ -48,6 +48,7 @@
 #pragma unisa use sys.sig
 #pragma unisa use sys.env
 #pragma unisa use text.text
+#pragma cx use text.conv
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
 
@@ -247,11 +248,45 @@ static void ia_sync_record(const char *root, const char *ape, const char *sha, l
     mm_free(o);
 }
 
+static long ia_sha_line(char *line, size_t cap, const char *sha, long bytes) {
+    if (cx_fmt(line, cap, "%s\t%ld\tunisacc.com\n", sha, bytes)) ia_die("SHA record format");
+    return tx_len(line, (long)cap);
+}
+
+/* Distinguish a valid record for older bytes from malformed metadata. */
+static int ia_sha_needs_write(const char *path, const char *line, long len) {
+    sy_stat_t st;
+    int rc = sy_lstat(path, &st);
+    if (rc == -ENOENT) return 1;
+    if (rc) ia_die("cannot stat the APE SHA record");
+    if (st.kind != 'f') ia_refuse("ape-sha-record-not-regular", path);
+    if (st.size < 78 || st.size > 98) ia_refuse("ape-sha-record-malformed", path);
+    size_t n = 0;
+    char *old = cx_read(path, &n);
+    if (!old) ia_die("cannot read the APE SHA record");
+    int same = tx_same(old, (long)n, line, len);
+    if (!same) {
+        long end = (long)n, sep = 65;
+        if (end && old[end - 1] == '\n') end--;
+        if (end && old[end - 1] == '\r') end--;
+        if (end < 78 || old[64] != '\t') ia_refuse("ape-sha-record-malformed", path);
+        while (sep < end && old[sep] >= '0' && old[sep] <= '9') sep++;
+        int64_t bytes;
+        if (sep == 65 || !tx_same(old + sep, end - sep, "\tunisacc.com", 12) ||
+            tx_to_i64(old + 65, sep - 65, 10, &bytes) || bytes <= 0)
+            ia_refuse("ape-sha-record-malformed", path);
+        old[64] = 0;
+        if (!ia_hex64(old)) ia_refuse("ape-sha-record-malformed", path);
+    }
+    mm_free(old);
+    return !same;
+}
+
 /* ROOT/ape-receipt.txt becomes the APE-shaped one line "unisacc.com<TAB>APE<TAB>sha=HEX<TAB>bytes=N" (the split
    receipt named three members; an APE has one).  Written through a temporary file and renamed. */
 static void ia_write_receipt(const char *root, const char *ape, const char *sha, long bytes) {
-    char path[4400], tmp[4400], line[9000];
-    if (ia_join(path, (int)sizeof path, root, "ape-receipt.txt") || cx_fmt(tmp, sizeof tmp, "%s.%d", path, sy_pid())) ia_die("path");
+    char path[4400], line[9000];
+    if (ia_join(path, sizeof path, root, "ape-receipt.txt")) ia_die("path");
     if (cx_fmt(line, sizeof line, "unisacc.com\t%s\tsha=%s\tbytes=%ld\n", ape, sha, bytes)) ia_die("receipt format");
     sy_stat_t st;int present=sy_lstat(path,&st);
     if(present&&present!=-ENOENT)ia_die("cannot stat the receipt");
@@ -262,8 +297,7 @@ static void ia_write_receipt(const char *root, const char *ape, const char *sha,
             int same=tx_same(old,(long)n,line,tx_len(line,sizeof line));mm_free(old);if(same)return;
         }
     }
-    if (cx_write(tmp, line, (size_t)tx_len(line, (long)sizeof line))) { (void)sy_unlink(tmp); ia_die("cannot write the receipt"); }
-    if (sy_rename(tmp, path)) { (void)sy_unlink(tmp); ia_die("cannot rename the receipt"); }
+    if (sy_write_atomic(path, line, tx_len(line, sizeof line), 0644)) ia_die("cannot write the receipt");
 }
 
 /* Re-emit plans/root-identity.md from the installed APE (split2 -> ape1).  A root without the tool or the document
@@ -966,12 +1000,15 @@ static int ia_install(const char *root, const char *ape, const char *want, int w
     if (ia_join(com, (int)sizeof com, root, "unisacc.com") || ia_join(dev, (int)sizeof dev, root, "unisacc-dev") ||
         ia_join(rec, (int)sizeof rec, root, "unisacc.com.ape.sha256")) ia_die("path");
     if (cx_fmt(tmp, sizeof tmp, "%s/.unisacc.com.install.%d", root, pid) || cx_fmt(rtmp, sizeof rtmp, "%s/.unisacc.com.ape.sha256.%d", root, pid)) ia_die("path");
-    if (ia_sha(com, cur, &cb) == 0 && tx_eqz(cur, got)) {
+    if (ia_sha(com, cur, &cb) == 0 && cb == bytes && tx_eqz(cur, got)) {
         if (write) {
+            long len = ia_sha_line(line, sizeof line, cur, cb);
+            int repair_sha = ia_sha_needs_write(rec, line, len);
             ia_tape_prepare(root, ape, &tp);
+            ia_write_receipt(root, ape, cur, cb);
+            if (repair_sha && sy_write_atomic(rec, line, len, 0600)) ia_die("cannot write the APE SHA record");
             ia_tape_stage(root, &tp, 0, 0);
-            ia_sync_record(root, ape, got, bytes);
-            ia_write_receipt(root, ape, got, bytes);
+            ia_sync_record(root, ape, cur, cb);
             ia_mark(root, got, bytes);
             ia_tape_commit(root, &tp);
             ia_refresh_product_map(root);
@@ -1008,8 +1045,8 @@ static int ia_install(const char *root, const char *ape, const char *want, int w
     if (g_cand_rev || (sy_exists(com) == 1 && ia_has_footer(com) == 1)) ia_backup(root);
     if (sy_copy(ape, tmp, 0755)) { (void)sy_unlink(tmp); ia_die("cannot copy the ape beside unisacc.com"); }
     if (ia_sha(tmp, cur, &cb) || !tx_eqz(cur, got) || cb != bytes) { (void)sy_unlink(tmp); ia_refuse("copy-differs-from-source", tmp); }
-    if (cx_fmt(line, sizeof line, "%s\t%ld\t%s\n", got, bytes, "unisacc.com")) { (void)sy_unlink(tmp); ia_die("record"); }
-    if (cx_write(rtmp, line, (size_t)tx_len(line, (long)sizeof line))) { (void)sy_unlink(tmp); (void)sy_unlink(rtmp); ia_die("cannot write the record"); }
+    long len = ia_sha_line(line, sizeof line, got, bytes);
+    if (cx_write(rtmp, line, (size_t)len)) { (void)sy_unlink(tmp); (void)sy_unlink(rtmp); ia_die("cannot write the record"); }
     /* Stage verified tape sidecars to temporary names BEFORE renaming unisacc.com; commit only after com rename succeeds. */
     ia_tape_stage(root, &tp, tmp, rtmp);
     if (sy_rename(tmp, com)) { ia_tape_abort(root, &tp); (void)sy_unlink(tmp); (void)sy_unlink(rtmp); ia_die("cannot rename over unisacc.com"); }

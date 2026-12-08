@@ -77,6 +77,7 @@ static long bg_first_check_s = 120;
 static int bg_wait_first_phase = 0;
 static int reactor_owned;
 static const char *preflight_table;
+static const char *bg_sixtarget_compiler = 0;
 /* --disk-free-gb N hands the figure to the 16-disk-free preflight instead of measuring.  It exists so a test can
    make that preflight refuse deterministically on any disk: without it the only way to observe the call is a
    machine that happens to be nearly full.  Negative means measure for real. */
@@ -644,7 +645,7 @@ static int start_preflight(const char *only, const char *rev) {
     return 0;
 }
 static int run_chain_preflight_step(const char *rev, const char *shard, int prepare_only) {
-    char *v[16]; int k = 0, node_timeout_bounded = 1;
+    char *v[24]; int k = 0, node_timeout_bounded = 1;
     (void)node_timeout_bounded;
     v[k++] = "sh"; v[k++] = "./unisacc.com"; /* lint:allow R1-product preflight sub-shard runner from ROOT */
     v[k++] = "tools/chain-preflight.cx"; v[k++] = "--";
@@ -655,6 +656,7 @@ static int run_chain_preflight_step(const char *rev, const char *shard, int prep
         v[k++] = "--rev"; v[k++] = (char *)rev;
         if (shard && shard[0]) { v[k++] = "--shard"; v[k++] = (char *)shard; }
         if (preflight_table) { v[k++] = "--table"; v[k++] = (char *)preflight_table; }
+        if (bg_sixtarget_compiler) { v[k++] = "--sixtarget-compiler"; v[k++] = (char *)bg_sixtarget_compiler; }
     }
     v[k] = 0;
     char out[32768]; long n = 0, r, at = 0; int fd = -1, pid, ex = 0, code = 0, sig = 0, pass = 0, prep_ok = 0;
@@ -744,10 +746,10 @@ static int derive_bootstrap_from(const char *rev) {
     sy_printf("BG_BOOTSTRAP_FROM\tcommit=%s\tsource=build.json\n", snap_c);
     return 0;
 }
-static int cmd_start(const char *rev, const char *chain, long deadline_s, long segment_s, long segments, char **extra, int nextra) {
+static int cmd_start(const char *rev, const char *chain, long deadline_s, long segment_s, long segments, long parallel, char **extra, int nextra) {
     static char names[BG_MAXC][41];
     static Cand c;
-    char dir[BG_PATH], plan[BG_PATH], copy[BG_PATH], a[65], b[65], sd[24], ss[24], sm[24], line[200];
+    char dir[BG_PATH], plan[BG_PATH], copy[BG_PATH], a[65], b[65], sd[24], ss[24], sm[24], sp[24], line[200];
     char *v[120];
     int k = 0, i, n, pfd[2], pid, got = 0, ids[3];
     if (!rev) die("start needs --rev HEX40", 0);
@@ -794,7 +796,8 @@ static int cmd_start(const char *rev, const char *chain, long deadline_s, long s
         if (file_sha(copy, b, 0)) die("cannot read", copy);
         if (strcmp(a, b)) { sy_printf("BG_CANDIDATE\tREFUSE\treason=plan-changed\trev=%s\n", rev); return 1; }
     } else if (sy_copy(plan, copy, 0644)) die("cannot copy plan to", copy);
-    if (cx_fmt(sd, sizeof sd, "%ld", deadline_s) || cx_fmt(ss, sizeof ss, "%ld", segment_s) || cx_fmt(sm, sizeof sm, "%ld", segments)) die("number bound", 0);
+    if (cx_fmt(sd, sizeof sd, "%ld", deadline_s) || cx_fmt(ss, sizeof ss, "%ld", segment_s) || cx_fmt(sm, sizeof sm, "%ld", segments) ||
+        (parallel > 0 && cx_fmt(sp, sizeof sp, "%ld", parallel))) die("number bound", 0);
     if (chain) v[k++] = (char *)chain;
     else {
         v[k++] = "sh";
@@ -804,6 +807,10 @@ static int cmd_start(const char *rev, const char *chain, long deadline_s, long s
     }
     v[k++] = "--rev"; v[k++] = (char *)rev; v[k++] = "--out"; v[k++] = dir; v[k++] = "--deadline-s"; v[k++] = sd;
     v[k++] = "--supervise"; v[k++] = "--segment-s"; v[k++] = ss; v[k++] = "--max-segments"; v[k++] = sm;
+    if (parallel > 0) {
+        v[k++] = "--parallel";
+        v[k++] = sp;
+    }
     if (nextra) {
         v[k++] = "--";
         for (i = 0; i < nextra; i++) {
@@ -1060,7 +1067,7 @@ static int cmd_prune(long keep, const char *trash, int dry) {
 }
 
 static int usage(void) {
-    sy_eprintf("usage: bg-candidate start --rev HEX40 [--deadline-s N] [--segment-s N] [--max-segments N] [--chain ABS] [-- options]\n"
+    sy_eprintf("usage: bg-candidate start --rev HEX40 [--deadline-s N] [--segment-s N] [--max-segments N] [--parallel N] [--chain ABS] [-- options]\n"
                "       bg-candidate status [REV]\n"
                "       bg-candidate promote --check --rev HEX40\n"
                "       bg-candidate prune [--keep N] [--trash ABS] [--dry-run]\n"
@@ -1069,7 +1076,7 @@ static int usage(void) {
 }
 int main(int argc, char **argv) {
     const char *cmd = argc > 1 ? argv[1] : 0, *rev = 0, *chain = 0, *trash = 0, *only = 0, *root_arg = ".", *base_arg = 0;
-    long deadline_s = bg_lim("bg.deadline", 0), segment_s = bg_lim("segment", 0), segments = bg_lim("bg.segments", 0), keep = bg_lim("bg.keep", 0);
+    long deadline_s = bg_lim("bg.deadline", 0), segment_s = bg_lim("segment", 0), segments = bg_lim("bg.segments", 0), keep = bg_lim("bg.keep", 0), parallel = 0;
     bg_slack_s = bg_lim("bg.slack", 0);
     int i, check = 0, dry = 0, nextra = 0;
     char **extra = 0;
@@ -1082,6 +1089,19 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--require-shadow-clean") && !strcmp(cmd, "promote")) { bg_require_shadow_clean = 1; continue; }
         if (!strcmp(a, "--react-owned") && !strcmp(cmd, "start")) { reactor_owned = 1; continue; }
         if (!strcmp(a, "--dry-run")) { dry = 1; continue; }
+        if (!strcmp(a, "--sixtarget-compiler") && !strcmp(cmd, "start")) {
+            if (!b || !b[0]) {
+                sy_eprintf("bg-candidate: --sixtarget-compiler requires PATH\n");
+                return 2;
+            }
+            if (sy_exists(b) != 1) {
+                sy_eprintf("bg-candidate: --sixtarget-compiler not found: %s\n", b);
+                return 2;
+            }
+            bg_sixtarget_compiler = b;
+            i++;
+            continue;
+        }
         if (a[0] != '-' && !only) { only = a; continue; }
         if (!b) return usage();
         i++;
@@ -1098,6 +1118,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--deadline-s")) deadline_s = number(b, 1, bg_lim("bg.deadline", 1), a);
         else if (!strcmp(a, "--segment-s")) segment_s = number(b, 1, bg_lim("segment", 1), a);
         else if (!strcmp(a, "--max-segments")) segments = number(b, 1, bg_lim("bg.segments", 1), a);
+        else if (!strcmp(a, "--parallel") && !strcmp(cmd, "start")) parallel = number(b, 1, 4, a);
         else if (!strcmp(a, "--slack-s")) bg_slack_s = number(b, 1, bg_lim("bg.slack", 1), a);
         else if (!strcmp(a, "--first-check-s") && !strcmp(cmd, "start")) { bg_first_check_s = number(b, 1, 120, a); bg_wait_first_phase = 1; }
         else if (!strcmp(a, "--keep")) keep = number(b, 0, BG_MAXC, a);
@@ -1115,7 +1136,7 @@ int main(int argc, char **argv) {
     if (trash && trash[0] != '/') die("--trash must be an absolute path", trash);
     if (!strcmp(cmd, "start")) {
         if (only || check || dry || trash) return usage();
-        return cmd_start(rev, chain, deadline_s, segment_s, segments, extra, nextra);
+        return cmd_start(rev, chain, deadline_s, segment_s, segments, parallel, extra, nextra);
     }
     if (nextra || extra || chain) return usage();
     if (!strcmp(cmd, "status")) return rev || check || dry || trash ? usage() : cmd_status(only);

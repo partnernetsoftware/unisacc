@@ -654,7 +654,7 @@ int cxmd_decode(CxDecode *d, const unsigned char *data, long length) {
     int sy_unmap(void *p, long n);
     long long layout_begin = mc_phase_begin();
     char key[65];
-    int keyed = 0, rc;
+    int keyed = 0, rc, sf_dirfd = -1, sf_lockfd = -1, sf_rc = -1;
     if (d && d->allocate && d->release && data && length > 0 && length <= 2147483647L &&
         mc_enabled() && (unsigned long)length >= mc_image_min() && (mc_member_key(data, length, key) == 0 || mc_key_hex(data, (unsigned long)length, key) == 0)) {
         unsigned char *img = 0;
@@ -667,10 +667,27 @@ int cxmd_decode(CxDecode *d, const unsigned char *data, long length) {
                 return 0;
             }
             sy_unmap(img - mc_image_pad(), (long)(n + mc_image_pad()));
+            img = 0;
+            n = 0;
+        }
+        sf_rc = mc_image_flight_begin(key, &sf_dirfd, &sf_lockfd);
+        if (sf_rc == 1 || sf_rc == 2) {
+            if (mc_image_map(key, &img, &n) == 1) {
+                if (cxmd_from_image(d, img, n, 1) == 0) {
+                    if (sf_rc == 1) mc_image_flight_end(sf_dirfd, sf_lockfd);
+                    mc_image_note((unsigned long)length, n, 1);
+                    mc_phase_end("layout", layout_begin, 0);
+                    return 0;
+                }
+                sy_unmap(img - mc_image_pad(), (long)(n + mc_image_pad()));
+            }
         }
     }
     rc = md_parse(d, data, length);
-    if (rc) return rc;
+    if (rc) {
+        if (sf_rc == 1) mc_image_flight_end(sf_dirfd, sf_lockfd);
+        return rc;
+    }
     if (keyed) {
         unsigned char *img = 0;
         unsigned long n = 0;
@@ -680,6 +697,7 @@ int cxmd_decode(CxDecode *d, const unsigned char *data, long length) {
             d->release(img);
         }
     }
+    if (sf_rc == 1) mc_image_flight_end(sf_dirfd, sf_lockfd);
     mc_phase_end("layout", layout_begin, 0);
     return 0;
 }

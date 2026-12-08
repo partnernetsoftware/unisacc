@@ -663,8 +663,8 @@ static void version_lanes(const char *svc) {
     char *direct[] = {(char *)svc, "git", "commit", "--cwd", version_dir, "--owner", "cc", "-m", "direct", "--whole", "direct.txt", 0};
     int rc = lane_call(lanes[0], direct, &r);
     git_oid(version_dir, "HEAD", observed);
-    expect(rc == 1 && tx_eqz(observed, old) && has(&r, "GIT_COMMIT_REFUSE\treason=version-integrator-only") &&
-           has(&r, "next=devsvc-branch-create-v/"), "non-integrator-version-commit-refused");
+    expect(rc == 1 && tx_eqz(observed, old) && has(&r, "GIT_COMMIT_REFUSE\treason=version-roster-miss") &&
+           has(&r, "next=ask cc to add a roster row"), "non-integrator-version-commit-refused");
     np_free(&r);
     if (!tx_eqz(observed, old)) {
         char *back[] = {"git", "reset", "--hard", old, 0};
@@ -677,7 +677,7 @@ static void version_lanes(const char *svc) {
     for (int i = 0; i < 2; i++) {
         if (cx_fmt(probe, sizeof probe, "%s/%s", lanes[i], paths[i]) ||
             sy_write_atomic(probe, "lane\n", 5, 0644) || sy_setenv("DEVSVC_OWNER", owners[i], 1)) setup_error("lane write");
-        char *make[] = {(char *)svc, "git", "commit", "-m", "lane change", "--whole", paths[i], 0};
+        char *make[] = {(char *)svc, "git", "commit", "--no-derive", "-m", "lane change", "--whole", paths[i], 0};
         if (lane_call(lanes[i], make, &r) != 0 || !has(&r, "GIT_COMMIT\trc=0")) setup_error("owner lane commit");
         np_free(&r);
     }
@@ -692,8 +692,12 @@ static void version_lanes(const char *svc) {
     if (sy_setenv("DEVSVC_OWNER", "alice", 1)) setup_error("non-integrator actor");
     rc = lane_call(lanes[0], publish, &r);
     git_oid(origin, ref, remote);
-    expect(rc == 1 && tx_eqz(remote, old) && has(&r, "GIT_PUSH_REFUSE\treason=version-integrator-only") &&
-           has(&r, "next=devsvc-branch-create-v/"), "non-integrator-version-push-refused");
+    expect(rc == 1 && tx_eqz(remote, old) && has(&r, "GIT_PUSH_REFUSE\treason=version-roster-miss") &&
+           has(&r, "next=ask cc to add a roster row"), "non-integrator-version-push-refused");
+    np_free(&r);
+    char *events[] = {(char *)svc, "events", "--since", "0", 0};
+    rc = lane_call(lanes[0], events, &r);
+    expect(rc == 0 && has(&r, "git.push") && has(&r, "reason=version-roster-miss"), "version-push-refusal-reason-in-events");
     np_free(&r);
     if (sy_setenv("DEVSVC_OWNER", "cc", 1)) setup_error("integrator actor");
     rc = lane_call(version_dir, publish, &r);
@@ -703,6 +707,144 @@ static void version_lanes(const char *svc) {
            tx_eqz(remote, tip) && tx_eqz(observed, first) && tree_has(origin, remote, paths[0]) &&
            tree_has(origin, remote, paths[1]) && !tree_has(origin, remote, "main-only"), "two-lane-merges-one-integrator-push");
     np_free(&r);
+    stop_lane_fixture(svc);
+}
+static void roster_case(const char *cwd, char **av, int want, const char *token, const char *name) {
+    np_result r = {0};
+    int rc = lane_call(cwd, av, &r);
+    expect(rc == want && has(&r, token), name);
+    np_free(&r);
+}
+static void version_roster(const char *svc) {
+    char wd[4400], path[4500], ape[4500], dir[4500], old[41], first[41], second[41], seen[41], main[41];
+    char ref[] = "refs/heads/v0.1.16";
+    static const char hdr[] = "version\towners\texpires_utc\tgranted_by\n";
+    char valid[256], expired[256];
+    long now = sy_wall_s();
+    if (cx_fmt(wd, sizeof wd, "%s/.claude/worktrees/v0.1.16", repo) ||
+        cx_fmt(ape, sizeof ape, "%s/unisacc.com", wd) ||
+        cx_fmt(valid, sizeof valid, "%s%s\talice,bob\t%ld\tcc\n", hdr, ref + 11, now + 600) ||
+        cx_fmt(expired, sizeof expired, "%s%s\talice\t%ld\tcc\n", hdr, ref + 11, now - 1))
+        setup_error("roster layout");
+    char *add[] = {"git", "worktree", "add", "-qb", ref + 11, wd, 0};
+    check_setup(repo, add);
+    if (sy_symlink(product, ape) || cx_fmt(dir, sizeof dir, "%s/build", wd) || sy_mkdir_all(dir, 0755) ||
+        cx_fmt(path, sizeof path, "%s/version-integrators.tsv", dir) ||
+        sy_write_atomic(path, valid, strlen(valid), 0644)) setup_error("version-only roster");
+    char *stage_roster[] = {"git", "add", "--", "build/version-integrators.tsv", 0};
+    char *candidate[] = {"git", "commit", "--allow-empty", "-qm", "fixture candidate", 0};
+    check_setup(wd, stage_roster);
+    check_setup(wd, candidate);
+    char *seed[] = {"git", "push", "-q", "origin", ref, "refs/heads/main", 0};
+    check_setup(repo, seed);
+    char audit[4500], hook_src[4500], gate_src[4500];
+    if (cx_fmt(audit, sizeof audit, "%s/push-audit.log", parent) ||
+        cx_fmt(hook_src, sizeof hook_src, "%s/tools/hooks/pre-push", source) ||
+        cx_fmt(gate_src, sizeof gate_src, "%s/tools/prepush.cx", source) ||
+        sy_setenv("PUSH_AUDIT_LOG", audit, 1)) setup_error("roster push hook paths");
+    char *install_hook[] = {"cp", "--", hook_src, ".git/hooks/pre-push", 0};
+    char *install_gate[] = {"cp", "--", gate_src, "tools/prepush.cx", 0};
+    check_setup(repo, install_hook);
+    check_setup(repo, install_gate);
+    if (cx_fmt(path, sizeof path, "%s/.git/hooks/pre-push", repo) || sy_chmod(path, 0700))
+        setup_error("roster push hook");
+    git_oid(wd, "HEAD", old);
+    git_oid(repo, "HEAD", main);
+    check_setup(wd, candidate);
+    git_oid(wd, "HEAD", first);
+    char *start[] = {(char *)svc, "start", "--ttl", "75", "--idle", "75", 0};
+    check_setup(repo, start);
+    if (sy_setenv("DEVSVC_OWNER", "alice", 1)) setup_error("roster alice");
+    char *push[] = {(char *)svc, "git", "push", "--cwd", wd, "--owner", "alice",
+        "--exact-parent", ref, old, first, 0};
+    roster_case(repo, push, 1, "reason=version-roster-miss", "only-version-roster-does-not-grant");
+    if (cx_fmt(dir, sizeof dir, "%s/build", repo) || sy_mkdir_all(dir, 0755)) setup_error("roster main layout");
+    file("build/version-integrators.tsv", valid, 0644);
+    roster_case(repo, push, 1, "reason=version-roster-miss", "uncommitted-main-roster-does-not-grant");
+    file("build/version-integrators.tsv", expired, 0644);
+    commit("main expired roster");
+    roster_case(repo, push, 1, "reason=version-roster-miss", "expired-main-roster-does-not-grant");
+    file("build/version-integrators.tsv", valid, 0644);
+    commit("main live roster");
+    char *push_main[] = {(char *)svc, "git", "push", "--owner", "alice", 0};
+    roster_case(repo, push_main, 1, "reason=version-roster-main", "member-main-push-refused");
+    char *combined[] = {(char *)svc, "git", "commit", "--owner", "alice", "--push",
+        "--no-derive", "-m", "not main", "--whole", "left.txt", 0};
+    roster_case(repo, combined, 1, "reason=version-roster-main", "member-main-commit-push-refused");
+    git_oid(origin, "refs/heads/main", seen);
+    expect(tx_eqz(seen, main), "member-main-ref-unchanged");
+    push[6] = "cc";
+    roster_case(repo, push, 1, "reason=version-roster-miss", "member-cc-impersonation-refused");
+    push[6] = "alice";
+    char *no_exact[] = {(char *)svc, "git", "push", "--cwd", wd, "--owner", "alice", 0};
+    roster_case(repo, no_exact, 1, "reason=version-roster-exact-parent", "listed-member-must-use-exact-parent");
+    char *lock[] = {(char *)svc, "lock", "acquire", "freeze", "--owner", "cc", "--ttl", "25", 0};
+    char *unlock[] = {(char *)svc, "lock", "release", "freeze", "--owner", "cc", 0};
+    if (sy_setenv("DEVSVC_OWNER", "cc", 1)) setup_error("roster freeze owner");
+    check_setup(repo, lock);
+    if (sy_setenv("DEVSVC_OWNER", "alice", 1)) setup_error("roster frozen alice");
+    roster_case(repo, push, 1, "reason=lock-held", "listed-member-frozen-version-refused");
+    if (sy_setenv("DEVSVC_OWNER", "cc", 1)) setup_error("roster unlock owner");
+    check_setup(repo, unlock);
+    if (sy_setenv("DEVSVC_OWNER", "alice", 1)) setup_error("roster active alice");
+    roster_case(repo, push, 0, "mode=exact-parent", "listed-member-exact-push");
+    git_oid(origin, ref, seen);
+    expect(tx_eqz(seen, first), "first-member-exact-ref");
+    if (sy_setenv("DEVSVC_OWNER", "bob", 1) ||
+        cx_fmt(path, sizeof path, "%s/bob.txt", wd) || sy_write_atomic(path, "bob\n", 4, 0644))
+        setup_error("roster bob write");
+    char *make[] = {(char *)svc, "git", "commit", "--owner", "bob", "--no-derive", "-m", "bob candidate", "--whole", "bob.txt", 0};
+    roster_case(wd, make, 0, "GIT_COMMIT\trc=0", "listed-member-commit-in-version-worktree");
+    git_oid(wd, "HEAD", second);
+    push[6] = "bob"; push[9] = first; push[10] = second;
+    char tree[96], competing[41], to_version[280];
+    if (cx_fmt(tree, sizeof tree, "%s^{tree}", first)) setup_error("competing tree");
+    char *compete[] = {"git", "commit-tree", tree, "-p", first, "-m", "upstream advance", 0};
+    np_result r = {0};
+    if (run(wd, compete, &r) || r.outn != 41 || tx_copy(competing, sizeof competing, r.out, 40) ||
+        cx_fmt(to_version, sizeof to_version, "%s:%s", competing, ref))
+        setup_error("competing commit");
+    np_free(&r);
+    char *advance[] = {"git", "push", "-q", "origin", to_version, 0};
+    check_setup(repo, advance);
+    int rc = lane_call(repo, push, &r);
+    git_oid(origin, ref, seen);
+    expect(rc == 1 && tx_eqz(seen, competing) && has(&r, "reason=exact-remote-moved") &&
+        has(&r, "run devsvc git pull from the old base"), "diverged-exact-refused-with-recovery");
+    np_free(&r);
+    char *events[] = {(char *)svc, "events", "--since", "0", 0};
+    roster_case(repo, events, 0, "reason=exact-remote-moved", "worker-refusal-reason-in-events");
+    /* Only the throwaway fixture moves its local ref back: its rejected commit
+       is preserved by OID; production callers choose how to save their edits. */
+    char *back[] = {"git", "reset", "-q", "--hard", first, 0};
+    check_setup(wd, back);
+    char *pull[] = {(char *)svc, "git", "pull", "--owner", "bob", 0};
+    roster_case(wd, pull, 0, "GIT_PULL\trc=0", "member-pulls-new-tip");
+    git_oid(wd, "HEAD", seen);
+    expect(tx_eqz(seen, competing), "pull-lands-on-competing-tip");
+    if (sy_write_atomic(path, "bob\n", 4, 0644)) setup_error("recommit bob input");
+    roster_case(wd, make, 0, "GIT_COMMIT\trc=0", "member-recommits-on-new-tip");
+    git_oid(wd, "HEAD", second);
+    push[9] = competing;
+    roster_case(repo, push, 0, "mode=exact-parent", "second-member-exact-push-after-one-caller-retry");
+    git_oid(origin, ref, seen);
+    expect(tx_eqz(seen, second) && tree_has(origin, second, "bob.txt"), "second-member-exact-ref");
+    if (cx_fmt(path, sizeof path, "%s/exec/facts/derive.tsv", wd) || sy_write_atomic(path, "changed\n", 8, 0644))
+        setup_error("roster protected input");
+    char *stage_derive[] = {"git", "add", "--", "exec/facts/derive.tsv", 0};
+    check_setup(wd, stage_derive);
+    char *same_tag[] = {"git", "tag", ref + 11, 0};
+    check_setup(wd, same_tag);
+    char precommit[4500];
+    if (cx_fmt(precommit, sizeof precommit, "%s/tools/precommit.cx", source)) setup_error("roster precommit");
+    char *hook[] = {"sh", product, precommit, "--", 0};
+    roster_case(wd, hook, 1, "version-roster-protected-path path=exec/facts/derive.tsv", "member-staged-derive-refused");
+    check_setup(wd, candidate);
+    git_oid(wd, "HEAD", seen);
+    push[9] = second; push[10] = seen;
+    roster_case(repo, push, 1, "reason=version-roster-protected-path", "member-protected-commit-not-published");
+    git_oid(origin, ref, seen);
+    expect(tx_eqz(seen, second), "protected-commit-remote-unchanged");
     stop_lane_fixture(svc);
 }
 static void ff_range_push(const char *svc) {
@@ -1352,7 +1494,7 @@ int main(int argc,char **argv) {
         which=argv[2];prep[0]=argv[3];prep[1]=argv[4];prep[2]=argv[5];
     }
     else if(argc==2)which=argv[1];
-    else if(argc==3&&argv[2][0]=='/'&&(tx_eqz(argv[1],"--registered-lane")||tx_eqz(argv[1],"--version-lanes"))){which=argv[1];svc=argv[2];}
+    else if(argc==3&&argv[2][0]=='/'&&(tx_eqz(argv[1],"--registered-lane")||tx_eqz(argv[1],"--version-lanes")||tx_eqz(argv[1],"--version-roster"))){which=argv[1];svc=argv[2];}
     else if(argc>=3&&argc<=4&&argv[2][0]=='/'){root=argv[1];svc=argv[2];if(argc==4)which=argv[3];}
     else if(argc!=1)return 2;
     int cas=which&&tx_eqz(which,"--cas");
@@ -1365,6 +1507,7 @@ int main(int argc,char **argv) {
     int merge_receipt=which&&tx_eqz(which,"--merge-receipt");
     int registered=which&&tx_eqz(which,"--registered-lane");
     int lanes=which&&tx_eqz(which,"--version-lanes");
+    int roster=which&&tx_eqz(which,"--version-roster");
     int legacy_receipt=which&&tx_eqz(which,"--legacy-merge-receipt");
     int ff_range=which&&tx_eqz(which,"--ff-range");
     int output_guard=which&&tx_eqz(which,"--output-guard");
@@ -1376,13 +1519,13 @@ int main(int argc,char **argv) {
     int interrupted=which&&tx_eqz(which,"--recover-published");
     int empty=which&&tx_eqz(which,"--empty");
     int gc=which&&tx_eqz(which,"--gc");
-    if((which&&!exact&&!cas&&!same&&!concurrent&&!conflict&&!paired&&!merged&&!merge_receipt&&!registered&&!lanes&&!legacy_receipt&&!ff_range&&!tail&&!races&&!orphan&&!deadline_case&&!interrupted&&!empty&&!gc&&!output_guard)||
+    if((which&&!exact&&!cas&&!same&&!concurrent&&!conflict&&!paired&&!merged&&!merge_receipt&&!registered&&!lanes&&!roster&&!legacy_receipt&&!ff_range&&!tail&&!races&&!orphan&&!deadline_case&&!interrupted&&!empty&&!gc&&!output_guard)||
        ((exact||orphan||deadline_case||interrupted)&&svc)||
        sy_realpath(root,source,sizeof source)<0)return 2;
     if(cx_fmt(product,sizeof product,"%s/unisacc.com",source))return 2;
     prepare();
     if(exact){exact_parent();return finish();}
-    if(paired||concurrent||merge_receipt||registered||lanes||legacy_receipt||ff_range) {
+    if(paired||concurrent||merge_receipt||registered||lanes||roster||legacy_receipt||ff_range) {
         isolate_cli();
         if(!svc)svc=native_cli();
         /* Background commit jobs must restart the same executable under test. */
@@ -1391,7 +1534,18 @@ int main(int argc,char **argv) {
     if(paired){commit_and_push(svc,receipt_only);return finish();}
     if(merge_receipt){merge_receipts(svc);return finish();}
     if(registered){registered_lane(svc);return finish();}
-    if(lanes){version_lanes(svc);return finish();}
+    if(lanes){
+        version_lanes(svc);
+        if (failed) return finish();
+        char legacy_dir[sizeof parent];
+        if (cx_fmt(legacy_dir, sizeof legacy_dir, "%s", parent)) setup_error("legacy fixture path");
+        prepare();
+        isolate_cli();
+        version_roster(svc);
+        if (sy_remove_all(legacy_dir)) setup_error("legacy fixture cleanup");
+        return finish();
+    }
+    if(roster){version_roster(svc);return finish();}
     if(legacy_receipt){legacy_merge_hint(svc);return finish();}
     if(ff_range){ff_range_push(svc);return finish();}
     if(!svc)native_images(cas||same||output_guard);

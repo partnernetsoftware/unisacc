@@ -205,6 +205,62 @@ static void root_twoscope_sample(void){
  int yes=!tr&&!r.rc&&!r.residue&&r.out&&strstr(r.out,"errors=0")&&strstr(r.out,"UNRESOLVED\texec/pp\tuses-byte.tsv:1\tLIT.X\tpossible definition from lits-byte.tsv:1")&&strstr(r.out,"UNRESOLVED\texec/parse2\tother-byte.tsv:1\tLIT.X\tpossible definition from lits-byte.tsv:1");ck(yes,"literal-row-evidence-registered-per-scope");
  if(!yes){if(r.outn)fwrite(r.out,1,r.outn,stderr);if(r.errn)fwrite(r.err,1,r.errn,stderr);if(tr)fprintf(stderr,"%s\n",why);}np_free(&r);
 }
+/* Generic static binding: accumulate, freshrows, PUSH ["constant", key], and defined "@" action macros. */
+static void root_static_bind_sample(void){
+ char dir[4400],base[4400],pp[4400],d[4400],p[4400];
+ path(dir,scratch,"root-static-bind");if(mkdir(dir,0700))die("static-bind fixture mkdir");
+ path(base,dir,"exec");if(mkdir(base,0700))die("static-bind exec mkdir");
+ const char *parts[]={"pp","parse2","facts"};
+ for(int i=0;i<3;i++){path(d,base,parts[i]);if(mkdir(d,0700))die("static-bind stage mkdir");}
+ path(pp,base,"pp");path(d,base,"parse2");
+ path(p,d,"gen-manifest.tsv");put(p,"table\tq-byte.tsv\t-\t-\t-\t-\t-\t-\t{\"mode\":\"b\"}\n");
+ path(p,d,"q-byte.tsv");put(p,"Q\t*\tHALT\t[]\n");
+ path(d,base,"facts");path(p,d,"macros.tsv");put(p,"=seqnames\tjson\t[\"m_fact\"]\n");
+ path(p,pp,"fresh.tsv");put(p,"section\tkey\ns1\tf_ok\ns1\tf_ret\ns2\tf_other\n");
+ const char *labels[]={
+  "static-bind-positive-accumulate-freshrows-push-macro",
+  "static-bind-neg-accumulate-use-before-define",
+  "static-bind-neg-freshrows-typo-key",
+  "static-bind-neg-freshrows-missing-fallback",
+  "static-bind-neg-unknown-push-constant",
+  "static-bind-neg-unknown-action-macro",
+  "static-bind-neg-accumulate-no-cross-manifest-leak"
+ };
+ const int expected[]={0,0,0,1,0,0,0};
+ for(int i=0;i<7;i++){
+  path(p,pp,"gen-manifest.tsv");
+  if(i==1){
+   /* Use $acc_s before it is defined in accumulate "a"; also define in different accumulate "b" to test isolation. */
+   put(p,"rows\tmain\ts1\t-\tmacros\t-\tm_col=$x\t-\t{\"accumulate\":\"a\"}\nlet\t-\t-\t-\t-\t-\t-\tacc_s=@str:ACC.B\t{\"accumulate\":\"b\"}\nlet\t-\t-\t-\t-\t-\t-\tacc_s=@str:ACC.A\t{\"accumulate\":\"a\"}\n");
+   path(p,pp,"main-byte.tsv");put(p,"s1\t$acc_s\t*\tHALT\t[]\n");
+  }else if(i==6){
+   /* Parent defines accumulate "a" then calls child manifest; child using accumulate "a" must not inherit parent's bindings. */
+   put(p,"let\t-\t-\t-\t-\t-\t-\tacc_s=@str:ACC.PARENT\t{\"accumulate\":\"a\"}\ncall\tchild\t-\t-\t-\t-\t-\t-\t-\n");
+   path(p,pp,"child-manifest.tsv");put(p,"rows\tmain\ts1\t-\t-\t-\t-\t-\t{\"accumulate\":\"a\"}\n");
+   path(p,pp,"main-byte.tsv");put(p,"s1\t$acc_s\t*\tHALT\t[]\n");
+  }else{
+   put(p,"let\t-\t-\t-\t-\t-\t-\tacc_s=@str:ACC.A\t{\"accumulate\":\"a\"}\nrows\tmain\ts1\t-\tmacros\t-\tm_col=$x\t-\t{\"accumulate\":\"a\",\"seqenv\":\"seqnames\",\"freshrows\":[{\"file\":\"fresh.tsv\",\"where\":{\"section\":\"s1\"},\"key\":\"{key}\"}]}\n");
+   path(p,pp,"main-byte.tsv");
+   if(i==0)put(p,"s1\t$acc_s\t*\t$f_ok\t[[\"@\",\"m_col\"],[\"@\",\"m_fact\"],[\"PUSH\",[\"constant\",\"f_ret\"]]]\ns1\t$f_ok\t*\tHALT\t[]\ns1\t$f_ret\t*\tRET\t[]\n");
+   if(i==2)put(p,"s1\t$acc_s\t*\t$f_typo\t[]\ns1\t$f_typo\t*\tHALT\t[]\n");
+   if(i==3)put(p,"s1\t$acc_s\t*\t$f_ok\t[]\ns1\t$f_ok\t1\tHALT\t[]\n");
+   if(i==4)put(p,"s1\t$acc_s\t*\tHALT\t[[\"PUSH\",[\"constant\",\"missing_key\"]]]\n");
+   if(i==5)put(p,"s1\t$acc_s\t*\tHALT\t[[\"@\",\"missing_macro\"]]\n");
+  }
+  char *v[]={exe,"--root",dir,"--limit","100",0};np_result r={0};char why[512]={0};
+  int tr=np_run(v,root,0,15,&r,why,sizeof why);
+  int yes=!tr&&r.rc==expected[i]&&!r.residue&&r.out!=0;
+  if(i==0)yes=yes&&strstr(r.out,"errors=0")&&strstr(r.out,"unresolved=0")&&strstr(r.out,"status=STATIC_OK");
+  if(i==1||i==6)yes=yes&&strstr(r.out,"UNRESOLVED")&&strstr(r.out,"$acc_s")&&strstr(r.out,"status=PARTIAL");
+  if(i==2)yes=yes&&strstr(r.out,"UNRESOLVED")&&strstr(r.out,"$f_typo")&&strstr(r.out,"status=PARTIAL");
+  if(i==3)yes=yes&&strstr(r.out,"ERROR")&&strstr(r.out,"missing-fallback");
+  if(i==4)yes=yes&&strstr(r.out,"UNRESOLVED")&&strstr(r.out,"PUSH constant/facts target requires binding");
+  if(i==5)yes=yes&&strstr(r.out,"UNRESOLVED")&&strstr(r.out,"action macro requires manifest expansion");
+  ck(yes,labels[i]);
+  if(!yes){if(r.outn)fwrite(r.out,1,r.outn,stderr);if(r.errn)fwrite(r.err,1,r.errn,stderr);if(tr)fprintf(stderr,"%s\n",why);}
+  np_free(&r);
+ }
+}
 int main(int argc,char **argv){
  char tmp[4400],p[4400],com[4400],tool[4400];
  const char *tdir=getenv("TMPDIR");
@@ -250,6 +306,7 @@ int main(int argc,char **argv){
  root_baseline_sample();
  root_keyslot_sample();
  root_twoscope_sample();
+ root_static_bind_sample();
  }
  if(do_root){
  {char *v[]={exe,"--root",root,"--limit","10",0};np_result r={0};char why[512]={0};int tr=np_run(v,root,0,20,&r,why,sizeof why);ck(!tr&&!r.rc&&!r.residue&&r.out&&strstr(r.out,"errors=0"),"current-pp-parse2-negative");if(tr||r.rc||r.residue)fprintf(stderr,"tsv-lint-root: transport=%d rc=%d residue=%d %s\n",tr,r.rc,r.residue,why);if(r.outn)fwrite(r.out,1,r.outn,stdout);if(r.errn)fwrite(r.err,1,r.errn,stderr);np_free(&r);}

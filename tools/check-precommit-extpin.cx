@@ -31,9 +31,9 @@ static int copy_rel(const char *root, const char *base, const char *rel, int mod
     return copy_f(s, d, mode);
 }
 
-static int fixture_pins(const char *base, const char *dest) {
+static int fixture_pins_with(const char *base, const char *dest, const char *after_sqlite) {
     const char *packages[] = {"argx", "sqlite", "tsvx"};
-    char table[1024] = "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\n";
+    char table[2048] = "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\n";
     long used = strlen(table);
     for (int i = 0; i < 3; i++) {
         const char *pkg = packages[i];
@@ -51,8 +51,43 @@ static int fixture_pins(const char *base, const char *dest) {
                          "%s\tcx-pkgs\t1111111111111111111111111111111111111111\tpkgs/%s\text/%s\t%s\tchain\n",
                          pkg, pkg, pkg, sha)) return 1;
         used += strlen(table + used);
+        if (i == 1 && after_sqlite && after_sqlite[0]) {
+            if (cx_fmt(table + used, sizeof table - used, "%s", after_sqlite)) return 1;
+            used += strlen(table + used);
+        }
     }
     return sy_write_file(dest, table, used, 0644) < 0;
+}
+
+static int fixture_pins(const char *base, const char *dest) {
+    return fixture_pins_with(base, dest, 0);
+}
+
+static int find_real_pin_row(const char *root, const char *pkg, char *out, int cap) {
+    char ppath[4400], prefix[96];
+    unsigned char *raw = 0;
+    int64_t size = 0;
+    if (cx_fmt(ppath, sizeof ppath, "%s/build/ext-package-pins.tsv", root) ||
+        cx_fmt(prefix, sizeof prefix, "%s\t", pkg)) return 1;
+    if (sy_read_file(ppath, &raw, &size, 131072) < 0 || !raw) { if (raw) mm_free(raw); return 1; }
+    long plen = tx_len(prefix, sizeof prefix);
+    int found = 0;
+    for (long at = 0; at < size;) {
+        long end = at;
+        while (end < size && raw[end] != '\n') end++;
+        long len = end - at;
+        if (len > plen && tx_same((const char *)raw + at, plen, prefix, plen)) {
+            if (len + 1 < cap && !tx_copy(out, cap, (const char *)raw + at, len)) {
+                out[len] = '\n';
+                out[len + 1] = 0;
+                found = 1;
+            }
+            break;
+        }
+        at = end + 1;
+    }
+    mm_free(raw);
+    return found ? 0 : 1;
 }
 
 static int run_pc(const char *repo, const char *root, const char *scratch, char *out, int ocap) {
@@ -88,6 +123,7 @@ int main(int argc, char **argv) {
     static const char *rels[] = {
         "build/ext-package-files/argx.tsv",
         "build/ext-package-files/sqlite.tsv",
+        "build/ext-package-files/sysx.tsv",
         "build/ext-package-files/tsvx.tsv",
         "ext/argx/args.cx",
         "ext/sqlite/db.cx",
@@ -99,6 +135,7 @@ int main(int argc, char **argv) {
         "ext/sysx/processcore.cx",
         "ext/sysx/reaper.cx",
         "tools/ext-package-pin.cx",
+        "tools/std-materialize.cx",
         0
     };
 
@@ -144,7 +181,7 @@ int main(int argc, char **argv) {
                    "ln -sfn '%s/tools/bound' '%s/tools/bound' && ln -sfn '%s/tools/bound.c' '%s/tools/bound.c' && "
                    "ln -sfn '%s/tools/cxlib' '%s/tools/cxlib' && ln -sfn '%s/tools/sys' '%s/tools/sys' && "
                    "ln -sfn '%s/tools/mem' '%s/tools/mem' && ln -sfn '%s/tools/text' '%s/tools/text' && "
-                   "git -C '%s' add build ext tools/ext-package-pin.cx && "
+                   "git -C '%s' add build ext/argx ext/sqlite ext/tsvx tools/ext-package-pin.cx tools/std-materialize.cx && "
                    "git -C '%s' -c user.name=test -c user.email=test@example.com commit -qm baseline",
                    base, root, base, root, base, root, base, root, base, root, base,
                    root, base, root, base, root, base, root, base, base, base)) {
@@ -212,6 +249,73 @@ int main(int argc, char **argv) {
             !tx_contains(out, tx_len(out, sizeof out), "reason=invalid-pin-row", 22)) {
             failed++; printf("FAIL\tprecommit-extpin-bad-schema-staged\trc=%d\n%s", rc, out);
         } else printf("PASS\tprecommit-extpin-bad-schema-staged\n");
+        git_stage(base, "build/ext-package-pins.tsv");
+    }
+
+    /* 5. Untracked materialized package (sysx, with local alias dir in tree) pinned in index -> PASS */
+    {
+        char real_row[512];
+        if (find_real_pin_row(root, "sysx", real_row, sizeof real_row) ||
+            fixture_pins_with(base, dp, real_row)) {
+            sy_remove_all(parent);
+            return 2;
+        }
+        git_stage(base, "build/ext-package-pins.tsv");
+        rc = run_pc(base, root, scratch, out, sizeof out);
+        asserts++;
+        if (rc != 0 || !tx_contains(out, tx_len(out, sizeof out), "blocked=0", 9) ||
+            !tx_contains(out, tx_len(out, sizeof out), "EXT_PIN_STAGED\tstatus=PASS\t", 27)) {
+            failed++; printf("FAIL\tprecommit-extpin-untracked-materialized-staged\trc=%d\n%s", rc, out);
+        } else printf("PASS\tprecommit-extpin-untracked-materialized-staged\n");
+
+        /* 6. Untracked package with missing commit OID staged + untracked worktree decoy -> REFUSE */
+        {
+            char bad_row[512], mpath[4400], msha[65];
+            unsigned char *mb = 0; int64_t mn = 0;
+            if (cx_fmt(mpath, sizeof mpath, "%s/build/ext-package-files/sysx.tsv", base) ||
+                sy_read_file(mpath, &mb, &mn, 1048576) < 0 || !mb ||
+                sy_sha256_hex(mb, mn, msha)) {
+                if (mb) mm_free(mb);
+                sy_remove_all(parent);
+                return 2;
+            }
+            mm_free(mb);
+            if (cx_fmt(bad_row, sizeof bad_row,
+                       "sysx\tcx-pkgs\tdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\tpkgs/sysx\text/sysx\t%s\tkernel\n",
+                       msha) ||
+                fixture_pins_with(base, dp, bad_row)) {
+                sy_remove_all(parent);
+                return 2;
+            }
+            git_stage(base, "build/ext-package-pins.tsv");
+            /* Restore valid pins in worktree while index holds missing OID: must not mask error. */
+            fixture_pins_with(base, dp, real_row);
+            rc = run_pc(base, root, scratch, out, sizeof out);
+            asserts++;
+            if (rc == 0 || !tx_contains(out, tx_len(out, sizeof out), "gate=ext-pin", 12)) {
+                failed++; printf("FAIL\tprecommit-extpin-untracked-missing-oid-staged\trc=%d\n%s", rc, out);
+            } else printf("PASS\tprecommit-extpin-untracked-missing-oid-staged\n");
+        }
+
+        /* 7. Untracked package with mismatched manifest_sha256 staged + clean worktree -> REFUSE */
+        {
+            const char *bad_man = "sysx\tcx-pkgs\t9c407029833229e8362777d08fa7924c87fd9cda\tpkgs/sysx\text/sysx\t"
+                                  "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\tkernel\n";
+            if (fixture_pins_with(base, dp, bad_man)) {
+                sy_remove_all(parent);
+                return 2;
+            }
+            git_stage(base, "build/ext-package-pins.tsv");
+            fixture_pins_with(base, dp, real_row);
+            rc = run_pc(base, root, scratch, out, sizeof out);
+            asserts++;
+            if (rc == 0 || !tx_contains(out, tx_len(out, sizeof out), "gate=ext-pin", 12) ||
+                !tx_contains(out, tx_len(out, sizeof out), "reason=manifest-digest-mismatch", 31)) {
+                failed++; printf("FAIL\tprecommit-extpin-untracked-manifest-drift-staged\trc=%d\n%s", rc, out);
+            } else printf("PASS\tprecommit-extpin-untracked-manifest-drift-staged\n");
+        }
+
+        copy_f(sp, dp, 0644);
         git_stage(base, "build/ext-package-pins.tsv");
     }
 

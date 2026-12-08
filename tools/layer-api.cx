@@ -43,6 +43,7 @@
  * Exit: 0 ok, 1 a check failed, 2 usage or an unreadable input.
  * Check: tools/check-layer-api.cx. */
 #pragma unisa use cxlib.tlibpkg
+#pragma cx use cxlib.stdview
 #pragma unisa use sys.env
 #pragma unisa use sys.fs
 #pragma unisa use sys.io
@@ -65,7 +66,7 @@ static int pending, allow_major, n_bumped, n_unchanged;
 static char refuse_note[700];
 /* --version V / --owner O (K4); bumppath: tools/bump.cx as seen from the caller's directory, before chdir(root) */
 static const char *want_ver, *want_owner;
-static char bumppath[4400];
+static char bumppath[4400], boundpath[4400], matpath[4400];
 
 /* 0 when bump.cx --query PKG V classifies V as reserved (own) or next; else prints REFUSE and returns 2. */
 static int version_allowed(const char *name, const char *v) {
@@ -159,27 +160,163 @@ static int export_paths(const char *pre, const char **p, int np) {
     return 0;
 }
 
+typedef struct {
+    char pkg[64];
+    char mirror[256];
+} PinEntry;
+
+/* 1 when PATH appears as a complete line in BUF[0..LEN). */
+static int in_lines(const char *buf, long len, const char *path) {
+    long i = 0, e, pl = tx_len(path, TX_ZCAP);
+    while (buf && i < len) {
+        e = i;
+        while (e < len && buf[e] != '\n') e++;
+        if (e - i == pl && tx_same(buf + i, pl, path, pl)) return 1;
+        i = e + 1;
+    }
+    return 0;
+}
+
+/* Load pinned external packages from the git index into SNAP and PINS. 0 ok (npins=0 if no pins table), 2 error. */
+static int load_index_pins(const char *pre, const char *snap, PinEntry *pins, int maxp, int *npins) {
+    char *v[8], *o = 0, pfile[4420], *txt = 0;
+    const char *one = "build/ext-package-pins.tsv";
+    const char *mfs[64];
+    char mfbuf[64][128];
+    size_t n = 0, tn = 0;
+    long i = 0, e, o0, l0, o4, l4;
+    int rc, cnt = 0;
+    *npins = 0;
+    v[0] = "git"; v[1] = "-C"; v[2] = root; v[3] = "ls-files"; v[4] = "--"; v[5] = (char *)one; v[6] = 0;
+    rc = cx_runv_timeout(v, 15, &o, &n);
+    if (rc != 0 || !in_lines(o, (long)n, one)) { mm_free(o); return 0; }
+    mm_free(o);
+    if (export_paths(pre, &one, 1)) return 2;
+    if (cx_fmt(pfile, sizeof pfile, "%s/%s", snap, one)) return 2;
+    txt = cx_read(pfile, &tn);
+    if (!txt) return 2;
+    while (i < (long)tn) {
+        e = i;
+        while (e < (long)tn && txt[e] != '\n') e++;
+        if (e > i && txt[i] != '#' &&
+            !tx_field(txt + i, e - i, '\t', 0, &o0, &l0) &&
+            !tx_field(txt + i, e - i, '\t', 4, &o4, &l4)) {
+            if (!(l0 == 7 && tx_same(txt + i + o0, 7, "package", 7))) {
+                if (cnt >= maxp ||
+                    tx_copy(pins[cnt].pkg, sizeof pins[cnt].pkg, txt + i + o0, l0) ||
+                    tx_copy(pins[cnt].mirror, sizeof pins[cnt].mirror, txt + i + o4, l4) ||
+                    cx_fmt(mfbuf[cnt], sizeof mfbuf[cnt], "build/ext-package-files/%s.tsv", pins[cnt].pkg)) {
+                    mm_free(txt);
+                    return 2;
+                }
+                mfs[cnt] = mfbuf[cnt];
+                cnt++;
+            }
+        }
+        i = e + 1;
+    }
+    mm_free(txt);
+    if (cnt > 0 && export_paths(pre, mfs, cnt)) return 2;
+    *npins = cnt;
+    return 0;
+}
+
+/* 1 when PATH is explicitly listed in a staged build/ext-package-files/<pkg>.tsv under its mirror_path. */
+static int in_pin_manifest(const char *snap, const PinEntry *pins, int npins, const char *path) {
+    long pl = tx_len(path, TX_ZCAP);
+    int k;
+    for (k = 0; k < npins; k++) {
+        long ml = tx_len(pins[k].mirror, sizeof pins[k].mirror);
+        if (pl > ml + 1 && tx_same(path, ml, pins[k].mirror, ml) && path[ml] == '/') {
+            const char *rel = path + ml + 1;
+            long rl = pl - ml - 1, i = 0, e, o1, l1;
+            char mf[4420], *txt;
+            size_t tn = 0;
+            if (cx_fmt(mf, sizeof mf, "%s/build/ext-package-files/%s.tsv", snap, pins[k].pkg)) return 0;
+            txt = cx_read(mf, &tn);
+            if (!txt) return 0;
+            while (i < (long)tn) {
+                e = i;
+                while (e < (long)tn && txt[e] != '\n') e++;
+                if (e > i && txt[i] != '#' && !tx_field(txt + i, e - i, '\t', 1, &o1, &l1)) {
+                    if (!(l1 == 15 && tx_same(txt + i + o1, 15, "mirror_relative", 15)) &&
+                        l1 == rl && tx_same(txt + i + o1, l1, rel, rl)) {
+                        mm_free(txt);
+                        return 1;
+                    }
+                }
+                i = e + 1;
+            }
+            mm_free(txt);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* Export P[0..np-1] from the git index; untracked paths declared in staged ext-package-pins are deferred to std-materialize. */
+static int export_pkg_paths(const char *pre, const char *snap, const char **p, int np,
+                            const PinEntry *pins, int npins, int *need_mat) {
+    const char *co[TP_MAXU + TP_MAXX];
+    int nco = 0, i = 0, j, k, rc;
+    if (np == 0) return 0;
+    if (npins == 0) return export_paths(pre, p, np);
+    while (i < np) {
+        char *v[128], *o = 0;
+        size_t n = 0;
+        int start = i;
+        k = 0;
+        v[k++] = "git"; v[k++] = "-C"; v[k++] = root; v[k++] = "ls-files"; v[k++] = "--";
+        while (i < np && k < 120) v[k++] = (char *)p[i++];
+        v[k] = 0;
+        rc = cx_runv_timeout(v, 30, &o, &n);
+        if (rc != 0) { mm_free(o); return 2; }
+        for (j = start; j < i; j++) {
+            int is_tr = in_lines(o, (long)n, p[j]);
+            int is_pin = in_pin_manifest(snap, pins, npins, p[j]);
+            if (is_pin) *need_mat = 1;
+            if (is_tr || !is_pin) co[nco++] = p[j];
+        }
+        mm_free(o);
+    }
+    if (nco > 0 && export_paths(pre, co, nco)) return 2;
+    return 0;
+}
+
+/* Materialize staged ext-package-pins into SNAP via cxlib.stdview (--copy + trusted-tool check). 0, or 2. */
+static int materialize_snap(const char *snap) {
+    char why[512];
+    if (sv_materialize_from(root, product, snap, why, (long)sizeof why) != 0) {
+        sy_eprintf("layer-api: stdview materialize failed: %s\n", why);
+        return 2;
+    }
+    return 0;
+}
+
 /* Export the index blobs of every unit and exclusion of pk and of its dependencies into a fresh directory
    under ROOT/.trash (snap). 0, or 2. */
 static int index_export(char *snap, long sl) {
     char pre[4410], dot[4400], why[512];
     const char *ps[TP_MAXU + TP_MAXX];
-    int i, d, np;
+    PinEntry pins[64];
+    int i, d, np, npins = 0, need_mat = 0;
     if (cx_fmt(dot, sizeof dot, "%s/.trash", root) || cx_fmt(snap, (size_t)sl, "%s/idx-%d-%ld", dot, sy_pid(), sy_now_ms()) ||
         cx_fmt(pre, sizeof pre, "%s/", snap)) return 2;
     (void)sy_mkdir(dot, 0755);
     if (sy_mkdir(snap, 0755)) return 2;
+    if (load_index_pins(pre, snap, pins, 64, &npins)) return 2;
     np = 0;
     for (i = 0; i < pk.nunit; i++) ps[np++] = pk.unit[i];
     for (i = 0; i < pk.nexcl; i++) ps[np++] = pk.excl[i];
-    if (export_paths(pre, ps, np)) return 2;
+    if (export_pkg_paths(pre, snap, ps, np, pins, npins, &need_mat)) return 2;
     for (d = 0; d < pk.ndep; d++) {
         if (tp_load(root, pk.dep_pkg[d], &dp[d], why, sizeof why)) return 2;
         np = 0;
         for (i = 0; i < dp[d].nunit; i++) ps[np++] = dp[d].unit[i];
         for (i = 0; i < dp[d].nexcl; i++) ps[np++] = dp[d].excl[i];
-        if (export_paths(pre, ps, np)) return 2;
+        if (export_pkg_paths(pre, snap, ps, np, pins, npins, &need_mat)) return 2;
     }
+    if (need_mat && materialize_snap(snap)) return 2;
     return 0;
 }
 
@@ -297,7 +434,7 @@ static int one_freeze(const char *name) {
 
 /* Rewrite PKG's row of build/tlib-packages.tsv: version, api_sha, frozen (ninth field). 0, or 2. */
 static int set_row(const char *name, const char *ver, const char *api, const char *frozen) {
-    char path[4400], f[10][600];
+    char path[4400], f[10][2048];
     size_t n = 0;
     char *t = 0;
     int hit_tenth = 0;
@@ -635,6 +772,13 @@ int main(int argc, char **argv) {
             if (sy_realpath("tools/bump.cx", bp, sizeof bp) < 0) { sy_eprintf("layer-api: --version needs tools/bump.cx\n"); return 2; }
         }
         tx_copy(bumppath, sizeof bumppath, bp, tx_len(bp, sizeof bp));
+    }
+    {
+        char bp[4400];
+        if (!cx_fmt(bp, sizeof bp, "%s/tools/bound", root) && sy_exists(bp) == 1) tx_copy(boundpath, sizeof boundpath, bp, tx_len(bp, sizeof bp));
+        else if (sy_realpath("tools/bound", bp, sizeof bp) >= 0) tx_copy(boundpath, sizeof boundpath, bp, tx_len(bp, sizeof bp));
+        if (!cx_fmt(bp, sizeof bp, "%s/tools/std-materialize.cx", root) && sy_exists(bp) == 1) tx_copy(matpath, sizeof matpath, bp, tx_len(bp, sizeof bp));
+        else if (sy_realpath("tools/std-materialize.cx", bp, sizeof bp) >= 0) tx_copy(matpath, sizeof matpath, bp, tx_len(bp, sizeof bp));
     }
     if (parg) { if (sy_realpath(parg, product, sizeof product) < 0) { sy_eprintf("layer-api: bad product %s\n", parg); return 2; } }
     else if (cx_fmt(product, sizeof product, "%s/unisacc.com", root)) return 2;

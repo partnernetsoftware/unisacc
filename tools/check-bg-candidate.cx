@@ -357,11 +357,79 @@ static void prewarm(void) {
     mm_free(last); last = 0; lastn = 0;
 }
 
+/* ---- the sched-worker: plays --candidate and --watch for real chain-run --parallel fixtures ---- */
+
+static int sched_worker(int argc, char **argv) {
+    const char *phase = 0, *out = 0;
+    int i;
+    for (i = 2; i < argc; i++) {
+        if ((tx_eqz(argv[i], "--until") || tx_eqz(argv[i], "--only") || tx_eqz(argv[i], "--phase")) && i + 1 < argc) phase = argv[i + 1];
+        if (tx_eqz(argv[i], "--out") && i + 1 < argc) out = argv[i + 1];
+    }
+    if (!phase) return 0; /* --watch invocation */
+    if (!out) return 2;
+    if (tx_eqz(phase, "a") || tx_eqz(phase, "b")) {
+        char ev[P];
+        FILE *f;
+        if (join(ev, out, "sched-events.tsv")) return 2;
+        f = fopen(ev, "ab");
+        if (!f) return 2;
+        fprintf(f, "START\t%s\t%ld\n", phase, (long)sy_now_ms());
+        fclose(f);
+        (void)sy_sleep_ms(350);
+        f = fopen(ev, "ab");
+        if (!f) return 2;
+        fprintf(f, "END\t%s\t%ld\n", phase, (long)sy_now_ms());
+        fclose(f);
+    }
+    {
+        char cp[P];
+        FILE *f;
+        if (join(cp, out, "checkpoint.tsv")) return 2;
+        f = fopen(cp, "ab");
+        if (!f) return 2;
+        fprintf(f, "DONE\t%s\twall_ms=350\tsha=-\n", phase);
+        fclose(f);
+    }
+    return 0;
+}
+
+static int sched_overlap(const char *dir, int *out_overlap, int *out_peak) {
+    char ev[P], line[256], kind[16], ph[32];
+    long ts, sa = -1, ea = -1, sb = -1, eb = -1;
+    int live = 0, peak = 0;
+    FILE *f;
+    *out_overlap = -1;
+    *out_peak = 0;
+    if (join(ev, dir, "sched-events.tsv")) return -1;
+    f = fopen(ev, "rb");
+    if (!f) return -1;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%15s\t%31s\t%ld", kind, ph, &ts) != 3) continue;
+        if (tx_eqz(kind, "START")) {
+            live++;
+            if (live > peak) peak = live;
+            if (tx_eqz(ph, "a") && sa < 0) sa = ts;
+            if (tx_eqz(ph, "b") && sb < 0) sb = ts;
+        } else if (tx_eqz(kind, "END")) {
+            live--;
+            if (tx_eqz(ph, "a")) ea = ts;
+            if (tx_eqz(ph, "b")) eb = ts;
+        }
+    }
+    fclose(f);
+    if (sa < 0 || ea < 0 || sb < 0 || eb < 0) return -1;
+    *out_peak = peak;
+    *out_overlap = (sa < eb && sb < ea) ? 1 : 0;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     char src[P], why[256], b1[P], bh[P], b2[P], b3[P], b4[P], bd[P], bd2[P], bd3[P], bd4[P], trash[P], none[P], dir[P], dh[P], t[2 * P], ape[65];
     char s_pid[32], s_pgid[32], f_pid[32], before[6][65], after[65], aside[P];
     int rc, rc2, pid = -1, i, hung = -1;
 
+    if (argc > 1 && tx_eqz(argv[1], "--sched-worker")) return sched_worker(argc, argv);
     if (argc > 1 && tx_eqz(argv[1], "--rev")) return fake(argc, argv);
 
     if (sy_realpath(argc >= 2 && argv[1][0] ? argv[1] : ".", root, sizeof root) < 0) return 2;
@@ -1038,6 +1106,207 @@ int main(int argc, char **argv) {
                     ck(b1s && strstr(b1s, "new_reds=0") == 0, "unit-d-F12-grandchild-survivor-not-clean");
                     mm_free(b1s);
                 }
+            }
+        }
+    }
+
+    /* Unit E: --sixtarget-compiler validation, space path, and no child chain pollution */
+    {
+        char sc_base[P], sc_dir[P], sc_bin[P], sc_chain[P], sc_log[P], shc[2 * P];
+        int rc;
+        /* E1: missing value -> rc 2 */
+        {
+            cx_fmt(shc, sizeof shc, "'%s' start --rev '%s' --sixtarget-compiler 2>&1", bin, REV_A);
+            char *v[] = {"sh", "-c", shc, 0};
+            mm_free(last); last = 0; lastn = 0;
+            rc = cx_runv_timeout(v, 10, &last, &lastn);
+            ck(rc == 2 && last && strstr(last, "--sixtarget-compiler requires PATH") != 0,
+               "sixtarget-compiler-missing-value");
+        }
+        /* E2: nonexistent file -> rc 2 */
+        {
+            cx_fmt(shc, sizeof shc, "'%s' start --rev '%s' --sixtarget-compiler /nonexistent/unisacc-sixtarget-missing 2>&1", bin, REV_A);
+            char *v[] = {"sh", "-c", shc, 0};
+            mm_free(last); last = 0; lastn = 0;
+            rc = cx_runv_timeout(v, 10, &last, &lastn);
+            ck(rc == 2 && last && strstr(last, "--sixtarget-compiler not found:") != 0,
+               "sixtarget-compiler-missing-file");
+        }
+        /* E3: path with spaces passes validation and does not pollute child chain argv or env */
+        if (join(sc_base, work, "sc_base") == 0 && sy_mkdir(sc_base, 0755) == 0 &&
+            join(sc_dir, work, "sc dir with spaces") == 0 && sy_mkdir(sc_dir, 0755) == 0 &&
+            join(sc_bin, sc_dir, "fake compiler.elf") == 0 &&
+            cx_write(sc_bin, "#!/bin/sh\nexit 0\n", 17) == 0 &&
+            chmod(sc_bin, 0755) == 0 &&
+            join(sc_chain, work, "sc_chain.sh") == 0 &&
+            join(sc_log, work, "sc_chain.log") == 0) {
+            char body[2 * P];
+            cx_fmt(body, sizeof body,
+                   "#!/bin/sh\ncase \"$*\" in *--sixtarget-compiler*) echo BAD_ARG > '%s'; exit 0;; esac\nif [ -n \"${UNISACC_SIXTARGET_COMPILER:-}\" ]; then echo BAD_ENV > '%s'; exit 0; fi\necho CLEAN > '%s'\nexit 0\n",
+                   sc_log, sc_log, sc_log);
+            (void)put(work, "sc_chain.sh", body);
+            (void)chmod(sc_chain, 0755);
+            cx_fmt(shc, sizeof shc,
+                   "env -u UNISACC_SIXTARGET_COMPILER '%s' start --rev '%s' --deadline-s 15 --slack-s 5 --chain '%s' --root '%s' --base '%s' --sixtarget-compiler '%s'",
+                   bin, REV_A, sc_chain, fxroot, sc_base, sc_bin);
+            {
+                char *sv[] = {"sh", "-c", shc, 0};
+                mm_free(last); last = 0; lastn = 0;
+                rc = cx_runv_timeout(sv, 20, &last, &lastn);
+            }
+            for (int wt = 0; wt < 60; wt++) { if (sy_exists(sc_log) == 1) break; sy_sleep_ms(50); }
+            {
+                size_t ln = 0;
+                char *lb = cx_read(sc_log, &ln);
+                ck(rc == 0 && lb && ln >= 5 && memcmp(lb, "CLEAN", 5) == 0,
+                   "sixtarget-compiler-space-and-no-chain-pollution");
+                mm_free(lb);
+            }
+        } else {
+            ck(0, "sixtarget-compiler-space-and-no-chain-pollution");
+        }
+    }
+
+    /* ---- Unit F: outer --parallel N validation, argv boundary, and real 2-task chain-run scheduling ---- */
+    {
+        char shc[3 * P];
+        /* F1: missing / invalid / out-of-range --parallel values must be rejected with rc=2 */
+        {
+            const char *bad_cmds[4];
+            const char *bad_names[4] = {
+                "parallel-missing-value",
+                "parallel-zero",
+                "parallel-five",
+                "parallel-nonint"
+            };
+            char c0[2 * P], c1[2 * P], c2[2 * P], c3[2 * P];
+            cx_fmt(c0, sizeof c0, "'%s' start --rev '%s' --parallel 2>&1", bin, REV_A);
+            cx_fmt(c1, sizeof c1, "'%s' start --rev '%s' --parallel 0 2>&1", bin, REV_A);
+            cx_fmt(c2, sizeof c2, "'%s' start --rev '%s' --parallel 5 2>&1", bin, REV_A);
+            cx_fmt(c3, sizeof c3, "'%s' start --rev '%s' --parallel abc 2>&1", bin, REV_A);
+            bad_cmds[0] = c0; bad_cmds[1] = c1; bad_cmds[2] = c2; bad_cmds[3] = c3;
+            for (i = 0; i < 4; i++) {
+                char *v[] = {"sh", "-c", (char *)bad_cmds[i], 0};
+                mm_free(last); last = 0; lastn = 0;
+                rc = cx_runv_timeout(v, 10, &last, &lastn);
+                ck(rc == 2, bad_names[i]);
+            }
+        }
+        /* F2: argv boundary: outer --parallel 1 appears before --; inner -- --parallel 1 appears after -- */
+        {
+            char bp_out[P], bp_in[P], d_out[P], d_in[P], fp[P];
+            if (join(bp_out, work, "bp_outer") == 0 && join(bp_in, work, "bp_inner") == 0) {
+                cx_fmt(shc, sizeof shc,
+                       "'%s' start --rev '%s' --deadline-s 15 --slack-s 5 --parallel 1 --chain '%s' --root '%s' --base '%s' -- --fixture-case ok",
+                       bin, REV_A, self, fxroot, bp_out);
+                { char *v[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; rc = cx_runv_timeout(v, 20, &last, &lastn); }
+                join(d_out, bp_out, REV_A);
+                (void)await(d_out, "fake-argv.tsv", 80);
+                {
+                    size_t an = 0;
+                    char *ab = (join(fp, d_out, "fake-argv.tsv") == 0) ? cx_read(fp, &an) : 0;
+                    const char *sep = ab ? strstr(ab, "ARG\t--\n") : 0;
+                    const char *par = ab ? strstr(ab, "ARG\t--parallel\nARG\t1\n") : 0;
+                    ck(rc == 0 && ab && sep && par && par < sep, "parallel-argv-outer-before-sep");
+                    mm_free(ab);
+                }
+
+                cx_fmt(shc, sizeof shc,
+                       "'%s' start --rev '%s' --deadline-s 15 --slack-s 5 --chain '%s' --root '%s' --base '%s' -- --fixture-case ok --parallel 1",
+                       bin, REV_A, self, fxroot, bp_in);
+                { char *v[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; rc = cx_runv_timeout(v, 20, &last, &lastn); }
+                join(d_in, bp_in, REV_A);
+                (void)await(d_in, "fake-argv.tsv", 80);
+                {
+                    size_t an = 0;
+                    char *ab = (join(fp, d_in, "fake-argv.tsv") == 0) ? cx_read(fp, &an) : 0;
+                    const char *sep = ab ? strstr(ab, "ARG\t--\n") : 0;
+                    const char *par = ab ? strstr(ab, "ARG\t--parallel\nARG\t1\n") : 0;
+                    ck(rc == 0 && ab && sep && par && par > sep, "parallel-argv-inner-after-sep");
+                    mm_free(ab);
+                }
+            } else {
+                ck(0, "parallel-argv-outer-before-sep");
+                ck(0, "parallel-argv-inner-after-sep");
+            }
+        }
+        /* F3: bounded 2-task real chain-run scheduling fixture */
+        {
+            char cr_src[P], cr_bin[P], sroot[P], sb_dir[P], sl_src[P], sl_dst[P];
+            char sw_sh[P], sc_sh[P], sp1[P], sp2[P], sp3[P], sd1[P], sd2[P], sd3[P], body[2 * P];
+            const char *splan =
+                "# order\tid\texclusive_dir\ttimeout_s\tdeps\tlane\tparallelism\tresidue_policy\tresidue_record\tresidue_paths\n"
+                "0\tsnap\touter\t20\t-\t-\t1\t-\t-\t-\n"
+                "1\ta\ta\t20\tsnap\ta\t4\t-\t-\t-\n"
+                "2\tb\tb\t20\tsnap\tb\t4\t-\t-\t-\n"
+                "3\tpack\touter\t20\ta,b\t-\t1\t-\t-\t-\n";
+            int prep_ok = 0;
+            if (join(cr_src, root, "tools/chain-run.cx") == 0 &&
+                join(cr_bin, work, "chain-run.native") == 0 &&
+                tq_native(root, cr_src, cr_bin, why, sizeof why) == 0 &&
+                join(sroot, work, "sched-root") == 0 && sy_mkdir(sroot, 0755) == 0 &&
+                join(sb_dir, sroot, "build") == 0 && sy_mkdir(sb_dir, 0755) == 0 &&
+                join(sl_src, root, "build/limits.tsv") == 0 &&
+                join(sl_dst, sroot, "build/limits.tsv") == 0 &&
+                sy_copy(sl_src, sl_dst, 0644) == 0 &&
+                put(sroot, "build/chain-phases.tsv", splan) == 0 &&
+                put(sroot, "build/chain-phase-fallthrough.tsv",
+                    "# id\tfallthrough\n"
+                    "snap\t-\n"
+                    "a\t-\n"
+                    "b\t-\n"
+                    "pack\ta,b\n") == 0 &&
+                join(sb_dir, sroot, "release") == 0 && sy_mkdir(sb_dir, 0755) == 0 &&
+                put(sroot, "release/candidate.tsv", "tag\tversion\nv0.0.1\t0.0.1\n") == 0 &&
+                cx_fmt(body, sizeof body,
+                       "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nif [ -n \"$out\" ]; then cp '%s' \"$out\" && chmod 755 \"$out\"; fi\nexit 0\n",
+                       cr_bin) == 0 &&
+                put(sroot, "unisacc.com", body) == 0 &&
+                put(sroot, "unisacc.com.build.json", "{}\n") == 0 &&
+                join(sw_sh, work, "sched-worker.sh") == 0 &&
+                cx_fmt(body, sizeof body, "#!/bin/sh\nexec '%s' --sched-worker \"$@\"\n", self) == 0 &&
+                put(work, "sched-worker.sh", body) == 0 && chmod(sw_sh, 0755) == 0 &&
+                join(sc_sh, work, "sched-chain.sh") == 0 &&
+                cx_fmt(body, sizeof body, "#!/bin/sh\nexec '%s' --candidate '%s' --watch '%s' \"$@\"\n", cr_bin, sw_sh, sw_sh) == 0 &&
+                put(work, "sched-chain.sh", body) == 0 && chmod(sc_sh, 0755) == 0 &&
+                join(sp1, work, "sp_outer1") == 0 && join(sp2, work, "sp_default") == 0 && join(sp3, work, "sp_inner1") == 0) {
+                prep_ok = 1;
+            }
+            if (prep_ok) {
+                int ov = -1, pk = 0;
+                /* outer --parallel 1: no time overlap (peak=1) */
+                cx_fmt(shc, sizeof shc,
+                       "'%s' start --rev '%s' --deadline-s 30 --slack-s 5 --parallel 1 --chain '%s' --root '%s' --base '%s'",
+                       bin, REV_A, sc_sh, sroot, sp1);
+                { char *v[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; rc = cx_runv_timeout(v, 20, &last, &lastn); }
+                join(sd1, sp1, REV_A);
+                (void)await(sd1, "exit.tsv", 150);
+                ck(rc == 0 && sched_overlap(sd1, &ov, &pk) == 0 && ov == 0 && pk == 1,
+                   "parallel-sched-outer-1-no-overlap");
+
+                /* default (no --parallel): time overlap (peak=2) */
+                cx_fmt(shc, sizeof shc,
+                       "'%s' start --rev '%s' --deadline-s 30 --slack-s 5 --chain '%s' --root '%s' --base '%s'",
+                       bin, REV_A, sc_sh, sroot, sp2);
+                { char *v[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; rc = cx_runv_timeout(v, 20, &last, &lastn); }
+                join(sd2, sp2, REV_A);
+                (void)await(sd2, "exit.tsv", 150);
+                ck(rc == 0 && sched_overlap(sd2, &ov, &pk) == 0 && ov == 1 && pk == 2,
+                   "parallel-sched-default-overlap");
+
+                /* inner -- --parallel 1 only: outer still overlaps (peak=2) */
+                cx_fmt(shc, sizeof shc,
+                       "'%s' start --rev '%s' --deadline-s 30 --slack-s 5 --chain '%s' --root '%s' --base '%s' -- --parallel 1",
+                       bin, REV_A, sc_sh, sroot, sp3);
+                { char *v[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; rc = cx_runv_timeout(v, 20, &last, &lastn); }
+                join(sd3, sp3, REV_A);
+                (void)await(sd3, "exit.tsv", 150);
+                ck(rc == 0 && sched_overlap(sd3, &ov, &pk) == 0 && ov == 1 && pk == 2,
+                   "parallel-sched-inner-1-still-overlap");
+            } else {
+                ck(0, "parallel-sched-outer-1-no-overlap");
+                ck(0, "parallel-sched-default-overlap");
+                ck(0, "parallel-sched-inner-1-still-overlap");
             }
         }
     }
