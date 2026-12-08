@@ -50,10 +50,11 @@ static int has_line(const char *o, const char *a, const char *b) {   /* a line h
 
 int main(int argc, char **argv) {
     char root[1024], fx[200], archive[240], c[3000], before[2000]; const char *s, *add; int rc;
-    if (argc < 2 || argc > 3) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc|derive|archive|archive-trunc|deliver|deliver-blocked|deliver-stale [NATIVE_DEVSVC]\n"); return 2; }
+    if (argc < 2 || argc > 3) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc|derive|archive|archive-trunc|deliver|deliver-blocked|deliver-stale|deliver-index [NATIVE_DEVSVC]\n"); return 2; }
     s = argv[1];
     int stale_only = !strcmp(s, "deliver-stale"), blocked = !strcmp(s, "deliver-blocked");
-    int deliver = !strcmp(s, "deliver") || stale_only || blocked;
+    int index_only = !strcmp(s, "deliver-index"), thin = stale_only || index_only;
+    int deliver = !strcmp(s, "deliver") || thin || blocked;
     if (deliver != (argc == 3) || (deliver && argv[2][0] != '/')) return 2;
     if (!strcmp(s, "pass")) add = "/* zz */";
     else if (!strcmp(s, "trunc")) add = "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }";
@@ -75,6 +76,14 @@ int main(int argc, char **argv) {
         lfd = sy_open(lkp, 2 | 64, 0600);
         if (lfd >= 0) for (li = 0; li < 600; li++) { if (sy_lockf(lfd, 1, 0) == 0) break; sy_sleep_ms(100); }
     }
+    if (thin) {
+        F(c, sizeof c,
+          "set -eu; rm -rf '%s'; mkdir -p '%s/tools'; cp '%s/tools/devsvc-repo.tsv' '%s/tools/'; cd '%s'; "
+          "export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\"; "
+          "git init -q --initial-branch=main; git add tools/devsvc-repo.tsv; "
+          "git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm base",
+          fx, fx, root, fx, fx);
+    } else {
     F(c, sizeof c, "set -eu; rm -rf %s; mkdir -p %s; git -C %s archive HEAD | tar -x -C %s"
                    " && cp %s/tools/precommit.cx %s/tools/ratchets.cx %s/tools/ && cd %s && UNISACC_LAUNCHER=%s/unisacc.com sh tools/std-bootstrap.sh >/dev/null && ln -s %s/unisacc.com unisacc.com"
                    " && export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\""
@@ -82,6 +91,7 @@ int main(int argc, char **argv) {
                    " && git add build/table-index.tsv && git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm base"
                    " && printf '%%s\\n' '%s' >> tools/flowrun.cx",
       fx, fx, root, fx, root, root, fx, fx, root, root, add);
+    }
     if (ovf || run(c, 0) != 0) { ck(0, s, "fixture"); goto done; }
     if (deliver) {
         const char *wt = ".claude/worktrees/v99.0.1";
@@ -109,6 +119,16 @@ int main(int argc, char **argv) {
         const char *index_state = "git rev-parse HEAD && sha256sum \"$(git rev-parse --git-path index)\"";
         if (ovf || run(index_state, work)) { ck(0, s, "index-before"); goto done; }
         F(before, sizeof before, "%s", out);
+        if (index_only) {
+            F(c, sizeof c, "%s git add %s", invoke, selected);
+            ck(run(c, work) == 1 && strstr(out, "reason=version-shared-index"), s, "add-refused");
+            F(c, sizeof c, "DEVSVC_ALLOW_DANGEROUS=1 %s x --par 1 -- git add %s", invoke, selected);
+            ck(run(c, work) == 125 && strstr(out, "reason=version-shared-index"), s, "x-override-cannot-stage");
+            F(c, sizeof c, "%s git commit --cwd '%s' -m forbidden --whole %s", invoke, work, selected);
+            ck(run(c, fx) == 1 && strstr(out, "reason=version-shared-index"), s, "commit-refused");
+            ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+            goto done;
+        }
         if (stale_only) {
             if (run("printf 'tip-only\\n' > fixture-tip", work)) { ck(0, s, "stale-fixture"); goto done; }
             F(c, sizeof c, "%s deliver --paths fixture-tip", invoke);
@@ -138,15 +158,6 @@ int main(int argc, char **argv) {
           "git show \"$1:fixture-edit.txt\" | grep -Fx selected; "
           "git show -s --format=%%B \"$1\" | grep -Fx 'Precheck: blocked=0'");
         ck(!ovf && !run(c, work), s, "only-selected-path-on-fetched-tip");
-        F(c, sizeof c, "%s deliver --paths fixture-tip", invoke);
-        rc = run(c, work);
-        ck(rc == 1 && has_line(out, "reason=stale-path", "path=fixture-tip"), s, "stale-path-refused");
-        F(c, sizeof c, "%s git add %s", invoke, selected);
-        ck(run(c, work) == 1 && strstr(out, "reason=version-shared-index"), s, "add-refused");
-        F(c, sizeof c, "DEVSVC_ALLOW_DANGEROUS=1 %s x --par 1 -- git add %s", invoke, selected);
-        ck(run(c, work) == 125 && strstr(out, "reason=version-shared-index"), s, "x-override-cannot-stage");
-        F(c, sizeof c, "%s git commit --cwd '%s' -m forbidden --whole %s", invoke, work, selected);
-        ck(run(c, fx) == 1 && strstr(out, "reason=version-shared-index"), s, "commit-refused");
         ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
         goto done;
     }
