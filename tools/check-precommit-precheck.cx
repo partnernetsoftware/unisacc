@@ -2,9 +2,9 @@
  *
  *   sh ./unisacc.com tools/check-precommit-precheck.cx -- pass|trunc
  *
- * Fixture /tmp/pcpre-fx-S (fixed path: the compile cache is keyed by path): git archive HEAD plus the working
- * copies of tools/precommit.cx and tools/ratchets.cx, a ./unisacc.com symlink, git init + one commit; then one
- * line is appended to tools/flowrun.cx in the work tree only (never added):
+ * Each fixture gets its own temporary directory (TMPDIR must be outside the source checkout).
+ * It archives HEAD and overlays the working precommit and ratchets tools, links the launcher,
+ * then initializes its own Git index. The edit to tools/flowrun.cx is not added to that index:
  *   pass   a comment                      expect PRECHECK_SUMMARY blocked=0, rc 0, every PRECHECK line PASS
  *   trunc  a discarded memcpy (cxtrunc)   expect a PRECHECK ... verdict=BLOCKED line naming cxtrunc, rc 1
  * Both: git diff --cached --name-only and the index file bytes are the same before and after the precheck.
@@ -17,6 +17,8 @@
 #pragma unisa use sysx.process
 #pragma unisa use mem.bytes
 #pragma unisa use mem.heap
+#pragma cx use sys.sha
+#pragma cx use text.text
 
 static int nfail, ovf;
 #define F(dst, cap, ...) do { int f_ = snprintf(dst, cap, __VA_ARGS__); if (f_ < 0 || f_ >= (int)(cap)) ovf++; } while (0)
@@ -48,6 +50,44 @@ static int has_line(const char *o, const char *a, const char *b) {   /* a line h
     return 0;
 }
 
+static void check_receipt_set(const char *fx, const char *run_dir) {
+    const char *s = "receipt-set";
+    const char *names[] = {"begin", "reg", "facts", "genall", "ratchets", "derive", "lint", 0};
+    char cmd[3000], path[640], bak[680], gate[120];
+    F(cmd, sizeof cmd,
+      "run='%s'; stage(){ sh ./unisacc.com tools/precommit.cx -- --precheck --stage \"$1\" --run \"$run\" tests/precommit-gates.tsv; }; "
+      "stage genall > genall.log 2>&1 & a=$!; stage ratchets > ratchets.log 2>&1 & b=$!; "
+      "stage facts > facts.log 2>&1 & c=$!; "
+      "stage reg > reg.log 2>&1 && stage derive > derive.log 2>&1; d=$?; "
+      "wait \"$a\"; ar=$?; wait \"$b\"; br=$?; wait \"$c\"; cr=$?; "
+      "[ \"$ar:$br:$cr:$d\" = 0:0:0:0 ] && stage lint > lint.log 2>&1 || { cat ./*.log; exit 1; }",
+      run_dir);
+    int made = !ovf && run(cmd, fx) == 0;
+    ck(made, s, "real-workers-produce-set");
+    if (!made) return;
+    ck(run("cat derive.log lint.log", fx) == 0 &&
+       has_line(out, "gate=new-tools verdict=NOT_AFFECTED", "reason=staged_cx=0") &&
+       has_line(out, "gate=ratchet-over verdict=NOT_AFFECTED", "reason=staged_cx=0"),
+       s, "zero-cx-explicit-skipped-slots");
+    for (int i = 0; names[i]; i++) {
+        F(path, sizeof path, "%s/%s.a1.receipt", run_dir, names[i]);
+        F(bak, sizeof bak, "%s.saved", path);
+        F(gate, sizeof gate, "gate=%s verdict=NOT_EVALUATED", names[i]);
+        F(cmd, sizeof cmd, "rm -f '%s/finish.started'; "
+                          "sh ./unisacc.com tools/precommit.cx -- --precheck --stage finish --run '%s' tests/precommit-gates.tsv",
+          run_dir, run_dir);
+        if (ovf || sy_rename(path, bak)) { ck(0, s, "hold-receipt"); return; }
+        int rc = run(cmd, fx);
+        ck(rc == 1 && (has_line(out, gate, "receipt") || has_line(out, gate, "gate-set-incomplete")) &&
+           !strstr(out, "PRECHECK_FINAL blocked=0"), s, names[i]);
+        if (sy_rename(bak, path)) { ck(0, s, "restore-receipt"); return; }
+    }
+    ck(run(cmd, fx) == 0 &&
+       has_line(out, "PRECHECK_FINAL blocked=0 ", "stages=7/7 retried=0"), s, "complete-set-passes");
+    F(cmd, sizeof cmd, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage finish --run '%s' tests/precommit-gates.tsv", run_dir);
+    ck(run(cmd, fx) == 1 && has_line(out, "gate=summary", "already-consumed"), s, "consumed-set-refused");
+}
+
 static int headroom_case(void) {
     char root[1024], fx[512], cmd[3400];
     if (!getcwd(root, sizeof root) || sy_mkdtemp(sy_tmpdir(), "precheck-headroom-", fx, sizeof fx)) return 2;
@@ -68,15 +108,26 @@ static int headroom_case(void) {
 
 int main(int argc, char **argv) {
     char root[1024], fx[200], archive[240], c[3000], before[2000]; const char *s, *add; int rc;
-    if (argc < 2 || argc > 3) { fprintf(stderr, "usage: check-precommit-precheck.cx -- headroom|pass|trunc|derive|derive-unavailable|archive|archive-trunc|deliver|deliver-blocked|deliver-stale|deliver-index [NATIVE_DEVSVC]\n"); return 2; }
+    char scratch[180], source_before[200];
+    const char *inventory = "git ls-files --deleted | wc -l; "
+                            "find . -name .git -prune -o -type f -printf . | wc -c; "
+                            "git count-objects -v | grep '^packs: '";
+    if (argc < 2 || argc > 3) {
+        fprintf(stderr, "usage: check-precommit-precheck.cx -- headroom|snapshot|receipt-controls|receipt-genall-na|receipt-set|receipt-tables|receipt-worker-seal|pass|trunc|derive|derive-unavailable|archive|archive-trunc|deliver|deliver-blocked|deliver-stale|deliver-index [NATIVE_DEVSVC]\n");
+        return 2;
+    }
     s = argv[1];
     if (argc == 2 && !strcmp(s, "headroom")) return headroom_case();
     int unavailable = !strcmp(s, "derive-unavailable");
     int stale_only = !strcmp(s, "deliver-stale"), blocked = !strcmp(s, "deliver-blocked");
     int index_only = !strcmp(s, "deliver-index"), thin = stale_only || index_only;
     int deliver = !strcmp(s, "deliver") || thin || blocked;
+    int settled = !strcmp(s, "receipt-set"), tables_only = !strcmp(s, "receipt-tables");
+    int fake_na = !strcmp(s, "receipt-genall-na"), controls = !strcmp(s, "receipt-controls");
+    int worker_seal = !strcmp(s, "receipt-worker-seal");
+    int receipts = controls || settled || tables_only || fake_na || worker_seal;
     if (deliver != (argc == 3) || (deliver && argv[2][0] != '/')) return 2;
-    if (!strcmp(s, "pass") || !strcmp(s, "snapshot")) add = "/* zz */";
+    if (!strcmp(s, "pass") || !strcmp(s, "snapshot") || receipts) add = "/* zz */";
     else if (!strcmp(s, "trunc")) add = "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }";
     else if (!strcmp(s, "derive") || unavailable) add = "/* derive fixture */";
     else if (!strcmp(s, "archive") || !strcmp(s, "archive-trunc") || deliver) add = "/* original checkout */";
@@ -88,33 +139,60 @@ int main(int argc, char **argv) {
     char source_head[80];
     if (run("git rev-parse --verify HEAD", root) || strlen(out) >= sizeof source_head) return 2;
     F(source_head, sizeof source_head, "%s", out);
-    F(fx, sizeof fx, "/tmp/pcpre-fx-%s", s);
+    if (run(inventory, root) || strlen(out) >= sizeof source_before) return 2;
+    F(source_before, sizeof source_before, "%s", out);
+    /* Each case owns its directory; no shared lock or unlocked fallback. */
+    if (sy_mkdtemp(sy_tmpdir(), "pcpre-fx-", scratch, sizeof scratch)) return 2;
+    F(fx, sizeof fx, "%s/work", scratch);
     int archive_mode = !strcmp(s, "archive") || !strcmp(s, "archive-trunc");
     F(archive, sizeof archive, "%s-tree", fx);
-    {   char lkp[240]; int lfd, li;
-        F(lkp, sizeof lkp, "%s.lock", fx);
-        lfd = sy_open(lkp, 2 | 64, 0600);
-        if (lfd >= 0) for (li = 0; li < 600; li++) { if (sy_lockf(lfd, 1, 0) == 0) break; sy_sleep_ms(100); }
-    }
     if (thin) {
         F(c, sizeof c,
-          "set -eu; rm -rf '%s'; mkdir -p '%s/tools'; cp '%s/tools/devsvc-repo.tsv' '%s/tools/'; cd '%s'; "
+          "set -eu; mkdir -p '%s/tools'; cp '%s/tools/devsvc-repo.tsv' '%s/tools/'; cd '%s'; "
           "export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\"; "
-          "git init -q --initial-branch=main; git add tools/devsvc-repo.tsv; "
+          "git init -q --initial-branch=main; git config maintenance.auto false; git add tools/devsvc-repo.tsv; "
           "git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm base",
-          fx, fx, root, fx, fx);
+          fx, root, fx, fx);
     } else {
-    F(c, sizeof c, "set -eu; rm -rf %s; mkdir -p %s; git -C %s archive HEAD | tar -x -C %s"
-                   " && cp %s/tools/precommit.cx %s/tools/ratchets.cx %s/tools/ && cd %s && UNISACC_LAUNCHER=%s/unisacc.com sh tools/std-bootstrap.sh >/dev/null && ln -s %s/unisacc.com unisacc.com"
+    const char *scope = controls ? " -- tools build cxroot.tsv cx ext tests/precommit-gates.tsv" : "";
+    const char *index = controls ? "" :
+                        " && sh ./unisacc.com tools/tool-index.cx -- --tables && git add build/table-index.tsv";
+    F(c, sizeof c, "set -eu; mkdir -p '%s'; git -C '%s' archive HEAD%s | tar -x -C '%s'"
+                   " && cp '%s/tools/precommit.cx' '%s/tools/ratchets.cx' '%s/tools/' && cd '%s'"
+                   " && UNISACC_LAUNCHER='%s/unisacc.com' sh tools/std-bootstrap.sh >/dev/null"
+                   " && ln -s '%s/unisacc.com' unisacc.com"
                    " && export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\""
-                   " && git init -q --initial-branch=main && git add -A && sh ./unisacc.com tools/tool-index.cx -- --tables"
-                   " && git add build/table-index.tsv && git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm base"
+                   " && git init -q --initial-branch=main && git config maintenance.auto false && git add -A%s%s"
+                   " && git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm base"
                    " && printf '%%s\\n' '%s' >> tools/flowrun.cx",
-      fx, fx, root, fx, root, root, fx, fx, root, root, add);
+      fx, root, scope, fx, root, root, fx, fx, root, root, scope, index, add);
     }
     if (ovf || run(c, 0) != 0) { ck(0, s, "fixture"); goto done; }
-    if (!strcmp(s, "snapshot")) {
-        rc = run("CLAUDE_JOB_DIR=\"$PWD\" sh ./unisacc.com tools/precommit.cx -- --precheck --stage begin tools/flowrun.cx", fx);
+    if (!strcmp(s, "snapshot") || receipts) {
+        const char *selected = settled ? "tests/precommit-gates.tsv" :
+                               tables_only ? "tests/tools-compile-sources.tsv" :
+                               fake_na ? "build/std-surface.tsv" : "tools/flowrun.cx";
+        if (fake_na && run("printf '# genall read set fixture\\n' >> build/std-surface.tsv", fx)) goto fixture_error;
+        if (controls &&
+            run("cp -L unisacc.com .git/launcher-bytes && rm unisacc.com && ln -s .git/launcher-bytes unisacc.com", fx))
+            goto fixture_error;
+        if (tables_only && run("printf 'tools/fixture-receipt-missing.cx\\tregular\\n' >> tests/tools-compile-sources.tsv", fx))
+            goto fixture_error;
+        if (worker_seal && run(
+                "printf '%s\\n' '#pragma cx use sys.fs' '#pragma cx use sys.env' "
+                "'int main(void) {' "
+                "'    const char changed[] = \"worker changed sealed source\";' "
+                "'    if (sy_env(\"PRECHECK_FIXTURE_WRITE\"))'"
+                "'        return sy_write_atomic(\"tools/flowrun.cx\", changed, sizeof changed - 1, 0600) ? 2 : 0;' "
+                "'    if (sy_rename(\"unisacc.com\", \"launcher-held\") ||'"
+                "'        sy_rename(\"launcher-held\", \"unisacc.com\")) return 2; return 0; }' "
+                "> tools/ratchets.cx && cp tools/ratchets.cx tools/gen-all-check.cx && "
+                "git add tools/ratchets.cx tools/gen-all-check.cx && "
+                "git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm worker-fixture && "
+                "printf '# genall read set fixture\\n' >> build/std-surface.tsv", fx)) goto fixture_error;
+        F(c, sizeof c, "CLAUDE_JOB_DIR=\"$PWD\" sh ./unisacc.com tools/precommit.cx -- --precheck --stage begin %s%s",
+          selected, worker_seal ? " build/std-surface.tsv" : "");
+        rc = run(c, fx);
         const char *p = strstr(out, "PRECHECK_RUN ");
         char stage_run[512];
         if (p) p += 13;
@@ -123,15 +201,204 @@ int main(int argc, char **argv) {
         ck(have && has_line(out, "PRECHECK_PHASE\tname=staged-snapshot", "ms="), s, "begin-materializes");
         if (!have) goto done;
         stage_run[e - p] = 0;
+        if (worker_seal) {
+            const char *gates[] = {"genall", "ratchets", 0};
+            for (int i = 0; gates[i]; i++) {
+                char receipt[640], gate[80];
+                F(receipt, sizeof receipt, "%s/%s.a1.receipt", stage_run, gates[i]);
+                F(gate, sizeof gate, "gate=%s verdict=NOT_EVALUATED", gates[i]);
+                F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage %s --run '%s' %s build/std-surface.tsv",
+                  gates[i], stage_run, selected);
+                ck(!ovf && run(c, fx) == 1 && has_line(out, gate, "snapshot-changed-during-stage") &&
+                   sy_exists(receipt) == 0, s, gates[i]);
+            }
+            F(c, sizeof c, "CLAUDE_JOB_DIR=\"$PWD\" sh ./unisacc.com tools/precommit.cx -- --precheck --stage begin %s build/std-surface.tsv", selected);
+            char material_run[512], receipt[640], changed[640];
+            int prepare = !ovf && !run(c, fx);
+            const char *line = prepare ? strstr(out, "PRECHECK_RUN ") : 0;
+            const char *end = line ? strchr(line, '\n') : 0;
+            int ready = end && !tx_copy(material_run, sizeof material_run, line + 13, end - line - 13);
+            ck(ready, s, "material-run-begins");
+            if (ready) {
+                F(receipt, sizeof receipt, "%s/genall.a1.receipt", material_run);
+                F(changed, sizeof changed, "%s/snapshot/tools/flowrun.cx", material_run);
+                F(c, sizeof c, "PRECHECK_FIXTURE_WRITE=1 sh ./unisacc.com tools/precommit.cx -- "
+                              "--precheck --stage genall --run '%s' %s build/std-surface.tsv", material_run, selected);
+                rc = ovf ? 2 : run(c, fx);
+                unsigned char *bytes = 0;
+                int64_t size = 0;
+                const char expected[] = "worker changed sealed source";
+                ck(!ovf && !sy_read_file(changed, &bytes, &size, sizeof expected) &&
+                   tx_same((char *)bytes, size, expected, sizeof expected - 1), s, "worker-rewrote-sealed-file");
+                mm_free(bytes);
+                ck(rc == 1 && has_line(out, "gate=genall verdict=NOT_EVALUATED", "snapshot-changed-during-stage") &&
+                   sy_exists(receipt) == 0, s, "post-run-material-refused");
+            }
+            goto stage_cleanup;
+        }
+        if (fake_na) {
+            char receipt[640], data[2400], hash[65];
+            size_t size = 0;
+            F(receipt, sizeof receipt, "%s/begin.a1.receipt", stage_run);
+            char *begin = ovf ? 0 : cx_read(receipt, &size);
+            if (!begin || size < 65) return 2;
+            const char *start = begin + 65, *run_end = strchr(start, '\n');
+            const char *identity_end = run_end ? strchr(run_end + 1, '\n') : 0;
+            if (!identity_end) return 2;
+            F(data + 65, sizeof data - 65, "%.*sgenall\t1\t0\t0\nPRECHECK_SLOT gate=genall verdict=NOT_AFFECTED reason=read-set\n",
+              (int)(identity_end + 1 - start), start);
+            mm_free(begin);
+            if (ovf) return 2;
+            size = strlen(data + 65);
+            F(receipt, sizeof receipt, "%s/genall.a1.receipt", stage_run);
+            if (ovf || sy_sha256_hex(data + 65, size, hash) || mm_copy(data, 64, hash, 64)) return 2;
+            data[64] = '\n';
+            if (sy_write_atomic(receipt, data, size + 65, 0600)) return 2;
+            F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage finish --run '%s' %s", stage_run, selected);
+            ck(!ovf && run(c, fx) == 1 && has_line(out, "gate=genall", "receipt-applicability-mismatch") &&
+               !has_line(out, "PRECHECK_FINAL", "stages=7/7"), s, "valid-digest-forged-na-refused");
+            goto stage_cleanup;
+        }
+        if (tables_only) {
+            F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage reg --run '%s' %s", stage_run, selected);
+            ck(run(c, fx) == 1 &&
+               has_line(out, "PRECHECK_SLOT gate=toolsreg", "verdict=EVALUATED") &&
+               has_line(out, "PRECHECK gate=toolsreg verdict=BLOCKED", "fixture-receipt-missing.cx"),
+               s, "tables-override-toolsreg-not-affected");
+            char receipt[640];
+            unsigned char *bytes = 0;
+            int64_t n = 0;
+            F(receipt, sizeof receipt, "%s/reg.a1.receipt", stage_run);
+            if (ovf || sy_read_file(receipt, &bytes, &n, 4L << 20)) return 2;
+            long at = tx_find((char *)bytes, n, "\nreg\t1\t1\t", 9);
+            char *status = at < 0 ? 0 : (char *)bytes + at;
+            ck(status != 0, s, "real-failed-reg-receipt");
+            if (status) {
+                status[7] = '0';
+                if (sy_write_atomic(receipt, bytes, n, 0600)) return 2;
+                F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage finish --run '%s' %s", stage_run, selected);
+                ck(!ovf && run(c, fx) == 1 && has_line(out, "gate=reg", "gate-set-incomplete"),
+                   s, "failed-reg-rc-rewritten-to-zero-refused");
+            }
+            mm_free(bytes);
+            goto stage_cleanup;
+        }
+        if (settled) {
+            check_receipt_set(fx, stage_run);
+            goto stage_cleanup;
+        }
+        if (!strcmp(s, "receipt-controls")) {
+            char rpath[640], pristine[8192], buf[8192];
+            unsigned char *data = 0; int64_t n = 0;
+            F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage reg --run '%s' tools/flowrun.cx", stage_run);
+            ck(run(c, fx) == 0, s, "produce-reg-receipt");
+            ck(run(c, fx) == 1 && has_line(out, "gate=reg", "already-started"), s, "no-second-attempt");
+            F(rpath, sizeof rpath, "%s/reg.a1.receipt", stage_run);
+            if (ovf || sy_read_file(rpath, &data, &n, sizeof pristine - 1) || n < 100 ||
+                mm_copy(pristine, sizeof pristine, data, (size_t)n)) {
+                ck(0, s, "read-original-receipt");
+                mm_free(data);
+                goto stage_cleanup;
+            }
+            mm_free(data);
+            F(c, sizeof c, "rm '%s/reg.started' && "
+                          "sh ./unisacc.com tools/precommit.cx -- --precheck --stage reg --run '%s' tools/flowrun.cx", stage_run, stage_run);
+            ck(run(c, fx) == 1 && has_line(out, "gate=reg", "receipt-publish"), s, "late-writer-refused");
+            data = 0;
+            int64_t kept = 0;
+            ck(!sy_read_file(rpath, &data, &kept, sizeof pristine - 1) && kept == n &&
+               mm_same(pristine, data, n), s, "late-writer-preserves-bytes");
+            mm_free(data);
+            F(c, sizeof c, "rm '%s/reg.started' '%s/reg.a1.receipt' || exit 2; "
+                          "sh ./unisacc.com tools/precommit.cx -- --precheck --stage reg --run '%s' tools/flowrun.cx > reg-a.log 2>&1 & a=$!; "
+                          "sh ./unisacc.com tools/precommit.cx -- --precheck --stage reg --run '%s' tools/flowrun.cx > reg-b.log 2>&1 & b=$!; "
+                          "wait \"$a\"; ar=$?; wait \"$b\"; br=$?; "
+                          "{ [ \"$ar:$br\" = 0:1 ] || [ \"$ar:$br\" = 1:0 ]; } && grep -h 'already-started' reg-a.log reg-b.log",
+              stage_run, stage_run, stage_run, stage_run);
+            ck(run(c, fx) == 0 && has_line(out, "gate=reg", "already-started"), s, "concurrent-stage-only-one-writer");
+            char other[512], other_path[640];
+            if (run("cp tools/flowrun.cx .git/flowrun-save && "
+                    "printf '/* second staged tree */\\n' >> tools/flowrun.cx && "
+                    "CLAUDE_JOB_DIR=\"$PWD\" sh ./unisacc.com tools/precommit.cx -- --precheck --stage begin tools/flowrun.cx", fx)) return 2;
+            const char *line = strstr(out, "PRECHECK_RUN ");
+            const char *end = line ? strchr(line, '\n') : 0;
+            if (!end || tx_copy(other, sizeof other, line + 13, end - line - 13)) return 2;
+            if (run("ln .git/launcher-bytes .git/launcher-extra-link", fx)) return 2;
+            F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage reg --run '%s' tools/flowrun.cx", other);
+            ck(!ovf && run(c, fx) == 0, s, "other-run-accepts-launcher-link-count-change");
+            if (run("mv .git/flowrun-save tools/flowrun.cx", fx)) return 2;
+            F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage facts --run '%s' tools/flowrun.cx", stage_run);
+            ck(!ovf && run(c, fx) == 0, s, "original-run-accepts-launcher-link-count-change");
+            F(other_path, sizeof other_path, "%s/reg.a1.receipt", other);
+            unsigned char *replay = 0;
+            int64_t replay_n = 0;
+            if (ovf || sy_read_file(other_path, &replay, &replay_n, sizeof buf - 1) || replay_n < 100 ||
+                sy_remove_all(other)) return 2;
+            for (int m = 0; m < 6; m++) {
+                const char *cases[] = {"missing", "truncated", "stdout-byte", "real-other-tree", "real-other-run", "rc-field"};
+                size_t size = (size_t)(m == 3 || m == 4 ? replay_n : n);
+                mm_copy(buf, sizeof buf, m == 3 || m == 4 ? (char *)replay : pristine, size);
+                buf[size] = 0;
+                if (m == 0) ck(!sy_unlink(rpath), s, "remove-one-slot");
+                else {
+                    if (m == 2) buf[size - 2] ^= 1;
+                    if (m == 5) {
+                        char *v = strchr(strchr(buf + 65, '\n') + 1, '\n') + 1;
+                        v = strchr(strchr(v, '\t') + 1, '\t') + 1;
+                        *v = *v == '0' ? '1' : '0';
+                    }
+                    if (m == 3) {
+                        /* Rebind only run ID; keep the authentic older tree and payload. */
+                        char hash[65];
+                        size_t len = strlen(stage_run);
+                        if (strlen(other) != len || !mm_same(buf + 65, other, len) ||
+                            mm_copy(buf + 65, size - 65, stage_run, len) ||
+                            sy_sha256_hex(buf + 65, size - 65, hash) || mm_copy(buf, 65, hash, 64)) return 2;
+                    }
+                    if (sy_write_atomic(rpath, buf, m == 1 ? 90 : size, 0600)) return 2;
+                }
+                F(c, sizeof c, "rm -f '%s/finish.started'; sh ./unisacc.com tools/precommit.cx -- --precheck --stage finish --run '%s' tools/flowrun.cx", stage_run, stage_run);
+                ck(run(c, fx) == 1 && has_line(out, "gate=reg", "gate-set-incomplete"), s, cases[m]);
+            }
+            mm_free(replay);
+            if (sy_write_atomic(rpath, pristine, n, 0600)) return 2;
+            F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage finish --run '%s' tools/flowrun.cx", stage_run);
+            ck(run(c, fx) == 1 && has_line(out, "gate=summary", "already-consumed"), s, "summary-claim-is-exclusive");
+            F(c, sizeof c, "touch -t 200001010000 '%s/identity'", stage_run);
+            if (run(c, fx)) return 2;
+            F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage facts --run '%s' tools/flowrun.cx", stage_run);
+            ck(run(c, fx) == 1 && has_line(out, "gate=facts", "run-missing-or-expired"), s, "expired-identity");
+            ck(run("printf 'fixture-unknown\\tACMR\\t*.cx\\n' >> tests/precommit-gates.tsv && "
+                   "sh ./unisacc.com tools/precommit.cx -- --precheck --stage begin tests/precommit-gates.tsv", fx) == 1 &&
+               has_line(out, "gate=begin", "gate-set-incomplete") && !strstr(out, "PRECHECK_RUN "), s, "gate-with-no-slot-refused");
+            goto stage_cleanup;
+        }
+        if (run("printf 'unrelated\\n' > unrelated.txt && git add unrelated.txt && git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm unrelated", fx)) return 2;
         F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage genall --run '%s' tools/flowrun.cx", stage_run);
         rc = run(c, fx);
         ck(rc == 0 && has_line(out, "PRECHECK_PHASE\tname=snapshot-reuse-check", "ms=") &&
-           has_line(out, "PRECHECK_STAGE\tname=genall", "rc=0"), s, "stage-reuses-and-runs");
+           has_line(out, "PRECHECK_STAGE\tname=genall", "rc=0") &&
+           has_line(out, "PRECHECK_SLOT gate=genall", "verdict=NOT_AFFECTED reason=read-set") &&
+           strstr(out, "PRECHECK_BASE_RETAINED base="), s, "unrelated-tip-move-keeps-base");
         if (rc == 0) fputs(out, stdout);
-        F(c, sizeof c, "printf tampered >> '%s/snapshot/tools/flowrun.cx' && "
-                      "sh ./unisacc.com tools/precommit.cx -- --precheck --stage ratchets --run '%s' tools/flowrun.cx", stage_run, stage_run);
+        F(c, sizeof c, "f='%s/snapshot/unisacc.com'; cp -P \"$f\" .git/launcher-saved && cp -L \"$f\" \"$f.new\" && "
+                      "printf X | dd of=\"$f.new\" bs=1 count=1 conv=notrunc status=none && "
+                      "mv \"$f.new\" \"$f\" && sh ./unisacc.com tools/precommit.cx -- "
+                      "--precheck --stage reg --run '%s' tools/flowrun.cx", stage_run, stage_run);
+        ck(run(c, fx) == 1 && has_line(out, "gate=reg", "snapshot-identity-mismatch") &&
+           !strstr(out, "PRECHECK_STAGE\tname=reg"), s, "launcher-byte-tamper-refused");
+        F(c, sizeof c, "mv .git/launcher-saved '%s/snapshot/unisacc.com'", stage_run);
+        if (ovf || run(c, fx)) return 2;
+        F(c, sizeof c, "f='%s/snapshot/tools/flowrun.cx'; "
+                      "cp -p \"$f\" seal-mtime && printf X | dd of=\"$f\" bs=1 count=1 conv=notrunc status=none && "
+                      "touch -r seal-mtime \"$f\" && sh ./unisacc.com tools/precommit.cx -- "
+                      "--precheck --stage ratchets --run '%s' tools/flowrun.cx", stage_run, stage_run);
         ck(run(c, fx) == 1 && has_line(out, "gate=ratchets", "snapshot-material-mismatch") &&
            !strstr(out, "PRECHECK_STAGE\tname=ratchets"), s, "tamper-refused");
+        if (run("git add tools/flowrun.cx && git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm conflict", fx)) return 2;
+        F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage facts --run '%s' tools/flowrun.cx", stage_run);
+        ck(run(c, fx) == 1 && strstr(out, "delivery-tip-path-conflict"), s, "selected-tip-move-refused");
+stage_cleanup:
         ck(!sy_remove_all(stage_run), s, "stage-cleanup");
         goto done;
     }
@@ -330,8 +597,15 @@ int main(int argc, char **argv) {
     }
     if (run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; git diff --cached --name-only; sha256sum .git/index", fx) != 0) { ck(0, s, "index-after"); goto done; }
     ck(!strcmp(before, out), s, "index-unchanged");
+    goto done;
+fixture_error:
+    ck(0, s, "fixture");
 done:
     ck(!run("git rev-parse --verify HEAD", root) && !strcmp(source_head, out), s, "source-head-unchanged");
+    ck(!run(inventory, root) && !strcmp(source_before, out), s, "source-material-counts-unchanged");
+    /* Full checkout fixtures contain paths deeper than sy_remove_all supports. */
+    F(c, sizeof c, "rm -rf -- '%s'", scratch);
+    ck(!ovf && !run(c, root), s, "fixture-cleanup");
     printf("CHECK_PRECOMMIT_PRECHECK\tfailed=%d\n", nfail);
     return nfail ? 1 : 0;
 }

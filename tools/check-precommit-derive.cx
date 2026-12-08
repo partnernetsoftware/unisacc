@@ -423,6 +423,8 @@ static void cpd_family_control(const char *tmp, char *out) {
 static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_coverage, const char *rehearsal_mode) {
     long t0 = sy_now_ms();
     char tmp[512], cwd[CPD_PW], out[CPD_OUT], cmd[8192], hook[CPD_PW];
+    int full_stage = rehearsal_mode && tx_eqz(rehearsal_mode, "--lane-stage-full-ledger");
+    char full_policy[2400], full_manifest[1000];
     const char *policy = "lane-map\ttools/derive.cx\tsh ./unisacc.com tools/derive.cx\tsh ./unisacc.com tools/derive.cx -- --write\tbuild/lane-map.tsv\ttests/manifests/*\t1\t20\tintegrator\n"
                          "tables-gen\ttools/tables-gen.cx\tsh ./unisacc.com tools/tables-gen.cx -- --check\tsh ./unisacc.com tools/tables-gen.cx -- --write\ttests/batches.tsv tests/coverage.tsv\ttests/manifests/*\t1\t20\tintegrator\n";
     int generic_mode = rehearsal_mode && tx_eqz(rehearsal_mode, "--lane-preview-unavailable");
@@ -434,6 +436,16 @@ static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_c
     const char *manifest = "batch\tlane-batch\tIMPLEMENTED\tinterfaces\ttools/check-a.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/check-a.cx\t-\tinterfaces.lane-batch\trc0:CHECK_A\tproduct\tdaily\n"
                            "coverage\tinterfaces.lane-batch\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttools/check-a.cx\n"
                            "packages\tbatch\tlane-batch\tall\t-\t-\t-\t-\t-\t-\n";
+    if (full_stage) {
+        if (cx_fmt(full_policy, sizeof full_policy, "%s"
+            "tools-compile-inventory\ttools/tables-gen.cx\tsh ./unisacc.com tools/tables-gen.cx -- --check\tsh ./unisacc.com tools/tables-gen.cx -- --write\ttests/tools-compile-sources.tsv\ttests/manifests/*\t2\t20\tintegrator\n"
+            "layer-api\ttools/derive.cx\tsh ./unisacc.com tools/derive.cx\tsh ./unisacc.com tools/derive.cx -- --write\tbuild/layer-api/\ttools/check-a.cx\t2\t20\tintegrator\n"
+            "iface-hash\ttools/derive.cx\tsh ./unisacc.com tools/derive.cx\tsh ./unisacc.com tools/derive.cx -- --write\tbuild/iface-hash.tsv\ttools/check-a.cx\t3\t20\tintegrator\n", policy) ||
+            cx_fmt(full_manifest, sizeof full_manifest, "%scompile\ttools/check-a.cx\tregular\n", manifest))
+            cpd_abort("lane-stage-full-policy");
+        policy = full_policy;
+        manifest = full_manifest;
+    }
     const char *bad_shape = "batch\tlane-batch\tIMPLEMENTED\tinterfaces\ttools/check-a.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/check-a.cx\t-\tinterfaces.lane-batch\trc0:CHECK_A\tproduct\tdaily\n"
                             "coverage\tinterfaces.lane-batch\ttools\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttools/check-a.cx\n"
                             "packages\tbatch\tlane-batch\tall\t-\t-\t-\t-\t-\t-\n";
@@ -459,6 +471,7 @@ static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_c
         "| id | ver | goal | owner | branch | state | waits_on | last_sha |\n"
         "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
         "| V16-fixture | v0.1.16 | fixture | alice | w/alice-manifest | DOING | - | - |\n";
+    int stage_mode = full_stage || (rehearsal_mode && tx_eqz(rehearsal_mode, "--lane-stage-ledger"));
     if (cx_fmt(file, sizeof file, "%s/exec/facts/derive.tsv", tmp) || cx_write(file, policy, strlen(policy)) ||
         cx_fmt(file, sizeof file, "%s/tools/derive.cx", tmp) || cx_write(file, driver, strlen(driver)) ||
         cx_fmt(file, sizeof file, "%s/tools/reg-manifest.cx", tmp) || cx_write(file, registry, strlen(registry)) ||
@@ -475,6 +488,16 @@ static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_c
             cx_fmt(file, sizeof file, "%s/exec/facts/derive.tsv", tmp) || cx_write(file, version_policy, strlen(version_policy)) ||
             cx_fmt(cmd, sizeof cmd, "cd '%s' && git update-ref refs/remotes/origin/main HEAD && git add exec/facts/derive.tsv && "
                    "git commit -qm version-policy && git update-ref refs/remotes/origin/v0.1.16 HEAD", tmp)) cpd_abort("version-anchor");
+        cpd_sh(cmd, out);
+    }
+    if (stage_mode) {
+        /* Track compiler wiring so the isolated workers read the fixture's
+         * staged tree, not untracked setup files in its working directory. */
+        if (cx_fmt(cmd, sizeof cmd,
+                   "cd '%s' && ln -s '%s/tools/precommit.cx' tools/precommit.cx && ln -s '%s/ext' ext && "
+                   "printf '# no frozen packages\\n' > build/tlib-packages.tsv && "
+                   "git add -f build/tlib-packages.tsv cx cxroot.tsv ext tools/cxlib tools/dv tools/precommit.cx && "
+                   "git commit -qm 'Bind stage fixture inputs'", tmp, cwd, cwd)) cpd_abort("lane-stage-fixture");
         cpd_sh(cmd, out);
     }
     char invocation[CPD_PW];
@@ -509,12 +532,81 @@ static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_c
         int reject_mode = tx_eqz(rehearsal_mode, "--lane-preview-single-anchor");
         if (cx_write(file, bad_shape, strlen(bad_shape)) ||
             cx_fmt(rehearsal, sizeof rehearsal,
-                "cd '%s' && ln -s '%s/tools/precommit.cx' tools/precommit.cx && ln -s '%s/ext' ext && "
-                "git add tests/manifests/lane-batch.tsv && cp .git/index original.index", tmp, cwd, cwd))
+                "cd '%s' && git add tests/manifests/lane-batch.tsv && cp .git/index original.index", tmp))
             cpd_abort("lane-preview-staged-baseline");
         cpd_sh(rehearsal, out);
+        if (!stage_mode) {
+            if (cx_fmt(rehearsal, sizeof rehearsal,
+                       "cd '%s' && ln -s '%s/tools/precommit.cx' tools/precommit.cx && ln -s '%s/ext' ext",
+                       tmp, cwd, cwd)) cpd_abort("lane-preview-tool-links");
+            cpd_sh(rehearsal, out);
+        }
         if (cx_write(file, manifest, strlen(manifest))) cpd_abort("lane-preview-working-manifest");
-        if (precheck_mode) {
+        if (stage_mode) {
+            const char *paths = full_stage ? "tests/manifests/lane-batch.tsv tools/check-a.cx" : "tests/manifests/lane-batch.tsv";
+            if (full_stage && (cx_fmt(rehearsal, sizeof rehearsal,
+                       "cd '%s' && printf 'int main(void) { return 0; }\\n' > tools/check-a.cx", tmp) ||
+                ckk_sh("check-precommit-derive", rehearsal, out, sizeof out))) cpd_abort("lane-stage-new-tool");
+            if (cx_fmt(rehearsal, sizeof rehearsal,
+                       "cd '%s' && CLAUDE_JOB_DIR=\"$PWD\" sh ./unisacc.com tools/precommit.cx -- "
+                       "--precheck --stage begin %s", tmp, paths))
+                cpd_abort("lane-stage-fixture");
+            int started = ckk_sh("check-precommit-derive", rehearsal, out, sizeof out);
+            const char *line = strstr(out, "PRECHECK_RUN ");
+            const char *end = line ? strchr(line, '\n') : 0;
+            char run[CPD_PW];
+            int ready = !started && end && !tx_copy(run, sizeof run, line + 13, end - line - 13);
+            if (!ready && out[0]) fputs(out, stdout);
+            ck(ready, "lane-stage-snapshot-materialized");
+            if (ready) {
+                const char *stages[] = {"reg", "derive"};
+                for (int i = 0; i < 2; i++) {
+                    if (cx_fmt(rehearsal, sizeof rehearsal,
+                               "cd '%s' && sh ./unisacc.com tools/precommit.cx -- --precheck --stage %s --run '%s' %s",
+                               tmp, stages[i], run, paths)) cpd_abort("lane-stage-worker");
+                    int rc = ckk_sh("check-precommit-derive", rehearsal, out, sizeof out);
+                    if (out[0]) fputs(out, stdout);
+                    if (!i) {
+                        int meta = !full_stage;
+                        if (full_stage) {
+                            char path[CPD_PW];
+                            size_t rn = 0;
+                            char *receipt = cx_fmt(path, sizeof path, "%s/reg.a1.receipt", run) ? 0 : cx_read(path, &rn);
+                            long at = 0;
+                            /* Digest, run path, identity and stage result precede the lane fields. */
+                            for (int field = 0; receipt && field < 4; field++) {
+                                long len = tx_chr(receipt + at, rn - at, '\n');
+                                if (len < 0) { at = rn; break; }
+                                at += len + 1;
+                            }
+                            meta = receipt && tx_prefix(receipt + at, rn - at, "1\t1\t1\t", 6);
+                            mm_free(receipt);
+                        }
+                        ck(rc == 1 && meta && ckk_has(out, CPD_OUT, "PRECHECK_STAGE\tname=reg\trc=0"),
+                           full_stage ? "lane-stage-reg-seals-nonempty-inventory" :
+                                        "lane-stage-reg-policy-red-but-metadata-published");
+                    }
+                    else ck(rc == 1 && ckk_has(out, CPD_OUT, full_stage ?
+                            "PRECHECK_LANE manifest=1 inventory=1 deferred_cxlib=1" :
+                            "PRECHECK_LANE manifest=1 inventory=0 deferred_cxlib=0") &&
+                            ckk_has(out, CPD_OUT, "PRECHECK gate=derive verdict=BLOCKED") &&
+                            ckk_has(out, CPD_OUT, "PRECHECK_STAGE\tname=derive\trc=1"),
+                            full_stage ? "lane-stage-derive-consumes-nonempty-inventory-and-cxlib-deferral" :
+                                         "lane-stage-derive-consumes-metadata-and-seals-policy-red");
+                    if (ckk_has(out, CPD_OUT, "snapshot-material-mismatch") &&
+                        !cx_fmt(rehearsal, sizeof rehearsal,
+                                "cd '%s/snapshot' && export GIT_DIR='%s/git' GIT_WORK_TREE=\"$PWD\" GIT_INDEX_FILE='%s/snapshot-index'; "
+                                "git -c core.trustctime=true -c core.checkstat=default -c core.fsmonitor=false "
+                                "-c core.filemode=true -c core.symlinks=true diff-files --name-status -- .; git ls-files --others -- .; "
+                                "git ls-files --stage --debug -- unisacc.com; stat -c 'launcher links=%%h ctime=%%z inode=%%i mtime=%%y' unisacc.com; "
+                                "readlink -n unisacc.com | git hash-object --stdin; sha256sum unisacc.com",
+                                run, run, run)) {
+                        ckk_sh("check-precommit-derive", rehearsal, out, sizeof out);
+                        if (out[0]) fputs(out, stdout);
+                    }
+                }
+            }
+        } else if (precheck_mode) {
             if (cx_fmt(rehearsal, sizeof rehearsal,
                 "cd '%s' && blob=$(git hash-object --no-filters tests/manifests/lane-batch.tsv) && "
                 "if git cat-file -e \"$blob\"; then exit 2; else "
@@ -886,7 +978,8 @@ int main(int argc, char **argv) {
                      tx_eqz(argv[1], "--lane-helper-coverage")))
         return cpd_lane_deferral(argc == 3 && argv[2][0] == '/' ? argv[2] : 0,
                                  tx_eqz(argv[1], "--lane-version-anchor"), tx_eqz(argv[1], "--lane-helper-coverage"), 0);
-    if (argc == 2 && (tx_eqz(argv[1], "--lane-precheck-ledger") || tx_eqz(argv[1], "--lane-preview-ledger") ||
+    if (argc == 2 && (tx_eqz(argv[1], "--lane-stage-ledger") || tx_eqz(argv[1], "--lane-stage-full-ledger") ||
+                     tx_eqz(argv[1], "--lane-precheck-ledger") || tx_eqz(argv[1], "--lane-preview-ledger") ||
                      tx_eqz(argv[1], "--lane-preview-unavailable") || tx_eqz(argv[1], "--lane-preview-single-anchor")))
         return cpd_lane_deferral(0, 0, 0, argv[1]);
     long t0 = sy_now_ms();

@@ -109,6 +109,7 @@ static char *gate_slurp(char **argv, long *n) {
    its own stdout (/proc/PID/fd/1): a job tail shows the gate in flight, a timeout leaves its begin without an end.
    Unset (a plain git commit): nothing is written, the hook's own output is unchanged. */
 static long pc_times_t0;
+static int pc_preview_policy_blocked;
 static void gate_phase(const char *name, int begin, long ms) {
     const char *lp = sy_env("UNISACC_COMMIT_PHASE_LOG"); char ln[160]; int bad;
     if (name && lp && lp[0]) {
@@ -138,8 +139,8 @@ static char *slurp_run(char **argv, long *n) {
     slurp_last_timeout = 0;
     slurp_last_rc = -1;
     slurp_first_err[0] = 0;
-    if (pc_preview_stage && tx_eqz(pc_preview_stage, "summary") &&
-        cur_gate && tx_eqz(cur_gate, "ratchets")) {
+    if (pc_preview_stage && (tx_eqz(pc_preview_stage, "summary") || tx_eqz(pc_preview_stage, "lint")) &&
+        cur_gate && tx_eqz(cur_gate, "ratchets") && pc_preview_ratchet_rows) {
         char *rows = pc_preview_ratchet_rows;
         pc_preview_ratchet_rows = 0;
         *n = pc_preview_ratchet_size;
@@ -1690,6 +1691,7 @@ static int pc_lane_defer(const char *gate, const char *only) {
             pc_append_deferred_record("DEFERRED", gate, reason, tree, head, detail, ledger, sizeof ledger) == 0) {
             sy_eprintf("PRECOMMIT_DEFERRED\tgate=%s\treason=%s\tonly=%s\ttree=%s\thead=%s%s\n",
                        gate, reason, only[0] ? only : "all", tree, head, pc_preview_ledgers ? "\tscope=preview" : "");
+            if (pc_preview_ledgers) pc_preview_policy_blocked = 1;
             rc = 0;
         }
     }
@@ -2138,10 +2140,11 @@ static int pc_handle_gate_unavailable(const char *gate, const char *unavail_tag,
         if (wo) mm_free(wo);
         if (ho) mm_free(ho);
         if (pc_append_deferred_record("DEFERRED", gate, reason, tree_sha, head_sha, rerun_cmd, dfp, sizeof dfp) == 0) {
-            if (pc_preview_ledgers)
+            if (pc_preview_ledgers) {
+                pc_preview_policy_blocked = 1;
                 sy_eprintf("PRECOMMIT_DEFERRED\tgate=%s\treason=%s\ttree=%s\thead=%s\tscope=preview\n",
                            gate, reason, tree_sha, head_sha);
-            else
+            } else
                 sy_eprintf("precommit: WARN DEFERRED_GATE gate=%s reason=%s tree=%s head=%s ledger=%s rerun='%s'\n",
                            gate, reason, tree_sha, head_sha, dfp, rerun_cmd);
         } else {
@@ -4060,15 +4063,36 @@ static void pc_headroom(const char *mode, long used, long unattributed) {
 
 static int pc_tip_oid(char **argv, char oid[41]);
 static int pc_tip_summary(const char *out, long size, int genall);
-static int pc_stage_material(char oid[41]) {
-    const char *index = sy_env("GIT_INDEX_FILE");
-    if (!index || index[0] != '/') return 1;
-    /* A fresh index has no stat cache. Hash the complete material, including pinned std files not in the staged index. */
+static int pc_stage_material(const char *index, char oid[41]) {
+    /* A fresh index hashes the material and records each worktree stat. */
     char *v[] = {"sh", "-c",
-                 "export GIT_INDEX_FILE=\"$1.material\"; "
-                 "git read-tree --empty && git -c core.filemode=true -c core.symlinks=true add -f -A -- . && git write-tree",
+                 "export GIT_INDEX_FILE=\"$1\"; "
+                 "{ git read-tree --empty && "
+                 "git -c core.splitIndex=false -c core.fsmonitor=false -c core.ignoreStat=false "
+                 "-c core.filemode=true -c core.symlinks=true add -f -A -- . ':(exclude,top,literal)unisacc.com' && git write-tree; } 2>&1",
                  "precheck-material", (char *)index, 0};
-    return !pc_tip_oid(v, oid);
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(v, (int)(cl_cmd_inner_ms() / 1000), &out, &n);
+    int ok = !rc && n == 41 && out[40] == '\n' && !tx_copy(oid, 41, out, 40) &&
+             strspn(oid, "0123456789abcdef") == 40;
+    if (!ok) {
+        long end = out ? tx_chr(out, n, '\n') : -1;
+        long width = end >= 0 ? end : (long)n;
+        sy_eprintf("PRECHECK_SNAPSHOT_ERROR rc=%d diagnostic=%.*s\n", rc,
+                   (int)(width > 240 ? 240 : width), out ? out : "");
+    }
+    mm_free(out);
+    return !ok;
+}
+
+static int pc_seal_index_sha(const char *path, char hex[65]) {
+    unsigned char *bytes = 0;
+    int64_t size = 0;
+    int bad = sy_read_file(path, &bytes, &size, 16L << 20) ||
+              size <= 0 || sy_sha256_hex(bytes, (long)size, hex);
+    mm_free(bytes);
+    return bad;
 }
 
 static int pc_stage_forget_material(const char *run) {
@@ -4155,60 +4179,285 @@ static int pc_stage_open(void) {
     return 0;
 }
 
-static int pc_stage_write(const char *gate, int rc, const char *rows, long n) {
-    char path[1200], header[2200], ident[2048];
-    if (rc < 0 || rc > 255 || n < 0 || n > (4L << 20) ||
-        pc_stage_identity(ident, sizeof ident) || !tx_eqz(ident, pc_preview_identity) ||
-        cx_fmt(path, sizeof path, "%s/%s.receipt", pc_preview_run, gate) ||
-        cx_fmt(header, sizeof header, "%s%s\t%d\n", ident, gate, rc))
+static sy_stat_t pc_stage_launcher_before;
+static int pc_stage_verify_material(void);
+
+static int pc_stage_verify_result(void) {
+    sy_stat_t now;
+    return sy_lstat("unisacc.com", &now) ||
+           now.dev != pc_stage_launcher_before.dev || now.ino != pc_stage_launcher_before.ino ||
+           now.ctime_ns != pc_stage_launcher_before.ctime_ns ||
+           !pc_stage_same_identity() || pc_stage_verify_material();
+}
+
+/* Receipt integrity covers metadata as well as the payload. An exclusive
+ * stage claim authorizes one writer; linking never replaces an earlier file. */
+static int pc_stage_write_log(const char *gate, int rc, long ms, const char *rows, long n, const char *log_path) {
+    char path[1200], tmpdir[1200], tmp[1260], header[2200], hash[66];
+    if (!tx_eqz(gate, "begin") && pc_stage_verify_result())
+        return pc_stage_block(gate, "snapshot-changed-during-stage");
+    if (rc < 0 || rc > 255 || ms < 0 || n < 0 || n > (4L << 20) ||
+        cx_fmt(path, sizeof path, "%s/%s.a1.receipt", pc_preview_run, gate) ||
+        cx_fmt(header, sizeof header, "%s%s\t1\t%d\t%ld\n", pc_preview_identity, gate, rc, ms))
         return pc_stage_block(gate, "receipt-identity-or-result");
-    size_t h = strlen(header);
-    char *b = mm_alloc(h + (size_t)n);
-    if (!b) return pc_stage_block(gate, "receipt-memory");
-    int bad = mm_copy(b, h + n, header, h) || (n && mm_copy(b + h, n, rows, n)) ||
-              sy_write_atomic(path, b, h + n, 0600);
+    unsigned char *log = 0;
+    int64_t log_n = 0;
+    if (log_path && (fflush(stdout) || fflush(stderr) || sy_read_file(log_path, &log, &log_n, (4L << 20) - n)))
+        return pc_stage_block(gate, "worker-output-unavailable");
+    size_t h = strlen(header), body = h + (size_t)n + (size_t)log_n;
+    char *b = mm_alloc(65 + body);
+    if (!b) { mm_free(log); return pc_stage_block(gate, "receipt-memory"); }
+    int bad = mm_copy(b + 65, body, header, h) || (n && mm_copy(b + 65 + h, n, rows, n)) ||
+              (log_n && mm_copy(b + 65 + h + n, log_n, log, log_n)) ||
+              sy_sha256_hex(b + 65, body, hash) || mm_copy(b, 65, hash, 64);
+    mm_free(log);
+    b[64] = '\n';
+    if (!bad) {
+        bad = sy_mkdtemp(pc_preview_run, ".receipt-", tmpdir, sizeof tmpdir);
+        if (!bad) {
+            bad = cx_fmt(tmp, sizeof tmp, "%s/result", tmpdir) ||
+                  sy_write_atomic(tmp, b, 65 + body, 0600) || sy_link(tmp, path);
+            (void)sy_remove_all(tmpdir);
+        }
+    }
     mm_free(b);
-    if (bad) return pc_stage_block(gate, "receipt-write");
+    if (bad) return pc_stage_block(gate, "receipt-publish");
     sy_printf("PRECHECK_STAGE\tname=%s\trc=%d\treceipt=%s\n", gate, rc, path);
     return 0;
 }
 
+static int pc_stage_write(const char *gate, int rc, long ms, const char *rows, long n) {
+    return pc_stage_write_log(gate, rc, ms, rows, n, 0);
+}
+
 static char *pc_stage_receipt(const char *gate, int *rc, long *size) {
-    char path[1200], head[2200];
-    size_t n = 0;
+    char path[1200], head[2200], hash[66];
+    int64_t n = 0, code, ms;
+    unsigned char *raw = 0;
     *rc = -1; *size = 0;
-    if (cx_fmt(path, sizeof path, "%s/%s.receipt", pc_preview_run, gate) ||
-        cx_fmt(head, sizeof head, "%s%s\t", pc_preview_identity, gate)) return 0;
-    char *b = cx_read(path, &n);
-    long h = strlen(head), line;
-    int64_t code;
-    if (!b || n > (4UL << 20) + sizeof head || !tx_prefix(b, n, head, h) ||
-        (line = tx_chr(b + h, n - h, '\n')) <= 0 ||
-        tx_to_i64(b + h, line, 10, &code) || code < 0 || code > 255) { mm_free(b); return 0; }
+    if (cx_fmt(path, sizeof path, "%s/%s.a1.receipt", pc_preview_run, gate) ||
+        cx_fmt(head, sizeof head, "%s%s\t1\t", pc_preview_identity, gate) ||
+        sy_read_file(path, &raw, &n, (4L << 20) + sizeof head + 65)) return 0;
+    char *b = (char *)raw;
+    long h = 65 + strlen(head), line, sep;
+    if (n <= h || b[64] != '\n' || sy_sha256_hex(b + 65, n - 65, hash) ||
+        !tx_same(b, 64, hash, 64) || !tx_prefix(b + 65, n - 65, head, h - 65) ||
+        (line = tx_chr(b + h, n - h, '\n')) <= 0 || (sep = tx_chr(b + h, line, '\t')) <= 0 ||
+        tx_to_i64(b + h, sep, 10, &code) || code < 0 || code > 255 ||
+        tx_to_i64(b + h + sep + 1, line - sep - 1, 10, &ms) || ms < 0) {
+        mm_free(b);
+        return 0;
+    }
     long off = h + line + 1, len = (long)n - off;
-    char *rows = mm_alloc(len + 1);
-    if (!rows) { mm_free(b); return 0; }
-    if (len) mm_copy(rows, len + 1, b + off, len);
-    mm_free(b);
-    rows[len] = 0; *size = len; *rc = (int)code;
-    return rows;
+    memmove(b, b + off, (size_t)len);
+    b[len] = 0; *size = len; *rc = (int)code;
+    return b;
+}
+
+/* Stages are a preview partition only. The hook has no stage, reads no
+ * receipts, and runs the same gate bodies without short-circuiting by group. */
+static const char *pc_groups[] = {"reg", "facts", "derive", "lint", 0};
+static const char pc_begin_slots[] = "version-roster\tEVALUATED\nfreeze-scope\tEVALUATED\nisolate\tEVALUATED\n";
+static char pc_group_evidence[2048];
+static size_t pc_group_used;
+static int pc_stage_retire;
+static int pc_stage_reuse_material(void);
+static int pc_stage_bind_material(void);
+static const char *const pc_internal_slots[] = {
+    "coveval,cov,bpi,freeze",
+    "ext-pin",
+    "derive,registry-closure,new-tools,tlibfrozen,tlibapi",
+    "shebang-blobs,conflict-markers,ratchet-baseline,stdio-allow,lint,lint-blobs,lintr1,ratchet-over"
+};
+static char pc_group_slots[sizeof pc_internal_slots / sizeof *pc_internal_slots][240];
+static int pc_catalog_ready;
+static const char *const pc_stage_readsets[] = {
+    "manifest,tables,toolsreg,runlist,affected-canary,ledger",
+    "facts,env-semantics",
+    "",
+    "cx"
+};
+static int pc_group_id(const char *s) {
+    for (int i = 0; s && pc_groups[i]; i++) if (tx_eqz(s, pc_groups[i])) return i;
+    return -1;
+}
+
+static int pc_group_runs(int group) {
+    int id = pc_group_id(pc_preview_stage);
+    return id < 0 || id == group;
+}
+
+static int pc_item_in(const char *list, const char *key, long n) {
+    for (const char *s = list; *s;) {
+        const char *e = strchr(s, ',');
+        if (!e) e = s + strlen(s);
+        if (tx_same(s, e - s, key, n)) return 1;
+        s = *e ? e + 1 : e;
+    }
+    return 0;
+}
+
+static int pc_group_catalog(void) {
+    if (pc_catalog_ready) return 0;
+    if (gt_load()) return 1;
+    for (int i = 0; pc_groups[i]; i++)
+        if (cx_fmt(pc_group_slots[i], sizeof pc_group_slots[i], "%s", pc_internal_slots[i])) return 1;
+    long at = 0, width;
+    const char *row;
+    while ((row = gt_next(&at, &width))) {
+        long key = tx_chr(row, width, '\t');
+        if (key <= 0) return 1;
+        int group = -1;
+        for (int i = 0; pc_groups[i]; i++) {
+            if (pc_item_in(pc_stage_readsets[i], row, key)) {
+                if (group >= 0) return 1;
+                group = i;
+            }
+        }
+        if (group < 0 || pc_item_in(pc_group_slots[group], row, key)) return 1;
+        size_t used = strlen(pc_group_slots[group]);
+        if (cx_fmt(pc_group_slots[group] + used, sizeof pc_group_slots[group] - used,
+                   ",%.*s", (int)key, row)) return 1;
+    }
+    /* A deleted read set is just as invalid as an unowned addition. */
+    for (int i = 0; pc_groups[i]; i++)
+        for (const char *s = pc_stage_readsets[i]; *s;) {
+            const char *e = strchr(s, ',');
+            if (!e) e = s + strlen(s);
+            if (!pc_item_in(pc_group_slots[i], s, e - s)) return 1;
+            s = *e ? e + 1 : e;
+        }
+    pc_catalog_ready = 1;
+    return 0;
+}
+
+static int pc_group_note(const char *slot, const char *state) {
+    int id = pc_group_id(pc_preview_stage);
+    if (id < 0 && !pc_preview_ledgers) return 0;
+    if (id >= 0) {
+        if (pc_group_catalog() || !pc_item_in(pc_group_slots[id], slot, strlen(slot)) ||
+            cx_fmt(pc_group_evidence + pc_group_used, sizeof pc_group_evidence - pc_group_used,
+                   "%s\t%s\n", slot, state)) return 1;
+        pc_group_used += strlen(pc_group_evidence + pc_group_used);
+    }
+    sy_printf("PRECHECK_SLOT gate=%s verdict=%s\n", slot, state);
+    return 0;
+}
+
+static int pc_group_complete(int group, const char *rows, long n) {
+    if (pc_group_catalog()) return 0;
+    const char *slots = pc_group_slots[group];
+    int count = 0;
+    for (long at = 0; at < n;) {
+        long len = tx_chr(rows + at, n - at, '\n');
+        long key = len > 0 ? tx_chr(rows + at, len, '\t') : -1;
+        if (key <= 0 || !pc_item_in(slots, rows + at, key)) return 0;
+        const char *state = rows + at + key + 1;
+        long ns = len - key - 1;
+        if (!tx_same(state, ns, "EVALUATED", 9) &&
+            !tx_same(state, ns, "NOT_AFFECTED reason=staged_cx=0", sizeof "NOT_AFFECTED reason=staged_cx=0" - 1) &&
+            !tx_same(state, ns, "NOT_AFFECTED reason=read-set", sizeof "NOT_AFFECTED reason=read-set" - 1) &&
+            !tx_same(state, ns, "NOT_AFFECTED reason=fixture-no-ratchets", sizeof "NOT_AFFECTED reason=fixture-no-ratchets" - 1)) return 0;
+        for (long before = 0; before < at;) {
+            long old = tx_chr(rows + before, at - before, '\n');
+            if (old < 0 || (old > key && rows[before + key] == '\t' &&
+                            tx_same(rows + at, key, rows + before, key))) return 0;
+            before += old + 1;
+        }
+        count++;
+        at += len + 1;
+    }
+    for (const char *p = slots; *p; p++) if (*p == ',') count--;
+    return count == 1;
+}
+
+/* The fourth field bounds the slot section. Remaining bytes are worker
+ * output, including derive's per-generator clock rows. */
+static int pc_group_decode(int id, const char *out, long n, int *manifest, int *inventory) {
+    long line = out ? tx_chr(out, n, '\n') : -1, off, len;
+    int64_t m, i, staged, slots;
+    if (line <= 0 || tx_field(out, line, '\t', 0, &off, &len) ||
+        tx_to_i64(out + off, len, 10, &m) || m < 0 || m > 1 ||
+        tx_field(out, line, '\t', 1, &off, &len) ||
+        tx_to_i64(out + off, len, 10, &i) || i < 0 || i > 2147483647 ||
+        tx_field(out, line, '\t', 2, &off, &len) ||
+        tx_to_i64(out + off, len, 10, &staged) || staged < 0 || staged > 2147483647 ||
+        tx_field(out, line, '\t', 3, &off, &len) ||
+        tx_to_i64(out + off, len, 10, &slots) || slots <= 0 || slots >= n - line - 1 ||
+        !pc_group_complete(id, out + line + 1, slots)) return 1;
+    if ((id == 1 || id == 3) && (m || i)) return 1;
+    if (manifest) *manifest = (int)m;
+    if (inventory) *inventory = (int)i;
+    return 0;
+}
+
+static int pc_group_lane(int *manifest, int *inventory) {
+    int rc; long n;
+    char *out = pc_stage_receipt("reg", &rc, &n);
+    int bad = rc || pc_group_decode(0, out, n, manifest, inventory);
+    mm_free(out);
+    return bad;
+}
+
+static int pc_group_finish(int staged, int blocked, int manifest, int inventory) {
+    char payload[2304];
+    int id = pc_group_id(pc_preview_stage);
+    char ident[2048];
+    const char *log = sy_env("UNISACC_COMMIT_PHASE_LOG");
+    if (id < 0 || pc_stage_identity(ident, sizeof ident) || !tx_eqz(ident, pc_preview_identity) ||
+        !pc_group_complete(id, pc_group_evidence, pc_group_used) ||
+        !log || !log[0] ||
+        cx_fmt(payload, sizeof payload, "%d\t%d\t%d\t%zu\n%s", manifest, inventory, staged, pc_group_used, pc_group_evidence))
+        return pc_stage_block(pc_preview_stage, "gate-set-incomplete");
+    int preview_blocked = blocked || pc_preview_policy_blocked;
+    return pc_stage_write_log(pc_preview_stage, preview_blocked, sy_now_ms() - pc_times_t0,
+                              payload, strlen(payload), log) || preview_blocked;
+}
+
+static const char pc_genall_na[] = "PRECHECK_SLOT gate=genall verdict=NOT_AFFECTED reason=read-set\n";
+static int pc_stage_genall_selection(DgGenallSelection *sel) {
+    char *allz, *adz;
+    long alln = 0, adn = 0;
+    if (pc_core_file_deleted("tools/gen-all-check.cx") || pc_derive_paths(&allz, &alln, &adz, &adn))
+        return 1;
+    dg_genall_select(allz, alln, adz, adn, pc_is_merge_commit_in_progress(), sel);
+    mm_free(allz);
+    mm_free(adz);
+    return 0;
 }
 
 static int pc_stage_genall(void) {
-    char *av[] = {"sh", "./unisacc.com", "tools/gen-all-check.cx", "--", "--root", ".", 0}; /* lint:allow R1-product run the full generator gate on the staged snapshot */
     long n;
+    DgGenallSelection sel;
+    if (pc_stage_genall_selection(&sel)) return pc_stage_block("genall", "read-set-unavailable");
+    long started = sy_now_ms();
+    if (!sel.hit) {
+        sy_printf("%s", pc_genall_na);
+        return pc_stage_write("genall", 0, sy_now_ms() - started, pc_genall_na, sizeof pc_genall_na - 1);
+    }
+    char *av[] = {"sh", "./unisacc.com", "tools/gen-all-check.cx", "--", "--root", ".", 0, 0, 0}; /* lint:allow R1-product run the selected generator gate on the staged snapshot */
+    if (sel.tool_only && sel.only[0]) { av[6] = "--only"; av[7] = sel.only; }
+    sy_printf("PRECHECK_SLOT gate=genall verdict=EVALUATED\n");
     cur_gate = "genall"; slurp_okrc = 2;
     char *out = slurp(av, &n);
     int rc = out || slurp_last_rc ? slurp_last_rc : -1;
     if (out) sy_printf("%s", out);
-    int saved = pc_stage_write("genall", rc, out, out ? n : 0);
+    int saved = pc_stage_write("genall", rc, sy_now_ms() - started, out, out ? n : 0);
     int ok = !rc && pc_tip_summary(out, out ? n : 0, 1);
     mm_free(out);
     if (!saved && !ok) sy_eprintf("precommit: BLOCKED genall stage failed rc=%d\n", rc);
     return saved || !ok;
 }
 
+static const char pc_ratchets_na[] = "PRECHECK_SLOT gate=ratchets verdict=NOT_AFFECTED reason=staged_cx=0\n";
 static int pc_stage_ratchets_complete(const char *out, long n, int rc) {
+    if (!rc && tx_same(out, n, pc_ratchets_na, sizeof pc_ratchets_na - 1)) {
+        long cxn = 0;
+        char *names = gate_diff("cx", &cxn);
+        int skipped = names && cxn == 0;
+        mm_free(names);
+        return skipped;
+    }
     int seen = 0;
     for (long at = 0; out && at < n;) {
         long len = tx_chr(out + at, n - at, '\n');
@@ -4226,7 +4475,14 @@ static int pc_stage_summary(void) {
     int rc; long n;
     char *out = pc_stage_receipt("genall", &rc, &n);
     if (!out) return pc_stage_block("genall", "receipt-missing-or-mismatched");
-    int ok = !rc && pc_tip_summary(out, n, 1);
+    int skipped = tx_same(out, n, pc_genall_na, sizeof pc_genall_na - 1);
+    DgGenallSelection sel;
+    pc_detect_lane_sync();
+    if (pc_stage_genall_selection(&sel) || skipped == sel.hit) {
+        mm_free(out);
+        return pc_stage_block("genall", "receipt-applicability-mismatch");
+    }
+    int ok = !rc && (skipped || pc_tip_summary(out, n, 1));
     if (!ok) sy_printf("%s", out);
     mm_free(out);
     if (!ok) {
@@ -4236,23 +4492,72 @@ static int pc_stage_summary(void) {
     out = pc_stage_receipt("ratchets", &rc, &n);
     if (!out) return pc_stage_block("ratchets", "receipt-missing-or-mismatched");
     ok = pc_stage_ratchets_complete(out, n, rc);
-    if (!ok || pc_stage_claim("summary")) {
+    if (!ok || (tx_eqz(pc_preview_stage, "summary") && pc_stage_claim("summary"))) {
         mm_free(out);
         return !ok ? pc_stage_block("ratchets", "receipt-incomplete") : pc_stage_block("summary", "already-consumed");
     }
     pc_preview_ratchet_rows = out;
     pc_preview_ratchet_size = n;
     pc_preview_ratchet_rc = rc;
-    sy_printf("PRECHECK gate=genall verdict=PASS source=receipt\n");
+    if (skipped) sy_printf("%s", pc_genall_na);
+    else {
+        sy_printf("PRECHECK_SLOT gate=genall verdict=EVALUATED\n");
+        sy_printf("PRECHECK gate=genall verdict=PASS source=receipt\n");
+    }
     return 0;
 }
+static int pc_stage_finish(void) {
+    char tree[41], base[41];
+    char *tv[] = {"git", "write-tree", 0};
+    char *bv[] = {"git", "rev-parse", "--verify", "HEAD", 0};
+    if (pc_stage_claim("finish")) return pc_stage_block("summary", "already-consumed");
+    if (pc_stage_bind_material() || !pc_stage_same_identity())
+        return pc_stage_block("summary", "snapshot-material-mismatch");
+    if (pc_group_catalog()) return pc_stage_block("summary", "gate-set-incomplete");
+    if (!pc_tip_oid(tv, tree) || !pc_tip_oid(bv, base)) return pc_stage_block("summary", "gate-set-incomplete");
+    int blocked = pc_stage_summary(), done = blocked ? 0 : 2, rc;
+    long n;
+    char *begin = pc_stage_receipt("begin", &rc, &n);
+    if (begin && !rc && n == sizeof pc_begin_slots - 1 + 115 &&
+        tx_prefix(begin, n, pc_begin_slots, sizeof pc_begin_slots - 1)) done++;
+    else blocked += pc_stage_block("begin", "gate-set-incomplete");
+    mm_free(begin);
+    int lane_manifest = -1, lane_inventory = -1;
+    for (int i = 0; pc_groups[i]; i++) {
+        long n;
+        int rc;
+        char *b = pc_stage_receipt(pc_groups[i], &rc, &n);
+        int manifest, inventory;
+        if (pc_group_decode(i, b, n, &manifest, &inventory)) {
+            blocked += pc_stage_block(pc_groups[i], "gate-set-incomplete");
+        } else {
+            done++;
+            blocked += rc != 0;
+            if (i == 0) { lane_manifest = manifest; lane_inventory = inventory; }
+            if (i == 2 && (manifest != lane_manifest || inventory != lane_inventory))
+                blocked += pc_stage_block("derive", "registration-receipt-metadata-mismatch");
+        }
+        mm_free(b);
+    }
+    if (!blocked) {
+        long started = sy_now_ms();
+        int bad = pc_stage_verify_material();
+        pc_preview_phase("snapshot-reuse-check", started);
+        if (bad) blocked += pc_stage_block("summary", "snapshot-material-mismatch");
+    }
+    pc_stage_retire = !blocked;
+    sy_printf("PRECHECK_FINAL blocked=%d run=%s base=%s tree=%s stages=%d/7 retried=0\n",
+              blocked, pc_preview_run, base, tree, done);
+    return blocked != 0;
+}
+
 
 /* -- --precheck PATH...(plans/devsvc.md 6 P6):把给定工作树路径放进一份私有临时索引(HEAD 树加这些路径),
  * 以 UNISACC_PRECOMMIT_SERIAL=1 重新跑本文件的无参门(同一份判定代码,不另抄),门的 COMMIT_PHASE 与 stderr
  * 追加进同一份日志,按出现顺序把 BLOCKED/REFUSE 行归到最近一道门。真索引不读不写;不缓存:每次实跑。
  * 总截止取 batch.budget，超时输出 PRECHECK_TIMEOUT 与已评估、未评估的门。 */
 static int precheck(int argc, char **argv) {
-    char scratch[512], run[1024] = "", worker_mark[600], log[512], sc[2400], *av[300];
+    char scratch[512], run[1024] = "", worker_mark[600], log[512], sc[5400], *av[300];
     char logdir[420], logprefix[64];
     size_t n = 0;
     long at = 0, total = 0, slow_ms = -1, rn0 = 0, phases_ms = 0, gates_ms = 0;
@@ -4266,7 +4571,8 @@ static int precheck(int argc, char **argv) {
     if (argc > 3 && tx_eqz(argv[2], "--stage")) {
         mode = argv[3]; first = 4;
         if (!tx_eqz(mode, "begin")) {
-            if ((!tx_eqz(mode, "genall") && !tx_eqz(mode, "ratchets") && !tx_eqz(mode, "summary")) ||
+            if ((!tx_eqz(mode, "genall") && !tx_eqz(mode, "ratchets") && !tx_eqz(mode, "summary") &&
+                 !tx_eqz(mode, "finish") && pc_group_id(mode) < 0) ||
                 argc < 7 || !tx_eqz(argv[4], "--run") || argv[5][0] != '/' ||
                 sy_realpath(argv[5], run, sizeof run) < 0 || !tx_eqz(argv[5], run)) {
                 sy_eprintf("precommit: invalid --stage or --run\n");
@@ -4275,17 +4581,19 @@ static int precheck(int argc, char **argv) {
             first += 2;
         }
     }
+    const char *summary = !mode[0] || tx_eqz(mode, "summary") ? "PRECHECK_SUMMARY" : "PRECHECK_STAGE_SUMMARY";
     if (argc > first && tx_eqz(argv[first], "--message")) {
         if (argc < first + 2) return 2;
         if (tr_check_language(argv[first + 1], sy_wall_s())) {
             sy_printf("PRECHECK gate=commit-message verdict=BLOCKED ms=0 reason=commit-msg-not-english rc=2\n");
-            sy_printf("PRECHECK_SUMMARY blocked=1 total_ms=0 slowest=commit-message rc=2\n");
+            sy_printf("%s blocked=1 total_ms=0 slowest=commit-message rc=2\n",
+                      mode[0] ? "PRECHECK_STAGE_SUMMARY" : "PRECHECK_SUMMARY");
             pc_headroom(mode, 0, 0);
             return 2;
         }
         first += 2;
     }
-    if (argc <= first) { sy_eprintf("precommit: usage: precommit.cx -- --precheck [--stage begin|genall|ratchets|summary [--run DIR]] PATH...\n"); return 2; }
+    if (argc <= first) { sy_eprintf("precommit: usage: precommit.cx -- --precheck [--stage NAME [--run DIR]] PATH...\n"); return 2; }
     const char *temp = (jd && jd[0]) ? jd : sy_tmpdir();
     if (temp[0] != '/') { sy_eprintf("precommit: precheck temp dir not absolute: %s\n", temp); return 2; }
     if (tx_eqz(mode, "begin")) {
@@ -4300,6 +4608,34 @@ static int precheck(int argc, char **argv) {
     if (cx_fmt(sc, sizeof sc,
         "D=\"$1\"; L=\"$2\"; M=\"$3\"; R=\"$4\"; shift 4; "
         "O=$(git rev-parse --path-format=absolute --git-path objects 2>>\"$L\") && mkdir \"$D/objects\" || { echo PRECHECK_RC=3 >>\"$L\"; exit 0; }; "
+        "fail(){ echo \"precommit: BLOCKED $1\" >>\"$L\"; echo PRECHECK_RC=3 >>\"$L\"; exit 0; }; "
+        "if [ -n \"$M\" ]; then "
+        "  LIVE=$(git rev-parse --verify HEAD 2>>\"$L\") || fail live-tip-unavailable; "
+        "  BR=$(git symbolic-ref -q HEAD 2>>\"$L\" || :); "
+        "  if [ \"$M\" = begin ]; then "
+        "    env -u GIT_DIR -u GIT_COMMON_DIR -u GIT_WORK_TREE git init --bare -q \"$R/git\" >>\"$L\" 2>&1 || fail pinned-git-init; "
+        "    GD=$(git rev-parse --absolute-git-dir 2>>\"$L\") || fail pinned-git-origin; "
+        "    if [ -f \"$GD/gitdir\" ]; then cp \"$GD/gitdir\" \"$R/git/gitdir\" 2>>\"$L\" || fail pinned-git-origin; "
+        "    elif [ \"${GD%%/.git}\" != \"$GD\" ]; then printf '%%s\\n' \"$GD\" >\"$R/git/gitdir\" || fail pinned-git-origin; fi; "
+        "    git for-each-ref --format='%%(objectname) %%(refname)' >\"$R/git/packed-refs\" 2>>\"$L\" || fail pinned-git-refs; "
+        "    mkdir -p \"$R/git/objects/info\" && printf '%%s\\n' \"$O\" >\"$R/git/objects/info/alternates\" || fail pinned-git-objects; "
+        "    if [ -n \"$BR\" ]; then "
+        "      env -u GIT_COMMON_DIR git --git-dir=\"$R/git\" update-ref \"$BR\" \"$LIVE\" >>\"$L\" 2>&1 && "
+        "      printf 'ref: %%s\\n' \"$BR\" >\"$R/git/HEAD\" || fail pinned-git-head; "
+        "    else printf '%%s\\n' \"$LIVE\" >\"$R/git/HEAD\" || fail pinned-git-head; fi; "
+        "    if P=$(git rev-parse -q --verify MERGE_HEAD 2>>\"$L\"); then printf '%%s\\n' \"$P\" >\"$R/git/MERGE_HEAD\" || fail pinned-merge-head; fi; "
+        "  else "
+        "    BASE=$(env -u GIT_COMMON_DIR git --git-dir=\"$R/git\" rev-parse --verify HEAD 2>>\"$L\") || fail pinned-base-missing; "
+        "    WANT=$(env -u GIT_COMMON_DIR git --git-dir=\"$R/git\" symbolic-ref -q HEAD 2>>\"$L\" || :); "
+        "    [ \"$BR\" = \"$WANT\" ] || fail pinned-branch-moved; "
+        "    if [ \"$LIVE\" != \"$BASE\" ]; then "
+        "      git merge-base --is-ancestor \"$BASE\" \"$LIVE\" 2>>\"$L\" || fail pinned-base-not-ancestor; "
+        "      git --literal-pathspecs diff --quiet \"$BASE\" \"$LIVE\" -- \"$@\" 2>>\"$L\" || fail delivery-tip-path-conflict; "
+        "      printf 'PRECHECK_BASE_RETAINED base=%%s live=%%s\\n' \"$BASE\" \"$LIVE\" >>\"$L\"; "
+        "    fi; "
+        "  fi; "
+        "  unset GIT_COMMON_DIR; export GIT_DIR=\"$R/git\" GIT_WORK_TREE=\"$PWD\"; "
+        "fi; "
         "export GIT_INDEX_FILE=\"$D/index\" GIT_OBJECT_DIRECTORY=\"$D/objects\" "
         "GIT_ALTERNATE_OBJECT_DIRECTORIES=\"$O${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}\"; "
         "git read-tree HEAD >>\"$L\" 2>&1 && git --literal-pathspecs add -A -- \"$@\" >>\"$L\" 2>&1 || { echo PRECHECK_RC=3 >>\"$L\"; exit 0; }; "
@@ -4330,13 +4666,13 @@ static int precheck(int argc, char **argv) {
         if (!sy_stat(worker_mark, &stamp)) launch_wall = stamp.mtime_ns / 1000000;
     }
     if (sy_remove_all(scratch)) {
-        sy_printf("PRECHECK_SUMMARY blocked=1 total_ms=%ld slowest=none reason=private-objects-cleanup\n", total);
+        sy_printf("%s blocked=1 total_ms=%ld slowest=none reason=private-objects-cleanup\n", summary, total);
         pc_headroom(mode, total, total);
         return 1;
     }
     b = (char *)cx_read(log, &n);
     if (!b) {
-        sy_printf("PRECHECK_SUMMARY blocked=1 total_ms=%ld slowest=none reason=no-log\n", total);
+        sy_printf("%s blocked=1 total_ms=%ld slowest=none reason=no-log\n", summary, total);
         pc_headroom(mode, total, total);
         return 1;
     }
@@ -4362,7 +4698,12 @@ static int precheck(int argc, char **argv) {
             rc = 0; for (i = 12; i < l && b[at + i] >= '0' && b[at + i] <= '9'; i++) rc = rc * 10 + (b[at + i] - '0');
         } else if (tx_prefix(b + at, l, "PRECHECK_RUN ", 13) ||
                    tx_prefix(b + at, l, "PRECHECK_STAGE\t", 15) ||
+                   tx_prefix(b + at, l, "PRECHECK_BASE_RETAINED ", 23) ||
+                   (tx_eqz(mode, "finish") && tx_prefix(b + at, l, "PRECHECK_FINAL ", 15)) ||
                    tx_prefix(b + at, l, "PRECHECK_DERIVE\t", 16) ||
+                   tx_prefix(b + at, l, "PRECHECK_SLOT ", 14) ||
+                   tx_prefix(b + at, l, "PRECHECK_LANE ", sizeof "PRECHECK_LANE " - 1) ||
+                   tx_prefix(b + at, l, "PRECHECK_SNAPSHOT_ERROR ", sizeof "PRECHECK_SNAPSHOT_ERROR " - 1) ||
                    tx_prefix(b + at, l, "PRECHECK gate=", 14) ||
                    tx_prefix(b + at, l, "GEN_ALL_SUMMARY\t", 16)) {
             sy_printf("%.*s\n", (int)l, b + at);
@@ -4462,8 +4803,7 @@ static int precheck(int argc, char **argv) {
     if (unattributed >= 0)
         sy_printf("PRECHECK_PHASE\tname=unattributed\tms=%ld\n", unattributed);
     sy_printf("%s blocked=%d total_ms=%ld slowest=%s rc=%d\n",
-              !mode[0] || tx_eqz(mode, "summary") ? "PRECHECK_SUMMARY" : "PRECHECK_STAGE_SUMMARY",
-              blocked, total, slow, blocked ? (rc > 0 ? rc : 1) : 0);
+              summary, blocked, total, slow, blocked ? (rc > 0 ? rc : 1) : 0);
     pc_headroom(mode, total, unattributed >= 0 ? unattributed : 0);
     mm_free(b);
     if (blocked && tx_eqz(mode, "begin")) (void)sy_remove_all(run);
@@ -4493,7 +4833,6 @@ static int precheck(int argc, char **argv) {
     "printf '%s\\t%s\\t%s\\n' \"$d\" \"$g\" \"$idx\""
 
 static char pc_iso_dir[1024], pc_iso_idx[1040], pc_toolsreg_dir[1200];
-static int pc_stage_retire;
 static char pc_blk_gate[32], pc_blk_reason[48];
 
 static void pc_mark_block(const char *gate, const char *reason) {
@@ -5617,20 +5956,27 @@ static int isolate_staged_tree(void) {
 }
 
 static int pc_stage_publish_material(void) {
-    char stamp[1200], oid[41];
-    if (!pc_iso_dir[0] || pc_stage_material(oid) ||
-        cx_fmt(stamp, sizeof stamp, "%s/snapshot-tree", pc_preview_run) ||
-        sy_write_atomic(stamp, oid, 40, 0600) ||
+    char stamp[1200], seal[1200], oid[41], hash[65], payload[260];
+    long started = sy_now_ms();
+    /* Give each run its own launcher inode before authorizing any worker. */
+    if (sy_copy("unisacc.com", "unisacc.com.sealed", 0700) ||
+        sy_rename("unisacc.com.sealed", "unisacc.com") || !pc_stage_same_identity())
+        return pc_stage_block("begin", "snapshot-launcher-copy");
+    if (!pc_iso_dir[0] || cx_fmt(seal, sizeof seal, "%s/snapshot-index", pc_preview_run) ||
+        pc_stage_material(seal, oid) || pc_seal_index_sha(seal, hash) ||
         cx_fmt(stamp, sizeof stamp, "%s/identity", pc_preview_run) ||
-        sy_write_atomic(stamp, pc_preview_identity, strlen(pc_preview_identity), 0600))
+        sy_write_atomic(stamp, pc_preview_identity, strlen(pc_preview_identity), 0600) ||
+        cx_fmt(payload, sizeof payload, "%smaterial\t%s\t%s\n", pc_begin_slots, oid, hash))
         return pc_stage_block("begin", "snapshot-material-write");
+    pc_preview_phase("snapshot-seal", started);
+    if (pc_stage_write("begin", 0, sy_now_ms() - pc_times_t0, payload, strlen(payload))) return 1;
     pc_iso_dir[0] = 0;
     sy_printf("PRECHECK_RUN %s\n", pc_preview_run);
     return 0;
 }
 
-static int pc_stage_reuse_material(void) {
-    char dir[1200], stamp[1200], gd[1024], oid[41], physical[1200], gitlink[1200];
+static int pc_stage_bind_material(void) {
+    char dir[1200], gd[1024], physical[1200], gitlink[1200];
     char *v[] = {"git", "rev-parse", "--absolute-git-dir", 0};
     long n;
     char *o = slurp_run(v, &n);
@@ -5638,17 +5984,43 @@ static int pc_stage_reuse_material(void) {
     mm_free(o);
     if (bad || cx_fmt(dir, sizeof dir, "%s/snapshot", pc_preview_run) ||
         sy_realpath(dir, physical, sizeof physical) < 0 || !tx_eqz(dir, physical) ||
-        cx_fmt(stamp, sizeof stamp, "%s/snapshot-tree", pc_preview_run) ||
         sy_chdir(dir)) return 1;
     long len = sy_readlink(".git", gitlink, sizeof gitlink);
     if (len < 0 || !tx_same(gitlink, len, gd, strlen(gd)) ||
         sy_setenv("GIT_DIR", gd, 1) || sy_setenv("GIT_WORK_TREE", dir, 1) ||
         sy_setenv("UNISACC_PRECOMMIT_IN_TREE", "1", 1)) return 1;
-    size_t size;
-    char *sealed = cx_read(stamp, &size);
-    bad = !sealed || size != 40 || pc_stage_material(oid) || !tx_same(oid, 40, sealed, size);
-    mm_free(sealed);
-    return bad;
+    return 0;
+}
+
+static int pc_stage_verify_material(void) {
+    char seal[1200], hash[65];
+    const long prefix = sizeof pc_begin_slots - 1;
+    long size; int rc;
+    char *receipt = pc_stage_receipt("begin", &rc, &size);
+    int bad = !receipt || rc || size != prefix + 115 ||
+              !tx_prefix(receipt, size, pc_begin_slots, prefix) ||
+              !tx_prefix(receipt + prefix, size - prefix, "material\t", 9) ||
+              receipt[prefix + 49] != '\t' || receipt[prefix + 114] != '\n' ||
+              cx_fmt(seal, sizeof seal, "%s/snapshot-index", pc_preview_run) ||
+              pc_seal_index_sha(seal, hash) ||
+              !tx_same(receipt + prefix + 50, 64, hash, 64);
+    mm_free(receipt);
+    if (bad) return 1;
+    /* Verify the sealed index's stat identity (including inode and ctime).
+     * Git rechecks racy entries; paths absent from the index are refused too. */
+    char *v[] = {"sh", "-c", "export GIT_INDEX_FILE=\"$1\"; "
+                 "git -c core.trustctime=true -c core.checkstat=default -c core.fsmonitor=false "
+                 "-c core.filemode=true -c core.symlinks=true diff-files --quiet -- . && "
+                 "new=$(git ls-files --others -- . ':(exclude,top,literal)unisacc.com') && [ -z \"$new\" ]",
+                 "precheck-material-verify", seal, 0};
+    char *out = 0; size_t n = 0;
+    rc = cx_runv_timeout(v, (int)(cl_cmd_inner_ms() / 1000), &out, &n);
+    mm_free(out);
+    return rc != 0;
+}
+
+static int pc_stage_reuse_material(void) {
+    return pc_stage_bind_material() || pc_stage_verify_material();
 }
 
 /* U1e v2: explicit snapshot binding + stale-txn refusal (runs BEFORE any side effect in main()).
@@ -6236,7 +6608,10 @@ int main(int argc, char **argv) {
         argc = 1;
     }
     if (argc >= 2 && tx_eqz(argv[1], "--new-tool-batches")) return pc_new_tool_batches(argc, argv);
-    if (sy_realpath(".", identity_root, sizeof identity_root) >= 0)
+    /* Begin emits the live runner trace once. Workers instead verify the
+     * begin receipt, which binds the staged base, tree, tools and launcher. */
+    if ((!pc_preview_stage || tx_eqz(pc_preview_stage, "begin")) &&
+        sy_realpath(".", identity_root, sizeof identity_root) >= 0)
         dw_identity_emit("precommit", identity_root, 1);
     pc_times_t0 = sy_now_ms();
     pc_register_cleanup_hooks();
@@ -6294,6 +6669,15 @@ int main(int argc, char **argv) {
     pc_freeze_scope();
     if (pc_preview_stage) {
         if (pc_stage_open()) return 1;
+        if (tx_eqz(pc_preview_stage, "finish")) {
+            /* Cleanup follows exclusive consumption, not an unsuccessful duplicate. */
+            return pc_stage_finish();
+        }
+        if (pc_group_id(pc_preview_stage) == 3) {
+            pc_preview_ratchet_rows = pc_stage_receipt("ratchets", &pc_preview_ratchet_rc, &pc_preview_ratchet_size);
+            if (!pc_stage_ratchets_complete(pc_preview_ratchet_rows, pc_preview_ratchet_size, pc_preview_ratchet_rc))
+                return pc_stage_block("lint", "ratchets-receipt-missing-or-mismatched");
+        }
         if (tx_eqz(pc_preview_stage, "summary")) {
             if (pc_stage_summary()) return 1;
         } else if (!tx_eqz(pc_preview_stage, "begin") && pc_stage_claim(pc_preview_stage))
@@ -6306,21 +6690,21 @@ int main(int argc, char **argv) {
         int bad = pc_stage_reuse_material();
         pc_preview_phase("snapshot-reuse-check", preview_snapshot);
         if (bad) return pc_stage_block(pc_preview_stage, "snapshot-material-mismatch");
-        if (tx_eqz(pc_preview_stage, "summary")) pc_stage_retire = 1;
     } else {
         if (argc == 1 && isolate_staged_tree() != 0) { pc_mark_block("isolate", "staged-tree-setup"); pc_emit_gate_fail(); return 1; }
+        pc_preview_phase("staged-snapshot", preview_snapshot);
         if (begin_material) {
-            int rc = pc_stage_same_identity() ? pc_stage_publish_material() : pc_stage_block("begin", "snapshot-identity-mismatch");
-            pc_preview_phase("staged-snapshot", preview_snapshot);
+            int rc = pc_group_catalog() ? pc_stage_block("begin", "gate-set-incomplete") :
+                     pc_stage_same_identity() ? pc_stage_publish_material() : pc_stage_block("begin", "snapshot-identity-mismatch");
             return rc;
         }
-        pc_preview_phase("staged-snapshot", preview_snapshot);
     }
-    if (pc_preview_stage && !pc_stage_same_identity())
+    if (pc_preview_stage &&
+        (sy_lstat("unisacc.com", &pc_stage_launcher_before) || !pc_stage_same_identity()))
         return pc_stage_block(pc_preview_stage, "snapshot-identity-mismatch");
-    if (pc_preview_stage && tx_eqz(pc_preview_stage, "genall")) return pc_stage_genall();
     preview_paths = sy_now_ms();
     pc_detect_lane_sync();
+    if (pc_preview_stage && tx_eqz(pc_preview_stage, "genall")) return pc_stage_genall();
     int ratchet_preview = 0;
     {
         long csn = 0, ca = 0;
@@ -6361,10 +6745,20 @@ int main(int argc, char **argv) {
     char *rv[] = {"sh", "./unisacc.com", "tools/ratchets.cx", ratchet_preview ? "--" : 0,
                   ratchet_preview ? "--preview" : 0, 0};
     if (pc_preview_stage && tx_eqz(pc_preview_stage, "ratchets")) {
+        long cxn = 0;
+        char *cxnames = gate_diff("cx", &cxn);
+        if (!cxnames) return pc_stage_block("ratchets", "read-set-unavailable");
+        mm_free(cxnames);
+        if (!cxn) {
+            sy_printf("%s", pc_ratchets_na);
+            return pc_stage_write("ratchets", 0, 0, pc_ratchets_na, sizeof pc_ratchets_na - 1);
+        }
+        sy_printf("PRECHECK_SLOT gate=ratchets verdict=EVALUATED\n");
+        long started = sy_now_ms();
         cur_gate = "ratchets"; slurp_okrc = 1;
         char *rows = slurp(rv, &rn);
         int rc = rows || slurp_last_rc ? slurp_last_rc : -1;
-        int saved = pc_stage_write("ratchets", rc, rows, rows ? rn : 0);
+        int saved = pc_stage_write("ratchets", rc, sy_now_ms() - started, rows, rows ? rn : 0);
         int ok = pc_stage_ratchets_complete(rows, rn, rc);
         mm_free(rows);
         if (!saved && !ok) sy_eprintf("precommit: BLOCKED ratchets stage incomplete rc=%d\n", rc);
@@ -6390,12 +6784,18 @@ int main(int argc, char **argv) {
     if (!names) { sy_eprintf("precommit: git diff --cached failed\n"); return 1; }
     pc_preview_phase("staged-paths", preview_paths);
     for (at = 0; at < sn; ) { long l = tx_len(names + at, sn - at); if (l <= 0) break; staged++; at += l + 1; }
-    blocked += pc_scan_staged("shebang-blobs", names, sn, pc_cx_blob, pc_shebang_blob, 0);
+    if (pc_group_runs(3)) {
+        blocked += pc_group_note("cx", staged ? "EVALUATED" : "NOT_AFFECTED reason=staged_cx=0");
+        blocked += pc_group_note("shebang-blobs", staged ? "EVALUATED" : "NOT_AFFECTED reason=staged_cx=0");
+        blocked += pc_scan_staged("shebang-blobs", names, sn, pc_cx_blob, pc_shebang_blob, 0);
+    }
     if (heal_only) mm_free(names);
     char lane_branch[160];
     int lane_manifest = 0, lane_inventory = 0;
+    if (pc_group_runs(0)) {
     { /* 清单闸(DSG-REG1):暂存区动了 tests/manifests、三表之一时,按索引核对每份清单的三行俱在(reg-manifest --index) */
       int b0_manifest = blocked, ran = 0;
+      blocked += pc_group_note("manifest", "EVALUATED");
       long qn; char *qn_names = gate_diff("manifest", &qn);
       if (!heal && qn_names && dg_is_window_branch(lane_branch, sizeof lane_branch) && dg_lane_owns_check(lane_branch)) {
           for (long p = 0; p < qn;) {
@@ -6435,6 +6835,7 @@ int main(int argc, char **argv) {
     }
     { /* 生成闸(S7):暂存区动了 tests/manifests 或三张登记表之一时,按索引核对清单行与表逐字一致(tables-gen --check --index) */
       int b0_tab = blocked;
+      blocked += pc_group_note("tables", "EVALUATED");
       int ran = 0;
       long gn; char *gn_names = gate_diff("tables", &gn);
       if (pc_core_file_deleted("tools/tables-gen.cx")) {
@@ -6522,12 +6923,18 @@ int main(int argc, char **argv) {
             mm_free(ro);
         }
         mm_free(tnames);
+        blocked += pc_group_note("toolsreg", ran_tools || (gn_names && gn > 0) || tn > 0 ? "EVALUATED" : "NOT_AFFECTED reason=read-set");
         if (blocked > b0_tr) pc_mark_block("toolsreg", "tools-compile-registry");
         if (heal) pc_heal_gate("toolsreg", ran_tools && blocked == b0_tr, &heal_ok, &heal_fail);
       }
       mm_free(gn_names);
     }
     { long msn; char *mnames = gate_diff("runlist", &msn);
+      if (pc_preview_ledgers) {
+          const char *state = mnames && msn > 0 && wt_runcx() == 1 ? "EVALUATED" : "NOT_AFFECTED reason=read-set";
+          blocked += pc_group_note("runlist", state) + pc_group_note("coveval", state) +
+                     pc_group_note("cov", state) + pc_group_note("bpi", state);
+      }
       int b0_run = blocked, ran_run = 0;
       if (!mnames) { sy_eprintf("precommit: git diff --cached (metadata) failed\n"); blocked++; }
       else if ((heal || msn > 0) && wt_runcx() != 1) {
@@ -6576,6 +6983,7 @@ int main(int argc, char **argv) {
        answer blocks, naming affected's own reason lines.  A commit that deletes tools/affected.cx blocks; only a
        repository that never had it (fixture) skips. */
     { long acn; char *acnames = gate_diff("affected-canary", &acn);
+      blocked += pc_group_note("affected-canary", acn > 0 ? "EVALUATED" : "NOT_AFFECTED reason=read-set");
       if (!acnames) { sy_eprintf("precommit: BLOCKED git diff --cached (affected-canary read set) failed\n"); blocked++; }
       else if (acn > 0 && (sy_exists("tools/affected.cx") != 1 || sy_exists("tests/batch-product-inputs.tsv") != 1)) {
           char *dv[] = {"git", "diff", "--cached", "--diff-filter=D", "--name-only", "--", "tools/affected.cx", "tests/batch-product-inputs.tsv", 0}; long dn = 0; char *dd = slurp(dv, &dn);
@@ -6632,11 +7040,20 @@ int main(int argc, char **argv) {
       }
       mm_free(acnames);
     }
+        if (pc_group_id(pc_preview_stage) == 0) {
+            int b0 = blocked; blocked += freeze_gate(); if (blocked > b0) pc_mark_block("freeze", "freeze-window");
+            blocked += pc_group_note("freeze", "EVALUATED") + pc_group_note("ledger", "EVALUATED");
+            b0 = blocked; blocked += ledger_gate(); if (blocked > b0) pc_mark_block("ledger", "ledger-format");
+        }
+    }
+    if (pc_group_id(pc_preview_stage) == 0) return pc_group_finish(staged, blocked, lane_manifest, lane_inventory);
+    if (pc_group_runs(1)) {
     /* facts gate: a commit touching include/ or exec/facts/ must leave the generated pp-autoinc-gen table
        in sync. The FTRIM/libc anchors are baked into that table from every .h's raw #if lines, so an out-of-
        sync table silently breaks dead-code elimination (see items.tsv FTRIM-ANCHOR). Run facts-gen --check
        and refuse a DIFF; this is what catches a stale facts table before it rides into main. */
     { long fsn; char *fnames = gate_diff("facts", &fsn);
+      blocked += pc_group_note("facts", fsn > 0 ? "EVALUATED" : "NOT_AFFECTED reason=read-set");
       if (!fnames) { sy_eprintf("precommit: git diff --cached (facts) failed\n"); return 1; }
       if (fsn > 0) {
           char *frows; cur_gate = "facts"; slurp_okrc = 1; frows = slurp(fgv, &rn); slurp_okrc = 0; cur_gate = 0;
@@ -6650,6 +7067,7 @@ int main(int argc, char **argv) {
     /* env-semantics gate: a commit touching cx/, src/, exec/c/, tests/env-semantics.tsv or
        tools/check-env-semantics.cx must keep static UNISA_ and UNISACC_ read points in sync with tests/env-semantics.tsv. */
     { long esn; char *enames = gate_diff("env-semantics", &esn);
+      blocked += pc_group_note("env-semantics", esn > 0 ? "EVALUATED" : "NOT_AFFECTED reason=read-set");
       if (!enames) { sy_eprintf("precommit: git diff --cached (env-semantics) failed\n"); return 1; }
       if (esn > 0 && (sy_exists("tools/check-env-semantics.cx") != 1 || sy_exists("tests/env-semantics.tsv") != 1)) {
           char *dv[] = {"git", "diff", "--cached", "--diff-filter=D", "--name-only", "--", "tools/check-env-semantics.cx", "tests/env-semantics.tsv", 0}; long dn = 0; char *dd = slurp(dv, &dn);
@@ -6684,18 +7102,60 @@ int main(int argc, char **argv) {
       }
       mm_free(enames);
     }
+        if (pc_group_id(pc_preview_stage) == 1) {
+            int b0 = blocked; blocked += ext_pin_staged_gate(plan_dir); if (blocked > b0) pc_mark_block("ext-pin", "ext-pin-refused");
+            blocked += pc_group_note("ext-pin", "EVALUATED");
+        }
+    }
+    if (pc_group_id(pc_preview_stage) == 1) return pc_group_finish(staged, blocked, 0, 0);
+    if (pc_group_runs(3)) {
+        blocked += pc_group_note("conflict-markers", "EVALUATED") + pc_group_note("ratchet-baseline", "EVALUATED") +
+                   pc_group_note("stdio-allow", "EVALUATED");
     { int b0 = blocked; blocked += conflict_marker_gate(); if (blocked > b0) pc_mark_block("conflict-markers", "merge-conflict-markers"); }
     { int b0 = blocked; blocked += ratchet_baseline_gate(); if (blocked > b0) pc_mark_block("ratchets", "ratchet-baseline-raised"); }
     { int b0 = blocked; blocked += stdio_allow_gate(); if (blocked > b0) pc_mark_block("stdio-allow", "stdio-allow-added"); }
-    { int b0 = blocked; blocked += freeze_gate(); if (blocked > b0) pc_mark_block("freeze", "freeze-window"); }
-    { int b0 = blocked; blocked += ledger_gate(); if (blocked > b0) pc_mark_block("ledger", "ledger-format"); }
+    if (pc_group_id(pc_preview_stage) < 0) {
+        int b0 = blocked; blocked += freeze_gate(); if (blocked > b0) pc_mark_block("freeze", "freeze-window");
+        b0 = blocked; blocked += ledger_gate(); if (blocked > b0) pc_mark_block("ledger", "ledger-format");
+        blocked += pc_group_note("freeze", "EVALUATED") + pc_group_note("ledger", "EVALUATED");
+    }
+    }
     int deferred_cxlib = 0;
-    { int b0 = blocked; blocked += derive_gate(lane_manifest, lane_inventory, &deferred_cxlib); if (blocked > b0) pc_mark_block("derive", "derived-table-drift"); }
-    { int b0 = blocked; blocked += ext_pin_staged_gate(plan_dir); if (blocked > b0) pc_mark_block("ext-pin", "ext-pin-refused"); }
-    if (!plan_dir) gt_line();
-    if (!staged) { pt_total(pc_times_t0, "precommit", blocked); sy_printf("PRECOMMIT\tstaged_cx=0\tblocked=%d\n", blocked); if (blocked) pc_emit_gate_fail(); return blocked ? 1 : 0; }
-    { int b0 = blocked; blocked += new_tools(lane_inventory > 0); if (blocked > b0) pc_mark_block("new-tools", "missing-check"); }
-    { int b0 = blocked; blocked += tlib_frozen_gate(names, sn, deferred_cxlib); if (blocked > b0) pc_mark_block("tlib-frozen", "tlib-bump"); }
+    if (pc_group_id(pc_preview_stage) == 2 && pc_group_lane(&lane_manifest, &lane_inventory))
+        return pc_stage_block("derive", "registration-receipt-missing-or-mismatched");
+    if (pc_group_runs(2)) {
+        const char *cxstate = staged ? "EVALUATED" : "NOT_AFFECTED reason=staged_cx=0";
+        blocked += pc_group_note("derive", "EVALUATED") + pc_group_note("registry-closure", "EVALUATED") +
+                   pc_group_note("new-tools", cxstate) + pc_group_note("tlibfrozen", cxstate) + pc_group_note("tlibapi", cxstate);
+        int b0 = blocked; blocked += derive_gate(lane_manifest, lane_inventory, &deferred_cxlib);
+        if (blocked > b0) pc_mark_block("derive", "derived-table-drift");
+        if (pc_group_id(pc_preview_stage) < 0) {
+            b0 = blocked; blocked += ext_pin_staged_gate(plan_dir); if (blocked > b0) pc_mark_block("ext-pin", "ext-pin-refused");
+            blocked += pc_group_note("ext-pin", "EVALUATED");
+            if (!plan_dir) gt_line();
+        }
+        if (staged) {
+            b0 = blocked; blocked += new_tools(lane_inventory > 0); if (blocked > b0) pc_mark_block("new-tools", "missing-check");
+            b0 = blocked; blocked += tlib_frozen_gate(names, sn, deferred_cxlib); if (blocked > b0) pc_mark_block("tlib-frozen", "tlib-bump");
+        }
+    }
+    if (pc_group_id(pc_preview_stage) == 2)
+        sy_printf("PRECHECK_LANE manifest=%d inventory=%d deferred_cxlib=%d\n",
+                  lane_manifest, lane_inventory, deferred_cxlib);
+    if (pc_group_id(pc_preview_stage) == 2) return pc_group_finish(staged, blocked, lane_manifest, lane_inventory);
+    if (pc_preview_ledgers) {
+        const char *state = staged ? "EVALUATED" : "NOT_AFFECTED reason=staged_cx=0";
+        blocked += pc_group_note("lint", state) + pc_group_note("lint-blobs", state) + pc_group_note("lintr1", state);
+        if (!staged) blocked += pc_group_note("ratchet-over", state);
+    }
+    if (!staged) {
+        if (!pc_preview_stage && pc_preview_ledgers) sy_printf("%s", pc_ratchets_na);
+        if (pc_group_id(pc_preview_stage) == 3) return pc_group_finish(staged, blocked, 0, 0);
+        pt_total(pc_times_t0, "precommit", blocked);
+        sy_printf("PRECOMMIT\tstaged_cx=0\tblocked=%d\n", blocked);
+        if (blocked) pc_emit_gate_fail();
+        return blocked ? 1 : 0;
+    }
     { int b0 = blocked; blocked += lint_gate(names, sn, &lint_absent); if (blocked > b0) pc_mark_block("lint", "cx-lint"); }
     if (lint_absent) {
         sy_eprintf("precommit: lint=absent (no ./unisacc.com or tools/cx-lint.cx in cwd)\n");
@@ -6720,11 +7180,14 @@ int main(int argc, char **argv) {
                                                     "sh ./unisacc.com tools/ratchets.cx");
               if (blocked > b0) pc_mark_block("ratchets", "ratchets-unavailable");
           }
+          blocked += pc_group_note("ratchet-over", "NOT_AFFECTED reason=fixture-no-ratchets");
+          if (pc_group_id(pc_preview_stage) == 3) return pc_group_finish(staged, blocked, 0, 0);
           pt_total(pc_times_t0, "precommit", blocked);
           sy_printf("PRECOMMIT\tstaged_cx=%d\tblocked=%d\tratchets=absent\n", staged, blocked);
           if (blocked) pc_emit_gate_fail();
           return blocked ? 1 : 0;
       } }
+    if (!pc_preview_stage && pc_preview_ledgers) sy_printf("PRECHECK_SLOT gate=ratchets verdict=EVALUATED\n");
     cur_gate = "ratchets"; slurp_okrc = 1; rows = slurp(rv, &rn); slurp_okrc = 0; cur_gate = 0;   /* ratchets 退出码 1=有红行(输出仍要读),>=2 或信号=没跑 */
     if (!rows) { sy_eprintf("precommit: tools/ratchets.cx did not run\n"); return 1; }
     if (ratchet_preview) for (long pos = 0; pos < rn;) {
@@ -6745,6 +7208,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         pout = slurp_run(pv, &pon);
+        blocked += pc_group_note("ratchet-over", "EVALUATED");
         sy_unlink(rfile);
         sy_unlink(pfile);
         if (!pout || tx_find(pout, pon, "RATCHETS_PRECOMMIT\tblocked=", 27) < 0) {
@@ -6769,6 +7233,7 @@ int main(int argc, char **argv) {
         }
         mm_free(pout);
     }
+    if (pc_group_id(pc_preview_stage) == 3) return pc_group_finish(staged, blocked, 0, 0);
     pt_total(pc_times_t0, "precommit", blocked);
     sy_printf("PRECOMMIT\tstaged_cx=%d\tblocked=%d\n", staged, blocked);
     if (blocked) {
