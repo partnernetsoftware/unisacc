@@ -1798,6 +1798,69 @@ int main(int argc, char **argv) {
             rc = run(v18, out, sizeof out);
             ck(rc == 1 && has(out, "18-parse2-gen\tFAIL") && has(out, "version-seq-tag-drift:v0.0.2") && has(out, "READY\tno"), "parse2-18-version-seq-tag-drift-refused");
         }
+        {
+            /* 18-parse2-gen short fixture: distinguish rc=0 missing artifact (json=missing),
+             * nonzero child exit (json=unchecked), and positive control (PASS, unchanged format). */
+            char p2repo[420], p2f[480], p2d[480];
+            cx_fmt(p2repo, sizeof p2repo, "%s/p2-diag-repo", tmpd);
+            (void)sy_mkdir(p2repo, 0700);
+            git(p2repo, "init", "-q", 0);
+            git(p2repo, "config", "user.email", "t@t");
+            git(p2repo, "config", "user.name", "t");
+            cx_fmt(p2d, sizeof p2d, "%s/build", p2repo); (void)sy_mkdir(p2d, 0700);
+            cx_fmt(p2d, sizeof p2d, "%s/exec", p2repo); (void)sy_mkdir(p2d, 0700);
+            cx_fmt(p2d, sizeof p2d, "%s/seed", p2repo); (void)sy_mkdir(p2d, 0700);
+            const char *p2_vs = "slot\tversion\tclass\tstate\tnote\n1\t0.0.1\ttest\t已公开\tfixture\n";
+            cx_fmt(p2f, sizeof p2f, "%s/build/version-seq.tsv", p2repo);
+            cx_write(p2f, p2_vs, tx_len(p2_vs, 256));
+            cx_fmt(p2f, sizeof p2f, "%s/exec/parse2", p2repo);
+            cx_write(p2f, "v0\n", 3);
+            const char *gen_base = "int main(void){return 0;}\n";
+            cx_fmt(p2f, sizeof p2f, "%s/seed/gen.c", p2repo);
+            cx_write(p2f, gen_base, tx_len(gen_base, 256));
+            git(p2repo, "add", "--all", 0);
+            git(p2repo, "commit", "-qm", "base");
+            git(p2repo, "tag", "v0.0.1", 0);
+
+            char *v18p[] = {"./tools/bound", "30", "sh", UC, "tools/chain-ready.cx", "--",
+                            "--repo", p2repo, "--root", p2repo, "--only", "18-parse2-gen", 0};
+            char *v18n[] = {"./tools/bound", "20", (char *)prepared_chain_ready,
+                            "--repo", p2repo, "--root", p2repo, "--only", "18-parse2-gen", 0};
+
+            /* (1) positive control: gen writes non-empty json and returns 0 */
+            const char *gen_ok =
+                "#include <stdio.h>\n"
+                "int main(int c,char **v){FILE *f=c>2?fopen(v[2],\"w\"):0;if(!f)return 2;fputs(\"{}\\n\",f);fclose(f);return 0;}\n";
+            cx_write(p2f, gen_ok, tx_len(gen_ok, 256));
+            git(p2repo, "add", "seed/gen.c", 0);
+            git(p2repo, "commit", "-qm", "gen-ok");
+            rc = run(*prepared_chain_ready ? v18n : v18p, out, sizeof out);
+            ck(rc == 0 && has(out, "18-parse2-gen\tPASS") && has(out, "gen-shared-e3 rc=0") && has(out, "READY\tyes"),
+               "parse2-18-diag-positive-pass");
+
+            /* (2) rc=0 but missing json artifact -> FAIL with json=missing */
+            const char *gen_miss = "int main(void){return 0;} /* miss */\n";
+            cx_write(p2f, gen_miss, tx_len(gen_miss, 256));
+            git(p2repo, "add", "seed/gen.c", 0);
+            git(p2repo, "commit", "-qm", "gen-missing");
+            rc = run(*prepared_chain_ready ? v18n : v18p, out, sizeof out);
+            ck(rc == 1 && has(out, "18-parse2-gen\tFAIL") &&
+               has(out, "gen-shared-e3 rc=0 np_rc=0 residue=0 why=- json=missing") && has(out, "READY\tno"),
+               "parse2-18-diag-rc0-missing-json-fail");
+
+            /* (3) child nonzero exit -> FAIL with json=unchecked and stderr preserved */
+            const char *gen_fail =
+                "#include <stdio.h>\n"
+                "int main(void){fprintf(stderr,\"seed-gen: boom\\n\");return 7;}\n";
+            cx_write(p2f, gen_fail, tx_len(gen_fail, 256));
+            git(p2repo, "add", "seed/gen.c", 0);
+            git(p2repo, "commit", "-qm", "gen-fail");
+            rc = run(*prepared_chain_ready ? v18n : v18p, out, sizeof out);
+            ck(rc == 1 && has(out, "18-parse2-gen\tFAIL") &&
+               has(out, "gen-shared-e3 rc=7 np_rc=0 residue=0 why=- json=unchecked") &&
+               has(out, "seed-gen: boom") && has(out, "READY\tno"),
+               "parse2-18-diag-nonzero-unchecked-fail");
+        }
     }
     /* 20-ident-helper: UNISACC_IDENT_HELPER must be set and point to an executable regular file (1 positive + 3 mutations) */
     {   char ih_ok[360], ih_noexec[360], ih_miss[360], env_ok[420], env_noexec[420], env_miss[420];
