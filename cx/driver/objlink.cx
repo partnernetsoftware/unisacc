@@ -27,7 +27,7 @@
 #define OL_BASE 0x400000L
 #define OL_PAGE 0x1000L
 #define OL_MAXOBJ 4096
-#define OL_NTYPE 128
+#define OL_NTYPE 384
 
 typedef struct {
     unsigned char *b;
@@ -44,6 +44,7 @@ typedef struct {
     long *got;       /* per symbol: local GOT slot, -1 none */
     int hasinit;
     int plain;       /* e_ident[EI_VERSION] == 0x50: plain unit calls (no System V shims); all inputs or none */
+    int mach;        /* e_machine: 62 (x86_64) or 183 (aarch64) */
     long initsym;
 } ol_obj;
 
@@ -70,6 +71,7 @@ static long ol_cnt[OL_NTYPE];
 #define OL_HOSTBLOB 336L   /* interp 32, dynstr 56, dynsym 120, hash 32, rela 96 */
 #define OL_DYNSZ 176L      /* eleven dynamic entries */
 static int ol_nhost;
+static int ol_mach;
 static long ol_hostva;
 static ol_glob *ol_tab;
 static long ol_tcap;
@@ -374,8 +376,12 @@ static int ol_parse(ol_obj *o, const char *path) {
     h = o->b;
     if (o->n < 64 || h[0] != 127 || h[1] != 'E' || h[2] != 'L' || h[3] != 'F')
         return ol_fail(2, "target mismatch: not an ELF object", 0, 0, path, 0, 0);
-    if (h[4] != 2 || h[5] != 1 || ol_get(h + 16, 2) != 1 || ol_get(h + 18, 2) != 62)
-        return ol_fail(2, "target mismatch: want ELF64 LSB REL x86_64, machine", 0, 0, path, (long)ol_get(h + 18, 2), 1);
+    {
+        int m = (int)ol_get(h + 18, 2);
+        if (h[4] != 2 || h[5] != 1 || ol_get(h + 16, 2) != 1 || (m != 62 && m != 183))
+            return ol_fail(2, "target mismatch: want ELF64 LSB REL x86_64 or aarch64, machine", 0, 0, path, m, 1);
+        o->mach = m;
+    }
     o->plain = h[6] == 0x50;
     o->shoff = (long)ol_get(h + 40, 8);
     o->shnum = (int)ol_get(h + 60, 2);
@@ -586,10 +592,13 @@ static int ol_undef(ol_obj *ob, int n, const char **objs) {
 }
 
 static int ol_known(int t) {
+    if (ol_mach == 183)
+        return t == 257 || t == 275 || t == 277 || t == 283 || t == 311 || t == 312;
     return t == 1 || t == 2 || t == 4 || t == 9 || t == 10 || t == 11 || t == 41 || t == 42 || t == OL_HOSTSLOT;
 }
 
 static int ol_isgot(int t) {
+    if (ol_mach == 183) return t == 311 || t == 312;
     return t == 9 || t == 41 || t == 42;
 }
 
@@ -672,17 +681,21 @@ static int ol_relocs(ol_obj *ob, int n, const char **objs, int pass, long *ngot,
                     int ty = (int)ol_get(r + 8, 4);
                     long si = (long)ol_get(r + 12, 4);
                     long ad = (long)ol_get(r + 16, 8);
-                    int w = (ty == 1) ? 8 : 4;
+                    int w = (ty == 1 || ty == 257) ? 8 : 4;
+                    int is_arm_host = (ol_mach == 183 && (ty == 275 || ty == 277) && si == 0);
                     if (!ol_known(ty)) return ol_fail(3, "unknown relocation type", 0, 0, objs[k], ty, 1);
                     if (si >= o->nsym) return ol_fail(2, "relocation symbol out of range", 0, 0, objs[k], si, 1);
                     if (ro < 0 || ro + w > tsz) return ol_fail(2, "relocation offset out of section", 0, 0, objs[k], ro, 1);
                     if (ty == OL_HOSTSLOT) {
-                        if (!o->plain) return ol_fail(2, "host-slot-relocation-in-unmarked-object", 0, 0, objs[k], ro, 1);
                         if (si != 0) return ol_fail(2, "host-slot-relocation-with-symbol", 0, 0, objs[k], si, 1);
                         if (ad + 4 < 0 || ad + 4 > 8 * OL_NSLOT - 4) return ol_fail(2, "host-slot-out-of-range", 0, 0, objs[k], ad + 4, 1);
                     }
+                    if (is_arm_host) {
+                        if (ad < 0 || ad > 8 * OL_NSLOT - 8 || (ad & 7) != 0)
+                            return ol_fail(2, "host-slot-out-of-range", 0, 0, objs[k], ad, 1);
+                    }
                     if (pass == 0) {
-                        if (ty == OL_HOSTSLOT) ol_nhost = 1;
+                        if (ty == OL_HOSTSLOT || is_arm_host) ol_nhost = 1;
                         if (ol_isgot(ty)) {
                             long *slot = ol_gotref(ob, k, si);
                             if (*slot < 0) {
@@ -697,20 +710,51 @@ static int ol_relocs(ol_obj *ob, int n, const char **objs, int pass, long *ngot,
                         if (rc) return rc;
                         P = o->base[tgt] + ro;
                         at = img + (P - OL_BASE);
-                        if (ol_isgot(ty)) {
-                            long g = *ol_gotref(ob, k, si);
-                            ol_set(img + (gotva - OL_BASE) + g * 8, (unsigned long long)S, 8);
-                            v = gotva + g * 8 + ad - P;
-                        } else if (ty == OL_HOSTSLOT) v = ol_hostva + ad - P;
-                        else if (ty == 2 || ty == 4) v = S + ad - P;
-                        else v = S + ad;
-                        if (ty == 1) ol_set(at, (unsigned long long)v, 8);
-                        else {
-                            if ((ty == 10 && (v < 0 || v > 0xffffffffL)) || (ty != 10 && (v < -0x80000000L || v > 0x7fffffffL)))
-                                return ol_fail(7, "relocation overflow", 0, 0, objs[k], ro, 1);
-                            ol_set(at, (unsigned long long)v, 4);
+                        if (ol_mach == 183) {
+                            unsigned long long ins = ol_get(at, 4);
+                            long target = is_arm_host ? (ol_hostva + ad) : (S + ad);
+                            if (ol_isgot(ty)) {
+                                long g = *ol_gotref(ob, k, si);
+                                ol_set(img + (gotva - OL_BASE) + g * 8, (unsigned long long)S, 8);
+                                target = gotva + g * 8;
+                            }
+                            if (ty == 257) {
+                                ol_set(at, (unsigned long long)target, 8);
+                            } else if (ty == 275 || ty == 311) {
+                                long pg = ((target & ~4095L) - (P & ~4095L)) >> 12;
+                                if (pg < -0x100000L || pg > 0xfffffL)
+                                    return ol_fail(7, "relocation overflow", 0, 0, objs[k], ro, 1);
+                                ins = (ins & 0x9f00001fULL) | (((unsigned long long)(pg & 3L)) << 29) | (((unsigned long long)((pg >> 2) & 0x7ffffL)) << 5);
+                                ol_set(at, ins, 4);
+                            } else if (ty == 277) {
+                                ins = (ins & 0xffc003ffULL) | (((unsigned long long)(target & 4095L)) << 10);
+                                ol_set(at, ins, 4);
+                            } else if (ty == 312) {
+                                ins = (ins & 0xffc003ffULL) | (((unsigned long long)((target & 4095L) >> 3)) << 10);
+                                ol_set(at, ins, 4);
+                            } else if (ty == 283) {
+                                long disp = (target - P) >> 2;
+                                if (disp < -0x2000000L || disp > 0x1ffffffL)
+                                    return ol_fail(7, "relocation overflow", 0, 0, objs[k], ro, 1);
+                                ins = (ins & 0xfc000000ULL) | ((unsigned long long)(disp & 0x03ffffffL));
+                                ol_set(at, ins, 4);
+                            }
+                        } else {
+                            if (ol_isgot(ty)) {
+                                long g = *ol_gotref(ob, k, si);
+                                ol_set(img + (gotva - OL_BASE) + g * 8, (unsigned long long)S, 8);
+                                v = gotva + g * 8 + ad - P;
+                            } else if (ty == OL_HOSTSLOT) v = ol_hostva + ad - P;
+                            else if (ty == 2 || ty == 4) v = S + ad - P;
+                            else v = S + ad;
+                            if (ty == 1) ol_set(at, (unsigned long long)v, 8);
+                            else {
+                                if ((ty == 10 && (v < 0 || v > 0xffffffffL)) || (ty != 10 && (v < -0x80000000L || v > 0x7fffffffL)))
+                                    return ol_fail(7, "relocation overflow", 0, 0, objs[k], ro, 1);
+                                ol_set(at, (unsigned long long)v, 4);
+                            }
                         }
-                        ol_cnt[ty] = ol_cnt[ty] + 1;
+                        if (ty >= 0 && ty < OL_NTYPE) ol_cnt[ty] = ol_cnt[ty] + 1;
                     }
                     j = j + 1;
                 }
@@ -854,14 +898,18 @@ void ol_hash_fill(unsigned char *h, long nb, long nsym, const unsigned char *sym
    dynsym, hash, rela), the PT_DYNAMIC array at VA DYNVA (OL_DYNSZ bytes) and one GLOB_DAT per slot into the slot block at
    VA SLOTVA. Fixed bytes only (no time, path or pid), so equal inputs give equal images. */
 static void ol_dyn(unsigned char *img, long ro, long dynva, long slotva) {
-    static const char interp[] = "/lib64/ld-linux-x86-64.so.2";
+    static const char interp_x64[] = "/lib64/ld-linux-x86-64.so.2";
+    static const char interp_arm[] = "/lib/ld-linux-aarch64.so.1";
+    const char *interp = (ol_mach == 183) ? interp_arm : interp_x64;
+    long ilen = (ol_mach == 183) ? (long)sizeof interp_arm : (long)sizeof interp_x64;
+    unsigned long long glob_dat = (ol_mach == 183) ? 1025ULL : 6ULL;
     static const char strs[] = "\0dlopen\0dlsym\0dlclose\0dlerror\0libc.so.6\0libdl.so.2";
     static const int soff[OL_NSLOT] = {1, 8, 14, 22};
     unsigned char *p = img + (ro - OL_BASE);
     unsigned char *d = img + (dynva - OL_BASE);
     long i, str = ro + 32, sym = ro + 88, hash = ro + 208, rela = ro + 240;
     i = 0;
-    while (i < (long)sizeof interp) {
+    while (i < ilen) {
         p[i] = (unsigned char)interp[i];
         i = i + 1;
     }
@@ -876,7 +924,7 @@ static void ol_dyn(unsigned char *img, long ro, long dynva, long slotva) {
         ol_set(e, (unsigned long long)soff[i], 4);
         e[4] = 0x12;
         ol_set(p + 240 + i * 24, (unsigned long long)(slotva + i * 8), 8);
-        ol_set(p + 240 + i * 24 + 8, (unsigned long long)(((unsigned long long)(i + 1) << 32) | 6ULL), 8);
+        ol_set(p + 240 + i * 24 + 8, (unsigned long long)(((unsigned long long)(i + 1) << 32) | glob_dat), 8);
         i = i + 1;
     }
     ol_hash_fill(p + 208, 1, OL_NSLOT + 1, p + 88, p + 32);
@@ -932,9 +980,11 @@ int ol_link(int n, const char **objs, unsigned char **exe, long *exen) {
         rc = ol_parse(&ob[k], objs[k]);
         if (rc) return ol_out(ob, n, rc);
         if (ob[k].plain != ob[0].plain) return ol_out(ob, n, ol_fail(2, "mixed-plain-objects", 0, 0, objs[k], 0, 0));
+        if (ob[k].mach != ob[0].mach) return ol_out(ob, n, ol_fail(2, "mixed-machine-objects", 0, 0, objs[k], ob[k].mach, 1));
         tot = tot + ob[k].nsym;
         k = k + 1;
     }
+    ol_mach = ob[0].mach;
     ol_tcap = 64;
     while (ol_tcap < tot * 2 + 16) ol_tcap = ol_tcap * 2;
     ol_tab = (ol_glob *)ol_zalloc(ol_tcap * (long)sizeof(ol_glob));
@@ -956,8 +1006,8 @@ int ol_link(int n, const char **objs, unsigned char **exe, long *exen) {
         k = k + 1;
     }
     initva = ol_align(tend, 16);
-    tend = initva + nin * 5 + 1;
-    if (ol_nhost) {
+    tend = initva + ((ol_mach == 183) ? (nin * 4 + 4) : (nin * 5 + 1));
+    if (ol_nhost && ol_mach == 62) {
         const char *miss = ol_hostprobe();
         if (miss) return ol_out(ob, n, ol_fail(2, "host-slot-image-is-glibc-only-missing", 0, 0, miss, 0, 0));
     }
@@ -990,13 +1040,20 @@ int ol_link(int n, const char **objs, unsigned char **exe, long *exen) {
     k = 0;
     while (k < n) {
         if (ob[k].hasinit) {
-            img[at - OL_BASE] = 0xe8;
-            ol_set(img + (at - OL_BASE) + 1, (unsigned long long)(ol_defva(&ob[k], ob[k].initsym) - (at + 5)), 4);
-            at = at + 5;
+            if (ol_mach == 183) {
+                long disp = (ol_defva(&ob[k], ob[k].initsym) - at) >> 2;
+                ol_set(img + (at - OL_BASE), 0x94000000ULL | (unsigned long long)(disp & 0x03ffffffL), 4);
+                at = at + 4;
+            } else {
+                img[at - OL_BASE] = 0xe8;
+                ol_set(img + (at - OL_BASE) + 1, (unsigned long long)(ol_defva(&ob[k], ob[k].initsym) - (at + 5)), 4);
+                at = at + 5;
+            }
         }
         k = k + 1;
     }
-    img[at - OL_BASE] = 0xc3;
+    if (ol_mach == 183) ol_set(img + (at - OL_BASE), 0xd65f03c0ULL, 4);
+    else img[at - OL_BASE] = 0xc3;
     rc = ol_relocs(ob, n, objs, 1, &ngot, img, gotva, initva);
     if (rc) {
         mm_free(img);
@@ -1012,15 +1069,16 @@ int ol_link(int n, const char **objs, unsigned char **exe, long *exen) {
     img[5] = 1;
     img[6] = 1;
     ol_set(img + 16, 2, 2);
-    ol_set(img + 18, 62, 2);
+    ol_set(img + 18, (unsigned long long)ol_mach, 2);
     ol_set(img + 20, 1, 4);
     ol_set(img + 24, (unsigned long long)entry, 8);
     ol_set(img + 32, 64, 8);
     ol_set(img + 52, 64, 2);
     ol_set(img + 54, 56, 2);
     if (ol_nhost) {
+        long ilen = (ol_mach == 183) ? 27 : 28;
         ol_set(img + 56, 5, 2);
-        ol_phdr(img + 64, 3, 4, rova + 0 - OL_BASE, rova, 28, 28, 1);
+        ol_phdr(img + 64, 3, 4, rova + 0 - OL_BASE, rova, ilen, ilen, 1);
         ol_phdr(img + 120, 1, 5, 0, OL_BASE, tend - OL_BASE, tend - OL_BASE, OL_PAGE);
         ol_phdr(img + 176, 1, 6, dva - OL_BASE, dva, dend - dva, bend - dva, OL_PAGE);
         ol_phdr(img + 232, 2, 6, dva - OL_BASE, dva, OL_DYNSZ, OL_DYNSZ, 8);

@@ -20,6 +20,7 @@ struct addrinfo { int ai_flags; int ai_family; int ai_socktype; int ai_protocol;
 #else
 struct addrinfo { int ai_flags; int ai_family; int ai_socktype; int ai_protocol; socklen_t ai_addrlen; struct sockaddr *ai_addr; char *ai_canonname; struct addrinfo *ai_next; };
 #define EAI_NONAME (-2)
+#define EAI_FAIL (-4)
 #define EAI_FAMILY (-6)
 #define EAI_MEMORY (-10)
 #define EAI_SERVICE (-8)
@@ -27,13 +28,37 @@ struct addrinfo { int ai_flags; int ai_family; int ai_socktype; int ai_protocol;
 #define AI_NUMERICHOST 4
 #endif
 #ifndef _WIN32
-/* 0.0.25 N1: on Linux and macOS these are prototypes with no body, so both routes forward them to
- * the system C library (src/fwdstub.c): real DNS -- A/AAAA, search domains, mDNS -- with the
- * system's struct addrinfo, which the per-OS layout above matches.  Windows keeps the bundled
- * numeric/localhost//etc/hosts resolver below (the product refuses forwarding there, prd 3.12). */
-int getaddrinfo(const char *__u_node, const char *__u_service, const struct addrinfo *__u_hints, struct addrinfo **__u_res);
-void freeaddrinfo(struct addrinfo *__u_ai);
-const char *gai_strerror(int __u_e);
+#include <dlfcn.h>
+static __u_word __u_posix_netdb_sym(const char *__u_name) {
+    static void *__u_netdb_lib;
+    if (!__u_netdb_lib) {
+#ifdef __APPLE__
+        __u_netdb_lib = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW);
+#else
+        __u_netdb_lib = dlopen((const char *)0, RTLD_NOW);
+        if (!__u_netdb_lib) __u_netdb_lib = dlopen("libc.so.6", RTLD_NOW);
+#endif
+    }
+    return __u_netdb_lib ? (__u_word)dlsym(__u_netdb_lib, __u_name) : 0;
+}
+static __u_word __u_posix_freeaddrinfo;
+static int getaddrinfo(const char *__u_node, const char *__u_service, const struct addrinfo *__u_hints, struct addrinfo **__u_res) {
+    static __u_word __u_getaddrinfo;
+    __u_word __u_args[10] = {0};
+    if (!__u_getaddrinfo) __u_getaddrinfo = __u_posix_netdb_sym("getaddrinfo");
+    if (!__u_posix_freeaddrinfo) __u_posix_freeaddrinfo = __u_posix_netdb_sym("freeaddrinfo");
+    if (!__u_getaddrinfo || !__u_posix_freeaddrinfo) return EAI_FAIL;
+    __u_args[0] = (__u_word)__u_node; __u_args[1] = (__u_word)__u_service;
+    __u_args[2] = (__u_word)__u_hints; __u_args[3] = (__u_word)__u_res;
+    return (int)__hostcall(__u_getaddrinfo, __u_args);
+}
+static void freeaddrinfo(struct addrinfo *__u_ai) {
+    __u_word __u_args[10] = {0};
+    if (!__u_posix_freeaddrinfo) __u_posix_freeaddrinfo = __u_posix_netdb_sym("freeaddrinfo");
+    if (!__u_posix_freeaddrinfo) __exit(134);
+    __u_args[0] = (__u_word)__u_ai;
+    (void)__hostcall(__u_posix_freeaddrinfo, __u_args);
+}
 #else
 /* 0.0.33 W2: Windows forwards too -- getaddrinfo/freeaddrinfo are ws2_32.dll exports (the written
  * image resolves ucrtbase/kernel32/ws2_32 through GetProcAddress, src/main.c:309), so names go to the
@@ -64,11 +89,20 @@ static int _unisa_wsa_init(void) {
 }
 #endif
 #define getaddrinfo(__u_n, __u_s, __u_h, __u_r) (_unisa_wsa_init() + getaddrinfo(__u_n, __u_s, __u_h, __u_r))
-#if !__UNISA_FTRIM_LIBC || __UN_gai_strerror
+#endif
+#if !defined(_WIN32) || !__UNISA_FTRIM_LIBC || __UN_gai_strerror
 static const char *gai_strerror(int __u_e) {
+#ifndef _WIN32
+    static __u_word __u_gai_strerror;
+    __u_word __u_args[10] = {0};
+    if (!__u_gai_strerror) __u_gai_strerror = __u_posix_netdb_sym("gai_strerror");
+    if (!__u_gai_strerror) return "gai_strerror unavailable";
+    __u_args[0] = (__u_word)__u_e;
+    return (const char *)__hostcall(__u_gai_strerror, __u_args);
+#else
     return __u_e == EAI_NONAME ? "No such host is known" : __u_e == EAI_SERVICE ? "The specified class was not found"
          : __u_e == EAI_FAMILY ? "Address family not supported" : __u_e == EAI_MEMORY ? "Not enough memory" : "getaddrinfo failed";
-}
 #endif
+}
 #endif
 #endif

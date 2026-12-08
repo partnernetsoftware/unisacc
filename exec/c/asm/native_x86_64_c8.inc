@@ -3858,7 +3858,7 @@ Nk8_4550g:
  movl $4550,%r15d
  jmp natk_gen
 
-/* model ns=2567 nq=1466 nrg=470 start=2564: 257 states translated */
+/* model ns=2565 nq=1462 nrg=470 start=2562: 257 states translated */
 .p2align 2
 .globl Nk9_tab
 Nk9_tab:
@@ -3885,7 +3885,7 @@ Nk9_tab:
  .long Nk9_i160-Nk9_tab,Nk9_i161-Nk9_tab,Nk9_i162-Nk9_tab,Nk9_i163-Nk9_tab,Nk9_i164-Nk9_tab,Nk9_i165-Nk9_tab,Nk9_i166-Nk9_tab,Nk9_i167-Nk9_tab
  .long Nk9_i168-Nk9_tab,Nk9_i169-Nk9_tab,Nk9_i170-Nk9_tab,0,Nk9_i172-Nk9_tab,Nk9_i173-Nk9_tab,Nk9_i174-Nk9_tab,0
  .long Nk9_i176-Nk9_tab,Nk9_i177-Nk9_tab,0,0,0,0,Nk9_i182-Nk9_tab,Nk9_i183-Nk9_tab
- .long Nk9_i184-Nk9_tab,Nk9_i185-Nk9_tab,Nk9_i186-Nk9_tab,Nk9_i187-Nk9_tab,0,0,0,Nk9_i191-Nk9_tab
+ .long Nk9_i184-Nk9_tab,Nk9_i185-Nk9_tab,0,0,0,0,0,Nk9_i191-Nk9_tab
  .long Nk9_i192-Nk9_tab,Nk9_i193-Nk9_tab,0,Nk9_i195-Nk9_tab,Nk9_i196-Nk9_tab,0,0,0
  .long 0,0,0,0,0,0,Nk9_i206-Nk9_tab,Nk9_i207-Nk9_tab
  .long 0,0,0,0,0,Nk9_i213-Nk9_tab,0,Nk9_i215-Nk9_tab
@@ -3924,7 +3924,7 @@ Nk9_tab:
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
- .long 0,Nk9_i497-Nk9_tab,0,0,0,0,0,0
+ .long 0,Nk9_i497-Nk9_tab,Nk9_i498-Nk9_tab,Nk9_i499-Nk9_tab,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
@@ -4182,7 +4182,7 @@ Nk9_tab:
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,0,Nk9_i2565-Nk9_tab,0
+ .long 0,0,0,Nk9_i2563-Nk9_tab,0
 Nk9_i62:
  jmp Nk9_62
 Nk9_i63:
@@ -4231,10 +4231,6 @@ Nk9_i184:
  jmp Nk9_184
 Nk9_i185:
  jmp Nk9_185
-Nk9_i186:
- jmp Nk9_186
-Nk9_i187:
- jmp Nk9_187
 Nk9_i191:
  jmp Nk9_191
 Nk9_i192:
@@ -4439,6 +4435,10 @@ Nk9_i458:
  jmp Nk9_458
 Nk9_i497:
  jmp Nk9_497
+Nk9_i498:
+ jmp Nk9_498
+Nk9_i499:
+ jmp Nk9_499
 Nk9_i731:
  jmp Nk9_731
 Nk9_i1039:
@@ -4695,27 +4695,27 @@ Nk9_i2508:
  jmp Nk9_2508
 Nk9_i2509:
  jmp Nk9_2509
-Nk9_i2565:
- jmp Nk9_2565
+Nk9_i2563:
+ jmp Nk9_2563
 .p2align 2
 Nk9_slist:
  .long 257
  .long 62,63,64,89,160,161,162,163
  .long 164,165,166,167,168,169,170,172
  .long 173,174,176,177,182,183,184,185
- .long 186,187,191,192,193,195,196,206
- .long 207,213,215,216,217,218,219,220
- .long 225,226,227,228,229,230,235,236
- .long 237,238,239,240,242,243,248,249
- .long 250,251,252,253,254,255,256,257
- .long 260,261,264,265,266,267,268,269
- .long 270,271,272,273,274,275,276,277
- .long 278,289,290,292,293,294,295,296
- .long 297,298,299,300,301,305,307,308
- .long 309,310,311,317,318,354,355,357
- .long 365,366,369,370,371,372,373,394
- .long 395,396,397,411,412,429,430,431
- .long 432,434,435,439,440,457,458,497
+ .long 191,192,193,195,196,206,207,213
+ .long 215,216,217,218,219,220,225,226
+ .long 227,228,229,230,235,236,237,238
+ .long 239,240,242,243,248,249,250,251
+ .long 252,253,254,255,256,257,260,261
+ .long 264,265,266,267,268,269,270,271
+ .long 272,273,274,275,276,277,278,289
+ .long 290,292,293,294,295,296,297,298
+ .long 299,300,301,305,307,308,309,310
+ .long 311,317,318,354,355,357,365,366
+ .long 369,370,371,372,373,394,395,396
+ .long 397,411,412,429,430,431,432,434
+ .long 435,439,440,457,458,497,498,499
  .long 731,1039,1041,1790,1793,1794,1795,1797
  .long 1798,1799,1800,1801,1802,1803,1804,1805
  .long 1806,1816,1820,1821,1822,1823,1828,1829
@@ -4732,46 +4732,46 @@ Nk9_slist:
  .long 2425,2426,2427,2428,2429,2430,2431,2432
  .long 2433,2434,2435,2436,2437,2438,2439,2440
  .long 2442,2443,2449,2450,2451,2507,2508,2509
- .long 2565
+ .long 2563
 Nk9_qlist:
- .long 173
+ .long 172
  .long 2,21,22,83,84,85,86,87
- .long 88,89,91,92,94,97,98,99
- .long 100,103,104,107,108,109,110,111
- .long 112,115,117,118,119,123,124,125
- .long 129,130,131,132,134,137,138,139
- .long 140,141,142,143,144,147,148,149
- .long 150,151,152,153,154,159,162,164
- .long 165,166,167,168,169,172,174,192
- .long 197,200,201,202,214,230,231,232
- .long 261,364,365,366,474,476,669,886
- .long 887,889,890,891,892,899,902,906
- .long 910,912,915,928,929,930,931,932
- .long 933,934,935,936,937,938,939,940
- .long 941,942,943,944,945,946,947,948
- .long 949,950,951,952,953,954,955,956
- .long 957,958,959,966,1226,1245,1248,1253
- .long 1279,1281,1282,1283,1285,1286,1287,1288
- .long 1289,1291,1292,1293,1294,1295,1296,1297
- .long 1299,1301,1303,1305,1307,1309,1311,1313
- .long 1314,1315,1316,1317,1318,1319,1320,1321
- .long 1322,1323,1324,1325,1326,1327,1328,1329
- .long 1334,1335,1376,1377,1445
+ .long 88,89,91,92,94,97,98,103
+ .long 104,107,108,109,110,111,112,115
+ .long 117,118,119,123,124,125,129,130
+ .long 131,132,134,137,138,139,140,141
+ .long 142,143,144,147,148,149,150,151
+ .long 152,153,154,159,162,164,165,166
+ .long 167,168,169,172,174,192,197,200
+ .long 201,202,214,230,231,232,261,262
+ .long 364,365,366,474,476,669,886,887
+ .long 889,890,891,892,899,902,906,910
+ .long 912,915,928,929,930,931,932,933
+ .long 934,935,936,937,938,939,940,941
+ .long 942,943,944,945,946,947,948,949
+ .long 950,951,952,953,954,955,956,957
+ .long 958,959,966,1226,1245,1248,1253,1279
+ .long 1281,1282,1283,1285,1286,1287,1288,1289
+ .long 1291,1292,1293,1294,1295,1296,1297,1299
+ .long 1301,1303,1305,1307,1309,1311,1313,1314
+ .long 1315,1316,1317,1318,1319,1320,1321,1322
+ .long 1323,1324,1325,1326,1327,1328,1329,1334
+ .long 1335,1376,1377,1442
 .globl natk_d9
 natk_d9:
- cmpl $2567,0(%rbx)
+ cmpl $2565,0(%rbx)
  jne Nk9_no
- cmpl $1466,4(%rbx)
+ cmpl $1462,4(%rbx)
  jne Nk9_no
  cmpl $470,8(%rbx)
  jne Nk9_no
- cmpl $2564,12(%rbx)
+ cmpl $2562,12(%rbx)
  jne Nk9_no
  leaq Nk9_tab(%rip),%rsi
  leaq Nk9_slist(%rip),%rdi
  leaq Nk9_qlist(%rip),%rdx
- movabsq $2186975796930164240,%r10
- movabsq $-4119965814112668770,%r11
+ movabsq $1697258973441227994,%r10
+ movabsq $465996612156786572,%r11
  jmp natk_check
 Nk9_no:
  xorl %eax,%eax
@@ -6339,22 +6339,22 @@ Nk9_2355e0:
 Nk9_2355g:
  movl $2355,%r15d
  jmp natk_gen
-.globl Nk9_2565
-Nk9_2565:
+.globl Nk9_2563
+Nk9_2563:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl 160(%r12),%eax
  testl %eax,%eax
- je Nk9_2565g
+ je Nk9_2563g
  decl %eax
  movq 152(%r12),%rcx
  movl (%rcx,%rax,4),%edx
- cmpl $2566,%edx
- ja Nk9_2565g
+ cmpl $2564,%edx
+ ja Nk9_2563g
  movl %edx,%eax
  shrq $3,%rax
- leaq Nk9_2565v(%rip),%rcx
+ leaq Nk9_2563v(%rip),%rcx
  movzbl (%rcx,%rax),%eax
  movl %edx,%ecx
  shlq $61,%rcx
@@ -6362,24 +6362,24 @@ Nk9_2565:
  shrq %cl,%rax
  shlq $63,%rax
  testq %rax,%rax
- je Nk9_2565n
+ je Nk9_2563n
  call natk_pop
  leaq Nk9_tab(%rip),%rax
  movl (%rax,%rdx,4),%ecx
  testl %ecx,%ecx
- je Nk9_2565u
+ je Nk9_2563u
  addq %rcx,%rax
  jmp *%rax
-Nk9_2565u:
+Nk9_2563u:
  movl %edx,%r15d
  jmp natk_toint
-Nk9_2565n:
-Nk9_2565e0:
- jmp Nk9_2565g
-Nk9_2565g:
- movl $2565,%r15d
+Nk9_2563n:
+Nk9_2563e0:
+ jmp Nk9_2563g
+Nk9_2563g:
+ movl $2563,%r15d
  jmp natk_gen
-Nk9_2565v:
+Nk9_2563v:
  .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
  .byte 0,0,0,0,24,32,32,104,1,0,0,0,0,16,0,0
  .byte 0,0,0,0,0,0,16,0,0,0,0,0,0,0,4,0
@@ -6399,8 +6399,8 @@ Nk9_2565v:
  .byte 255,255,255,255,255,255,255,255,255,63,0,0,32,0,16,128
  .byte 18,16,251,1,0,0,0,0,12,0,0,0,0,0,0,0
  .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
- .byte 0,32,0,16,0,30,8,41,0,128,34,0,64,35,254,255
- .byte 15
+ .byte 0,32,0,16,0,30,8,41,0,128,34,0,160,17,255,255
+ .byte 3
 .p2align 2
 .globl Nk9_2365
 Nk9_2365:
@@ -6905,13 +6905,13 @@ Nk9_167:
  cmova %rax,%rdx
  cmpl $1,%edx
  jg Nk9_167t1
- jmp Nk9_2565
+ jmp Nk9_2563
 Nk9_167t1:
  cmpl $2,%edx
  jg Nk9_167e0
  jmp Nk9_168
 Nk9_167e0:
- jmp Nk9_2565
+ jmp Nk9_2563
 Nk9_167e1:
  jmp Nk9_168
 Nk9_167g:
@@ -7462,6 +7462,18 @@ Nk9_297e1:
 Nk9_297g:
  movl $297,%r15d
  jmp natk_gen
+.globl Nk9_2361
+Nk9_2361:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk9_2361e0:
+ movq $5,3320(%r15)
+ incq %rbx
+ jmp Nk9_2442
+Nk9_2361g:
+ movl $2361,%r15d
+ jmp natk_gen
 .globl Nk9_2219
 Nk9_2219:
  cmpq %r13,%r14
@@ -7585,17 +7597,17 @@ Nk9_251e1:
 Nk9_251g:
  movl $251,%r15d
  jmp natk_gen
-.globl Nk9_2361
-Nk9_2361:
+.globl Nk9_2407
+Nk9_2407:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk9_2361e0:
- movq $5,3320(%r15)
+Nk9_2407e0:
+ movq $4,3328(%r15)
  incq %rbx
- jmp Nk9_2442
-Nk9_2361g:
- movl $2361,%r15d
+ jmp Nk9_2443
+Nk9_2407g:
+ movl $2407,%r15d
  jmp natk_gen
 .globl Nk9_62
 Nk9_62:
@@ -7783,18 +7795,6 @@ Nk9_218e2:
 Nk9_218g:
  movl $218,%r15d
  jmp natk_gen
-.globl Nk9_2407
-Nk9_2407:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk9_2407e0:
- movq $4,3328(%r15)
- incq %rbx
- jmp Nk9_2443
-Nk9_2407g:
- movl $2407,%r15d
- jmp natk_gen
 .globl Nk9_256
 Nk9_256:
  cmpq %r13,%r14
@@ -7837,17 +7837,6 @@ Nk9_257e0:
 Nk9_257g:
  movl $257,%r15d
  jmp natk_gen
-.globl Nk9_2220
-Nk9_2220:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk9_2220e0:
- incq %rbx
- jmp Nk9_2219
-Nk9_2220g:
- movl $2220,%r15d
- jmp natk_gen
 .globl Nk9_2346
 Nk9_2346:
  cmpq %r13,%r14
@@ -7859,6 +7848,17 @@ Nk9_2346e0:
  jmp Nk9_2442
 Nk9_2346g:
  movl $2346,%r15d
+ jmp natk_gen
+.globl Nk9_2220
+Nk9_2220:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk9_2220e0:
+ incq %rbx
+ jmp Nk9_2219
+Nk9_2220g:
+ movl $2220,%r15d
  jmp natk_gen
 .globl Nk9_2301
 Nk9_2301:
@@ -8042,7 +8042,7 @@ Nk9_1840:
 Nk9_1840e0:
  jmp Nk9_1841
 Nk9_1840e1:
- jmp Nk9_2565
+ jmp Nk9_2563
 Nk9_1840g:
  movl $1840,%r15d
  jmp natk_gen
@@ -8113,7 +8113,7 @@ Nk9_1842e2:
  movl $1853,%r15d
  jmp natk_toint
 Nk9_1842e3:
- movl $2538,%r15d
+ movl $2537,%r15d
  jmp natk_toint
 Nk9_1842e4:
  movl $1433,%r15d
@@ -8186,18 +8186,6 @@ Nk9_228e0:
 Nk9_228g:
  movl $228,%r15d
  jmp natk_gen
-.globl Nk9_2413
-Nk9_2413:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk9_2413e0:
- movq $6,3328(%r15)
- incq %rbx
- jmp Nk9_2443
-Nk9_2413g:
- movl $2413,%r15d
- jmp natk_gen
 .globl Nk9_229
 Nk9_229:
  cmpq %r13,%r14
@@ -8239,6 +8227,18 @@ Nk9_230e0:
  jmp Nk9_252
 Nk9_230g:
  movl $230,%r15d
+ jmp natk_gen
+.globl Nk9_2413
+Nk9_2413:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk9_2413e0:
+ movq $6,3328(%r15)
+ incq %rbx
+ jmp Nk9_2443
+Nk9_2413g:
+ movl $2413,%r15d
  jmp natk_gen
 .globl Nk9_355
 Nk9_355:
@@ -8875,6 +8875,18 @@ Nk9_2404e0:
 Nk9_2404g:
  movl $2404,%r15d
  jmp natk_gen
+.globl Nk9_2410
+Nk9_2410:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk9_2410e0:
+ movq $5,3328(%r15)
+ incq %rbx
+ jmp Nk9_2443
+Nk9_2410g:
+ movl $2410,%r15d
+ jmp natk_gen
 .globl Nk9_161
 Nk9_161:
  cmpq %r13,%r14
@@ -8906,21 +8918,47 @@ Nk9_161e0:
  movq %rax,320(%r15)
  movl 320(%r15),%esi
  call natk_out
- jmp Nk9_2565
+ jmp Nk9_2563
 Nk9_161g:
  movl $161,%r15d
  jmp natk_gen
-.globl Nk9_2410
-Nk9_2410:
+.globl Nk9_160
+Nk9_160:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk9_2410e0:
- movq $5,3328(%r15)
- incq %rbx
- jmp Nk9_2443
-Nk9_2410g:
- movl $2410,%r15d
+Nk9_160e0:
+ movl 328(%r15),%eax
+ shll $3,%eax
+ cltq
+ movq %rax,320(%r15)
+ orl $64,%eax
+ cltq
+ movq %rax,320(%r15)
+ movl 344(%r15),%eax
+ sarl $3,%eax
+ cltq
+ movq %rax,336(%r15)
+ shll $2,%eax
+ cltq
+ movq %rax,336(%r15)
+ movl 320(%r15),%eax
+ orl 336(%r15),%eax
+ cltq
+ movq %rax,320(%r15)
+ movl 352(%r15),%eax
+ sarl $3,%eax
+ cltq
+ movq %rax,336(%r15)
+ movl 320(%r15),%eax
+ orl 336(%r15),%eax
+ cltq
+ movq %rax,320(%r15)
+ movl 320(%r15),%esi
+ call natk_out
+ jmp Nk9_2563
+Nk9_160g:
+ movl $160,%r15d
  jmp natk_gen
 .globl Nk9_249
 Nk9_249:
@@ -8957,85 +8995,6 @@ Nk9_249e1:
  jmp Nk9_235
 Nk9_249g:
  movl $249,%r15d
- jmp natk_gen
-.globl Nk9_160
-Nk9_160:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk9_160e0:
- movl 328(%r15),%eax
- shll $3,%eax
- cltq
- movq %rax,320(%r15)
- orl $64,%eax
- cltq
- movq %rax,320(%r15)
- movl 344(%r15),%eax
- sarl $3,%eax
- cltq
- movq %rax,336(%r15)
- shll $2,%eax
- cltq
- movq %rax,336(%r15)
- movl 320(%r15),%eax
- orl 336(%r15),%eax
- cltq
- movq %rax,320(%r15)
- movl 352(%r15),%eax
- sarl $3,%eax
- cltq
- movq %rax,336(%r15)
- movl 320(%r15),%eax
- orl 336(%r15),%eax
- cltq
- movq %rax,320(%r15)
- movl 320(%r15),%esi
- call natk_out
- jmp Nk9_2565
-Nk9_160g:
- movl $160,%r15d
- jmp natk_gen
-.globl Nk9_1039
-Nk9_1039:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movl $256,%edx
- cmpq 24(%rbp),%rbx
- jge Nk9_1039k
- movq 0(%rbp),%rax
- movzbl (%rax,%rbx),%edx
-Nk9_1039k:
- cmpl $31,%edx
- jg Nk9_1039t1
- cmpl $9,%edx
- jg Nk9_1039t2
- jmp Nk9_1039e0
-Nk9_1039t2:
- cmpl $10,%edx
- jg Nk9_1039e0
- jmp Nk9_1039e1
-Nk9_1039t1:
- cmpl $32,%edx
- jg Nk9_1039t4
- jmp Nk9_1039e2
-Nk9_1039t4:
- cmpl $255,%edx
- jg Nk9_1039e1
-Nk9_1039e0:
- incq %rbx
- jmp Nk9_1039
-Nk9_1039e1:
- movl $1485,%r15d
- jmp natk_toint
-Nk9_1039e2:
- movq %rbx,1584(%r15)
- incq %rbx
- movl $1040,%r15d
- jmp natk_toint
-Nk9_1039g:
- movl $1039,%r15d
  jmp natk_gen
 .globl Nk9_253
 Nk9_253:
@@ -9146,6 +9105,47 @@ Nk9_265e1:
  jmp Nk9_266
 Nk9_265g:
  movl $265,%r15d
+ jmp natk_gen
+.globl Nk9_1039
+Nk9_1039:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk9_1039k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk9_1039k:
+ cmpl $31,%edx
+ jg Nk9_1039t1
+ cmpl $9,%edx
+ jg Nk9_1039t2
+ jmp Nk9_1039e0
+Nk9_1039t2:
+ cmpl $10,%edx
+ jg Nk9_1039e0
+ jmp Nk9_1039e1
+Nk9_1039t1:
+ cmpl $32,%edx
+ jg Nk9_1039t4
+ jmp Nk9_1039e2
+Nk9_1039t4:
+ cmpl $255,%edx
+ jg Nk9_1039e1
+Nk9_1039e0:
+ incq %rbx
+ jmp Nk9_1039
+Nk9_1039e1:
+ movl $1485,%r15d
+ jmp natk_toint
+Nk9_1039e2:
+ movq %rbx,1584(%r15)
+ incq %rbx
+ movl $1040,%r15d
+ jmp natk_toint
+Nk9_1039g:
+ movl $1039,%r15d
  jmp natk_gen
 .globl Nk9_2437
 Nk9_2437:
@@ -9282,7 +9282,7 @@ Nk9_240e0:
  addq $84000000,%rsi
  movq 992(%r15),%rdx
  call natk_mset
- jmp Nk9_2565
+ jmp Nk9_2563
 Nk9_240g:
  movl $240,%r15d
  jmp natk_gen
@@ -9394,21 +9394,9 @@ Nk9_164:
  jge Nk_to
  incq %r14
 Nk9_164e0:
- jmp Nk9_2565
+ jmp Nk9_2563
 Nk9_164g:
  movl $164,%r15d
- jmp natk_gen
-.globl Nk9_2419
-Nk9_2419:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk9_2419e0:
- movq $8,3328(%r15)
- incq %rbx
- jmp Nk9_2443
-Nk9_2419g:
- movl $2419,%r15d
  jmp natk_gen
 .globl Nk9_1801
 Nk9_1801:
@@ -9451,6 +9439,18 @@ Nk9_1802e1:
  jmp Nk9_1816
 Nk9_1802g:
  movl $1802,%r15d
+ jmp natk_gen
+.globl Nk9_2419
+Nk9_2419:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk9_2419e0:
+ movq $8,3328(%r15)
+ incq %rbx
+ jmp Nk9_2443
+Nk9_2419g:
+ movl $2419,%r15d
  jmp natk_gen
 .globl Nk9_250
 Nk9_250:
@@ -10025,7 +10025,7 @@ Nk9_193:
  cmova %rax,%rdx
  cmpl $0,%edx
  jg Nk9_193t1
- jmp Nk9_2565
+ jmp Nk9_2563
 Nk9_193t1:
  cmpl $1,%edx
  jg Nk9_193e0
@@ -10033,7 +10033,7 @@ Nk9_193e1:
  movl $194,%r15d
  jmp natk_toint
 Nk9_193e0:
- jmp Nk9_2565
+ jmp Nk9_2563
 Nk9_193g:
  movl $193,%r15d
  jmp natk_gen
@@ -10352,9 +10352,94 @@ Nk9_1836e0:
  addq $81000000,%rsi
  call natk_mget
  movq %rax,2504(%r15)
- jmp Nk9_2565
+ jmp Nk9_2563
 Nk9_1836g:
  movl $1836,%r15d
+ jmp natk_gen
+.globl Nk9_64
+Nk9_64:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk9_64k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk9_64k:
+ cmpl $101,%edx
+ jg Nk9_64t1
+ cmpl $100,%edx
+ jg Nk9_64e1
+ jmp Nk9_63
+Nk9_64t1:
+ cmpl $116,%edx
+ jg Nk9_64t3
+ jmp Nk9_63
+Nk9_64t3:
+ cmpl $117,%edx
+ jg Nk9_64e0
+Nk9_64e2:
+ incq %rbx
+ movl $68,%r15d
+ jmp natk_toint
+Nk9_64e0:
+ jmp Nk9_63
+Nk9_64e1:
+ incq %rbx
+ movl $65,%r15d
+ jmp natk_toint
+Nk9_64g:
+ movl $64,%r15d
+ jmp natk_gen
+.globl Nk9_196
+Nk9_196:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk9_196k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk9_196k:
+ cmpl $101,%edx
+ jg Nk9_196t1
+ cmpl $100,%edx
+ jg Nk9_196e1
+ jmp Nk9_206
+Nk9_196t1:
+ cmpl $116,%edx
+ jg Nk9_196t3
+ jmp Nk9_206
+Nk9_196t3:
+ cmpl $117,%edx
+ jg Nk9_196e0
+Nk9_196e2:
+ incq %rbx
+ movl $197,%r15d
+ jmp natk_toint
+Nk9_196e0:
+ jmp Nk9_206
+Nk9_196e1:
+ incq %rbx
+ movl $202,%r15d
+ jmp natk_toint
+Nk9_196g:
+ movl $196,%r15d
+ jmp natk_gen
+.globl Nk9_206
+Nk9_206:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk9_206e0:
+ movq 1000(%r15),%rbx
+ movq %rbx,1008(%r15)
+ movq $0,1016(%r15)
+ jmp Nk9_207
+Nk9_206g:
+ movl $206,%r15d
  jmp natk_gen
 .globl Nk9_235
 Nk9_235:
@@ -10560,213 +10645,6 @@ Nk9_370e0:
  jmp Nk9_731
 Nk9_370g:
  movl $370,%r15d
- jmp natk_gen
-.globl Nk9_64
-Nk9_64:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movl $256,%edx
- cmpq 24(%rbp),%rbx
- jge Nk9_64k
- movq 0(%rbp),%rax
- movzbl (%rax,%rbx),%edx
-Nk9_64k:
- cmpl $101,%edx
- jg Nk9_64t1
- cmpl $100,%edx
- jg Nk9_64e1
- jmp Nk9_63
-Nk9_64t1:
- cmpl $116,%edx
- jg Nk9_64t3
- jmp Nk9_63
-Nk9_64t3:
- cmpl $117,%edx
- jg Nk9_64e0
-Nk9_64e2:
- incq %rbx
- movl $68,%r15d
- jmp natk_toint
-Nk9_64e0:
- jmp Nk9_63
-Nk9_64e1:
- incq %rbx
- movl $65,%r15d
- jmp natk_toint
-Nk9_64g:
- movl $64,%r15d
- jmp natk_gen
-.globl Nk9_196
-Nk9_196:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movl $256,%edx
- cmpq 24(%rbp),%rbx
- jge Nk9_196k
- movq 0(%rbp),%rax
- movzbl (%rax,%rbx),%edx
-Nk9_196k:
- cmpl $101,%edx
- jg Nk9_196t1
- cmpl $100,%edx
- jg Nk9_196e1
- jmp Nk9_206
-Nk9_196t1:
- cmpl $116,%edx
- jg Nk9_196t3
- jmp Nk9_206
-Nk9_196t3:
- cmpl $117,%edx
- jg Nk9_196e0
-Nk9_196e2:
- incq %rbx
- movl $197,%r15d
- jmp natk_toint
-Nk9_196e0:
- jmp Nk9_206
-Nk9_196e1:
- incq %rbx
- movl $202,%r15d
- jmp natk_toint
-Nk9_196g:
- movl $196,%r15d
- jmp natk_gen
-.globl Nk9_206
-Nk9_206:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk9_206e0:
- movq 1000(%r15),%rbx
- movq %rbx,1008(%r15)
- movq $0,1016(%r15)
- jmp Nk9_207
-Nk9_206g:
- movl $206,%r15d
- jmp natk_gen
-.globl Nk9_182
-Nk9_182:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk9_182e0:
- movq $-128,496(%r15)
- movq 504(%r15),%rcx
- movq 496(%r15),%rdx
- xorl %eax,%eax
- xorl %edi,%edi
- cmpq %rdx,%rcx
- setge %al
- setg %dil
- addq %rdi,%rax
- movq %rax,56(%r12)
- jmp Nk9_183
-Nk9_182g:
- movl $182,%r15d
- jmp natk_gen
-.globl Nk9_183
-Nk9_183:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $0,%edx
- jg Nk9_183e1
-Nk9_183e0:
- movl $188,%r15d
- jmp natk_toint
-Nk9_183e1:
- jmp Nk9_184
-Nk9_183g:
- movl $183,%r15d
- jmp natk_gen
-.globl Nk9_213
-Nk9_213:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movl $256,%edx
- cmpq 24(%rbp),%rbx
- jge Nk9_213k
- movq 0(%rbp),%rax
- movzbl (%rax,%rbx),%edx
-Nk9_213k:
- cmpl $32,%edx
- jg Nk9_213t1
- cmpl $10,%edx
- jg Nk9_213t2
- cmpl $9,%edx
- jg Nk9_213e1
- jmp Nk9_213e0
-Nk9_213t2:
- cmpl $31,%edx
- jg Nk9_213e1
- jmp Nk9_213e0
-Nk9_213t1:
- cmpl $44,%edx
- jg Nk9_213t5
- cmpl $43,%edx
- jg Nk9_213e1
- jmp Nk9_213e0
-Nk9_213t5:
- cmpl $255,%edx
- jg Nk9_213e1
-Nk9_213e0:
- incq %rbx
- jmp Nk9_213
-Nk9_213e1:
- movq %rbx,1040(%r15)
- movl $231,%r15d
- jmp natk_toint
-Nk9_213g:
- movl $213,%r15d
- jmp natk_gen
-.globl Nk9_394
-Nk9_394:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk9_394e0:
- movq 1392(%r15),%rcx
- movq $1,%rdx
- xorl %eax,%eax
- xorl %edi,%edi
- cmpq %rdx,%rcx
- setge %al
- setg %dil
- addq %rdi,%rax
- movq %rax,56(%r12)
- jmp Nk9_395
-Nk9_394g:
- movl $394,%r15d
- jmp natk_gen
-.globl Nk9_395
-Nk9_395:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $0,%edx
- jg Nk9_395t1
- jmp Nk9_2565
-Nk9_395t1:
- cmpl $1,%edx
- jg Nk9_395e0
-Nk9_395e1:
- movl $406,%r15d
- jmp natk_toint
-Nk9_395e0:
- jmp Nk9_2565
-Nk9_395g:
- movl $395,%r15d
  jmp natk_gen
 .globl Nk9_1867
 Nk9_1867:
@@ -11116,6 +10994,128 @@ Nk9_1880e0:
 Nk9_1880g:
  movl $1880,%r15d
  jmp natk_gen
+.globl Nk9_182
+Nk9_182:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk9_182e0:
+ movq $-128,496(%r15)
+ movq 504(%r15),%rcx
+ movq 496(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk9_183
+Nk9_182g:
+ movl $182,%r15d
+ jmp natk_gen
+.globl Nk9_183
+Nk9_183:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk9_183e1
+Nk9_183e0:
+ movl $188,%r15d
+ jmp natk_toint
+Nk9_183e1:
+ jmp Nk9_184
+Nk9_183g:
+ movl $183,%r15d
+ jmp natk_gen
+.globl Nk9_213
+Nk9_213:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk9_213k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk9_213k:
+ cmpl $32,%edx
+ jg Nk9_213t1
+ cmpl $10,%edx
+ jg Nk9_213t2
+ cmpl $9,%edx
+ jg Nk9_213e1
+ jmp Nk9_213e0
+Nk9_213t2:
+ cmpl $31,%edx
+ jg Nk9_213e1
+ jmp Nk9_213e0
+Nk9_213t1:
+ cmpl $44,%edx
+ jg Nk9_213t5
+ cmpl $43,%edx
+ jg Nk9_213e1
+ jmp Nk9_213e0
+Nk9_213t5:
+ cmpl $255,%edx
+ jg Nk9_213e1
+Nk9_213e0:
+ incq %rbx
+ jmp Nk9_213
+Nk9_213e1:
+ movq %rbx,1040(%r15)
+ movl $231,%r15d
+ jmp natk_toint
+Nk9_213g:
+ movl $213,%r15d
+ jmp natk_gen
+.globl Nk9_394
+Nk9_394:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk9_394e0:
+ movq 1392(%r15),%rcx
+ movq $1,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk9_395
+Nk9_394g:
+ movl $394,%r15d
+ jmp natk_gen
+.globl Nk9_395
+Nk9_395:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk9_395t1
+ jmp Nk9_2563
+Nk9_395t1:
+ cmpl $1,%edx
+ jg Nk9_395e0
+Nk9_395e1:
+ movl $406,%r15d
+ jmp natk_toint
+Nk9_395e0:
+ jmp Nk9_2563
+Nk9_395g:
+ movl $395,%r15d
+ jmp natk_gen
 .globl Nk9_266
 Nk9_266:
  cmpq %r13,%r14
@@ -11162,7 +11162,7 @@ Nk9_397:
  cmova %rax,%rdx
  cmpl $0,%edx
  jg Nk9_397t1
- jmp Nk9_2565
+ jmp Nk9_2563
 Nk9_397t1:
  cmpl $1,%edx
  jg Nk9_397e0
@@ -11170,7 +11170,7 @@ Nk9_397e1:
  movl $398,%r15d
  jmp natk_toint
 Nk9_397e0:
- jmp Nk9_2565
+ jmp Nk9_2563
 Nk9_397g:
  movl $397,%r15d
  jmp natk_gen
@@ -11290,7 +11290,7 @@ Nk9_185:
  cmova %rax,%rdx
  cmpl $1,%edx
  jg Nk9_185t1
- jmp Nk9_186
+ jmp Nk9_185e0
 Nk9_185t1:
  cmpl $2,%edx
  jg Nk9_185e0
@@ -11298,34 +11298,10 @@ Nk9_185e1:
  movl $188,%r15d
  jmp natk_toint
 Nk9_185e0:
- jmp Nk9_186
+ movl $186,%r15d
+ jmp natk_toint
 Nk9_185g:
  movl $185,%r15d
- jmp natk_gen
-.globl Nk9_186
-Nk9_186:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk9_186e0:
- movq $1,360(%r15)
- movl $187,%esi
- call natk_push
- jmp Nk9_191
-Nk9_186g:
- movl $186,%r15d
- jmp natk_gen
-.globl Nk9_187
-Nk9_187:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk9_187e0:
- movl 504(%r15),%esi
- call natk_out
- jmp Nk9_2565
-Nk9_187g:
- movl $187,%r15d
  jmp natk_gen
 .globl Nk9_497
 Nk9_497:
@@ -11338,6 +11314,38 @@ Nk9_497e0:
  jmp Nk9_396
 Nk9_497g:
  movl $497,%r15d
+ jmp natk_gen
+.globl Nk9_498
+Nk9_498:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk9_498e0:
+ jmp Nk9_499
+Nk9_498g:
+ movl $498,%r15d
+ jmp natk_gen
+.globl Nk9_499
+Nk9_499:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk9_499e0:
+ movq 1192(%r15),%rax
+ movq %rax,1424(%r15)
+ movq 1304(%r15),%rcx
+ movq 1320(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $500,%r15d
+ jmp natk_toint
+Nk9_499g:
+ movl $499,%r15d
  jmp natk_gen
 
 /* model ns=1404 nq=1045 nrg=159 start=692: 57 states translated */
