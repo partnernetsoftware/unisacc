@@ -22,9 +22,65 @@ static int has_tok(const char *s, long n, const char *tok) {
     return 0;
 }
 
-static int scan_buf(const char *buf, long n) {
-    int depth = 0, viol = 0;
-    long fn_start = -1;
+static int is_id_ch(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/* Extract the function name immediately preceding a top-level '{' at brace_pos. */
+static void extract_fn_name(const char *buf, long brace_pos, char out[64]) {
+    out[0] = 0;
+    long p = brace_pos - 1;
+    while (p >= 0 && (buf[p] == ' ' || buf[p] == '\t' || buf[p] == '\n' || buf[p] == '\r')) p--;
+    if (p < 0 || buf[p] != ')') return;
+    int par = 1;
+    p--;
+    while (p >= 0 && par > 0) {
+        if (buf[p] == ')') par++;
+        else if (buf[p] == '(') par--;
+        p--;
+    }
+    while (p >= 0 && (buf[p] == ' ' || buf[p] == '\t' || buf[p] == '\n' || buf[p] == '\r')) p--;
+    long end = p + 1;
+    while (p >= 0 && is_id_ch(buf[p])) p--;
+    long start = p + 1;
+    long len = end - start;
+    if (len > 0 && len < 64) tx_copy(out, 64, buf + start, len);
+}
+
+static int calls_fn(const char *fn, long flen, const char *name) {
+    char pat[72];
+    if (cx_fmt(pat, sizeof pat, "%s(", name)) return 0;
+    long m = (long)strlen(pat);
+    if (m <= 0 || m > flen) return 0;
+    for (long i = 0; i <= flen - m; i++) {
+        if (fn[i] == pat[0] && tx_same(fn + i, m, pat, m) && (i == 0 || !is_id_ch(fn[i - 1]))) return 1;
+    }
+    return 0;
+}
+
+typedef struct { char path[320]; int count; } Row;
+static Row g_cur[1024], g_base[1024];
+static int g_ncur, g_nbase;
+
+static void record_viol(const char *rel, const char *fn_name) {
+    if (g_ncur >= 1024) return;
+    const char *nm = (fn_name && fn_name[0]) ? fn_name : "<anon>";
+    char key[320];
+    if (cx_fmt(key, sizeof key, "%s:%s", rel, nm)) return;
+    for (int i = 0; i < g_ncur; i++) {
+        if (tx_eqz(g_cur[i].path, key)) return;
+    }
+    tx_copy(g_cur[g_ncur].path, sizeof g_cur[0].path, key, (long)strlen(key));
+    g_cur[g_ncur].count = 1;
+    g_ncur++;
+}
+
+static int scan_buf(const char *buf, long n, const char *rel) {
+    static long fn_s[512], fn_e[512];
+    static char fn_nm[512][64];
+    static char drop_w[128][64];
+    int nfn = 0, ndrop = 0, depth = 0, viol = 0;
+    long cur_s = -1;
     int in_str = 0, in_chr = 0, in_lc = 0, in_bc = 0;
     for (long i = 0; i < n; i++) {
         char c = buf[i];
@@ -38,24 +94,50 @@ static int scan_buf(const char *buf, long n) {
         if (c == '"') { in_str = 1; continue; }
         if (c == '\'') { in_chr = 1; continue; }
         if (c == '{') {
-            if (depth == 0) fn_start = i;
+            if (depth == 0) cur_s = i;
             depth++;
         } else if (c == '}') {
             depth--;
-            if (depth == 0 && fn_start >= 0) {
-                const char *fn = buf + fn_start;
-                long flen = i - fn_start + 1;
-                int has_call = has_tok(fn, flen, "np_run(") || has_tok(fn, flen, "pr_run(") || has_tok(fn, flen, "pc_run(");
-                int has_err_msg = has_tok(fn, flen, "REFUSE") || has_tok(fn, flen, "FAIL");
-                if (has_call && has_err_msg) {
-                    int surfaces = has_tok(fn, flen, "pr_refuse(") || has_tok(fn, flen, ".err") ||
-                                   has_tok(fn, flen, "->err") || has_tok(fn, flen, "why") ||
-                                   has_tok(fn, flen, "pr_echo(");
-                    if (!surfaces) viol++;
-                }
-                fn_start = -1;
+            if (depth == 0 && cur_s >= 0 && nfn < 512) {
+                fn_s[nfn] = cur_s;
+                fn_e[nfn] = i;
+                extract_fn_name(buf, cur_s, fn_nm[nfn]);
+                nfn++;
+                cur_s = -1;
             }
             if (depth < 0) depth = 0;
+        }
+    }
+    /* Pass 1: find reason-dropping wrappers (run child + free result without surfacing .err/why/pr_refuse) */
+    for (int f = 0; f < nfn; f++) {
+        const char *fn = buf + fn_s[f];
+        long flen = fn_e[f] - fn_s[f] + 1;
+        int has_call = has_tok(fn, flen, "np_run(") || has_tok(fn, flen, "pr_run(") || has_tok(fn, flen, "pc_run(");
+        int has_free = has_tok(fn, flen, "np_free(") || has_tok(fn, flen, "pr_free(");
+        int surfaces = has_tok(fn, flen, "pr_refuse(") || has_tok(fn, flen, ".err") ||
+                       has_tok(fn, flen, "->err") || has_tok(fn, flen, "pr_echo(");
+        if (has_call && has_free && !surfaces && fn_nm[f][0] && !tx_eqz(fn_nm[f], "main") && ndrop < 128) {
+            tx_copy(drop_w[ndrop++], 64, fn_nm[f], (long)strlen(fn_nm[f]));
+        }
+    }
+    /* Pass 2: flag functions with direct child call OR call to a reason-dropping wrapper + REFUSE/FAIL */
+    for (int f = 0; f < nfn; f++) {
+        const char *fn = buf + fn_s[f];
+        long flen = fn_e[f] - fn_s[f] + 1;
+        int has_err_msg = has_tok(fn, flen, "REFUSE") || has_tok(fn, flen, "FAIL");
+        if (!has_err_msg) continue;
+        int has_call = has_tok(fn, flen, "np_run(") || has_tok(fn, flen, "pr_run(") || has_tok(fn, flen, "pc_run(");
+        int calls_drop = 0;
+        for (int w = 0; w < ndrop; w++) {
+            if (!tx_eqz(fn_nm[f], drop_w[w]) && calls_fn(fn, flen, drop_w[w])) { calls_drop = 1; break; }
+        }
+        if (has_call || calls_drop) {
+            int surfaces = has_tok(fn, flen, "pr_refuse(") || has_tok(fn, flen, ".err") ||
+                           has_tok(fn, flen, "->err") || has_tok(fn, flen, "pr_echo(");
+            if (!surfaces && (calls_drop || !has_tok(fn, flen, "why"))) {
+                viol++;
+                if (rel) record_viol(rel, fn_nm[f]);
+            }
         }
     }
     return viol;
@@ -69,6 +151,18 @@ static int run_selftest(void) {
         "        fprintf(stderr, \"tool: REFUSE child failed\\n\");\n"
         "        np_free(&r); return 1;\n"
         "    }\n"
+        "    return 0;\n"
+        "}\n";
+    const char *red_wrap_fix =
+        "static int tool(char **av) {\n"
+        "    np_result r = {0};\n"
+        "    char why[128];\n"
+        "    int rc = np_run(av, \".\", 0, 10, &r, why, sizeof why) ? -1 : r.rc;\n"
+        "    np_free(&r); return rc;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    char *av[] = {\"x\", 0};\n"
+        "    if (tool(av)) { fprintf(stderr, \"native-inc: REFUSE failed\\n\"); return 1; }\n"
         "    return 0;\n"
         "}\n";
     const char *green_fix =
@@ -89,19 +183,16 @@ static int run_selftest(void) {
         "    }\n"
         "    return 0;\n"
         "}\n";
-    int r1 = scan_buf(red_fix, (long)strlen(red_fix));
-    int r2 = scan_buf(green_fix, (long)strlen(green_fix));
-    int r3 = scan_buf(mut_fix, (long)strlen(mut_fix));
-    if (r1 != 1 || r2 != 0 || r3 != 1) {
-        fprintf(stderr, "CHILD_REASON_SELFTEST FAIL red=%d green=%d mut=%d\n", r1, r2, r3);
+    int r1 = scan_buf(red_fix, (long)strlen(red_fix), 0);
+    int rw = scan_buf(red_wrap_fix, (long)strlen(red_wrap_fix), 0);
+    int r2 = scan_buf(green_fix, (long)strlen(green_fix), 0);
+    int r3 = scan_buf(mut_fix, (long)strlen(mut_fix), 0);
+    if (r1 != 1 || rw != 1 || r2 != 0 || r3 != 1) {
+        fprintf(stderr, "CHILD_REASON_SELFTEST FAIL red=%d wrap=%d green=%d mut=%d\n", r1, rw, r2, r3);
         return 1;
     }
     return 0;
 }
-
-typedef struct { char path[256]; int count; } Row;
-static Row g_cur[1024], g_base[1024];
-static int g_ncur, g_nbase;
 
 static void scan_dir(const char *root, const char *sub) {
     char dpath[4400];
@@ -119,13 +210,8 @@ static void scan_dir(const char *root, const char *sub) {
         int64_t fn = 0;
         char *fb = cx_read(full, &fn);
         if (!fb) continue;
-        int v = scan_buf(fb, (long)fn);
+        (void)scan_buf(fb, (long)fn, rel);
         mm_free(fb);
-        if (v > 0 && g_ncur < 1024) {
-            tx_copy(g_cur[g_ncur].path, sizeof g_cur[0].path, rel, (long)strlen(rel));
-            g_cur[g_ncur].count = v;
-            g_ncur++;
-        }
     }
     sy_dir_close(&d);
 }
