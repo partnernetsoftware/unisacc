@@ -242,6 +242,64 @@ static void case_registered_emit_target(void) {
         "DETACHED_LOSES_ROW\nMATCH\n1\nNO_FOREIGN\n1\nUNCHANGED",
         "registered-emit-target-preserves-only-manifest-links-on-detached-tip");
 }
+
+static void case_registered_dry(void) {
+    char cmd[2048], script[4096], out[8192];
+    co_dvcmd(cmd, sizeof cmd, 0);
+    if (cx_fmt(script, sizeof script,
+        "set -eu; cd '%s/clone'; " CO_MK "mk zzrd; "
+        "home='%s'; cli='%s'; before=$(git rev-parse HEAD); index=$(sha256sum .git/index); "
+        "export UNISACC_DEVSVC_DIR=\"$home/offline\" DEVSVC_NO_AUTOSTART=1; "
+        "mkdir \"$UNISACC_DEVSVC_DIR\"; : > .git/unisacc-worktree-lifecycle.lock; "
+        "printf '%%s\\n' '#!/bin/sh' 'git cat-file -e :tests/manifests/zzrd.tsv || exit 1' "
+        "\"git write-tree > '$home/hook-tree'\" > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; "
+        "evidence(){ grep -E '^(REGISTERED|COMMIT_OWN_DRY|COMMIT_OWN_DERIVE|COMMIT_OWN_FAIL|"
+        "GIT_COMMIT_REFUSE|GIT_COMMIT[[:space:]]|GIT[[:space:]]|LOCK_HELD)' \"$1\" || head -12 \"$1\"; }; "
+        "preview(){ rc=0; flock -x .git/unisacc-worktree-lifecycle.lock \"$cli\" git commit "
+        "--cwd \"$PWD\" -m 'Preview registration' --registered zzrd --dry-run \"$@\" > \"$home/dry.out\" 2>&1 || rc=$?; "
+        "evidence \"$home/dry.out\"; printf 'DRY_RC=%%s\\n' \"$rc\"; "
+        "grep -q \"base=$before[[:space:]]tree=$(cat \"$home/hook-tree\")\" \"$home/dry.out\" && echo HOOK_TREE; }; "
+        "preview --no-derive; "
+        "grep '^table-index[[:space:]]' exec/facts/derive.tsv > \"$home/derive.tsv\"; "
+        "UNISACC_COMMIT_OWN_DERIVE_MANIFEST=\"$home/derive.tsv\" preview && echo DEFAULT_TREE; "
+        "probe(){ label=$1; shift; rc=0; \"$cli\" git commit -m 'Preview registration' \"$@\" > \"$home/probe.out\" 2>&1 || rc=$?; "
+        "printf '%%s_RC=%%s\\n' \"$label\" \"$rc\"; evidence \"$home/probe.out\"; }; "
+        "probe PUSH --registered zzrd --dry-run --push; "
+        "printf 'preview only\\n' > zz-preview.txt; "
+        "probe KEY --whole zz-preview.txt --keyed tests/batches.tsv --dry-run; "
+        "merge=$(git rev-parse HEAD^); printf '%%s\\n' \"$merge\" > .git/MERGE_HEAD; "
+        "cp .git/index \"$home/merge-index\"; mt=$(GIT_INDEX_FILE=\"$home/merge-index\" git write-tree); "
+        "probe MERGE --merge-continue --dry-run; "
+        "grep -q \"merge_head=$merge[[:space:]]base=$before[[:space:]]tree=$mt\" \"$home/probe.out\" && echo MERGE_TREE; "
+        "rm .git/MERGE_HEAD; "
+        "cp build/freeze.tsv \"$home/freeze.tsv\"; "
+        "printf '0.9.1-FREEZE\\t%%s\\tfreezer\\t4102444800\\ttests\\n' \"$before\" > build/freeze.tsv; "
+        "probe FREEZE --registered zzrd --dry-run; mv \"$home/freeze.tsv\" build/freeze.tsv; "
+        "mkdir -p .claude/worktrees/v99.0.1; DEVSVC_OWNER=guest probe OWNER --registered zzrd --dry-run; "
+        "test \"$before\" = \"$(git rev-parse HEAD)\" && test \"$index\" = \"$(sha256sum .git/index)\" && echo UNCHANGED; "
+        "test -z \"$(find \"$UNISACC_DEVSVC_DIR\" -mindepth 1 -print -quit)\" && echo OFFLINE",
+        base, base, cmd)) die("registered dry-run script");
+    int rc = sh(script, out, sizeof out);
+    int previous = failed;
+    int passed = !rc && strstr(out, "REGISTERED\tsets=1\tgate=reg-manifest-ok") &&
+                 strstr(out, "DRY_RC=0\nHOOK_TREE\n") && strstr(out, "UNCHANGED\n");
+    ck(passed, "registered-dry-run-without-service-or-write-lock");
+    ck(!rc && strstr(out, "OFFLINE\n"), "registered-dry-run-no-instance-state");
+    ck(!rc && strstr(out, "PUSH_RC=2\n") && strstr(out, "reason=preview-with-push-or-background"),
+       "registered-dry-run-refuses-push");
+    ck(!rc && strstr(out, "KEY_RC=2\n") && strstr(out, "reason=invalid-keyed-arguments") &&
+       strstr(out, "UNCHANGED\n"), "registered-dry-run-refuses-invalid-key-without-writing");
+    ck(!rc && strstr(out, "COMMIT_OWN_DERIVE\trc=0") &&
+       strstr(out, "DRY_RC=0\nHOOK_TREE\nDEFAULT_TREE\n"), "registered-dry-run-default-derive-tree");
+    ck(!rc && strstr(out, "MERGE_RC=0\n") && strstr(out, "MERGE_TREE\n") &&
+       strstr(out, "UNCHANGED\n"), "merge-dry-run-private-tree");
+    ck(!rc && strstr(out, "FREEZE_RC=1\n") && strstr(out, "reason=lock-held\tlock=freeze") &&
+       strstr(out, "UNCHANGED\n"), "registered-dry-run-freeze-refused");
+    ck(!rc && strstr(out, "OWNER_RC=1\n") && strstr(out, "owner=guest cannot write") &&
+       strstr(out, "UNCHANGED\n"), "registered-dry-run-non-owner-refused");
+    if (failed != previous) sy_printf("DETAIL\t%s\n", out);
+}
+
 static void case_freeze_tlib(void) {
     s2_want(
         "rm -f tools/on-change.cx; export DEVSVC_OWNER=guest UNISACC_INTEGRATOR=; "
@@ -649,7 +707,7 @@ int main(int argc, char **argv) {
            sy_setenv("COMMIT_GATE_FIXTURE_SOURCE",source,1)||
            sy_setenv("COMMIT_GATE_FIXTURE_PRODUCT",product,1))die("fixture-tool-env");
     }
-    if (g && (tx_eqz(g, "reg-refuse") || tx_eqz(g, "reg-emit-target"))) {
+    if (g && (tx_eqz(g, "reg-refuse") || tx_eqz(g, "reg-emit-target") || tx_eqz(g, "reg-dry"))) {
         if (cx_fmt(prep, sizeof prep, "cd '%s' && UNISACC_LAUNCHER=\"$COMMIT_GATE_FIXTURE_PRODUCT\" "
                                       "sh tools/std-bootstrap.sh >/dev/null", clone) ||
             sh(prep, out, sizeof out)) die("registration fixture standard library");
@@ -670,6 +728,7 @@ int main(int argc, char **argv) {
     if (co_has(g, "reg-c", 0)) case_registered(3);
     if (co_has(g, "reg-refuse", 0)) case_registered_refuse();
     if (g && tx_eqz(g, "reg-emit-target")) case_registered_emit_target();
+    if (g && tx_eqz(g, "reg-dry")) case_registered_dry();
     if (g && !strncmp(g, "bench-", 6)) bench(g[6] - 0x30);
     if (co_has(g, "s2", 0)) { case_s2(0); case_s2(1); case_s2(2); }
     if (co_has(g, "s2b", 0)) case_s2(3);

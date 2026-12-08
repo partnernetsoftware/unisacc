@@ -1367,7 +1367,21 @@ static int co_mergecont(int mcont, const char *msg, int np, const char **paths, 
         fprintf(stderr, "COMMIT_OWN_FAIL\tclass=git-operation\n%s\n", out);
         return 2;
     }
-    if (dry) { sy_printf("COMMIT_OWN_DRY\trc=0\tmerge_head=%s\n", mh); return 0; }
+    if (dry) {
+        char base[64], tree[64], index[4400], dir[4400], snapshot[4400];
+        char *head[] = {"git", "rev-parse", "--verify", "HEAD", 0};
+        char *path[] = {"git", "rev-parse", "--git-path", "index", 0};
+        char *write[] = {"git", "write-tree", 0};
+        if (run(head, base, sizeof base) || tx_len(base, sizeof base) != 40 ||
+            run(path, index, sizeof index) || sy_mkdtemp(co_tmpdir(), "commit-merge-dry-", dir, sizeof dir))
+            co_die("merge preview identity", 0);
+        int rc = cx_fmt(snapshot, sizeof snapshot, "%s/index", dir);
+        if (!rc) rc = sy_copy(index, snapshot, 0600) || sy_setenv("GIT_INDEX_FILE", snapshot, 1) ||
+                      run(write, tree, sizeof tree) || tx_len(tree, sizeof tree) != 40;
+        if (sy_remove_all(dir) || rc) co_die("merge preview private tree", 0);
+        sy_printf("COMMIT_OWN_DRY\trc=0\tmerge_head=%s\tbase=%s\ttree=%s\n", mh, base, tree);
+        return 0;
+    }
     g_bound_s = cl_batch_budget_ms() / 1000;
     {   char *tv[12]; int n = co_tool(tv, 0, "tools/tables-gen.cx");
         tv[n++] = "--check"; tv[n++] = "--index"; tv[n] = 0;
@@ -2141,6 +2155,7 @@ again:  /* Retry against the same HEAD whose paths were compared. */
             sy_printf("REGISTERED\tsets=%d\tgate=reg-manifest-ok\n", nreg);
             co_phase("regm", 0);
         }
+        char dry_tree[64] = "";
         {   /* git's stderr (hook output, "nothing to commit", identity errors) merged into OUT so the refusal names the cause */
             char *v[] = {"sh", "-c", "exec \"$@\" 2>&1", "sh", "git", "commit", "-q", "-m", (char *)msg, 0};
             g_bound_s = cl_batch_budget_ms() / 1000;
@@ -2155,9 +2170,13 @@ again:  /* Retry against the same HEAD whose paths were compared. */
                 if (!cx_fmt(pl, sizeof pl, "/proc/%d/fd/1", sy_pid())) sy_setenv("UNISACC_COMMIT_PHASE_LOG", pl, 1); }
             co_phase("gates", 1);
             if (dry) {   /* the hook git would run (core.hooksPath honoured), on the private index; absent hook = pass */
-                char *dv[] = {"sh", "-c", "h=$(git rev-parse --git-path hooks/pre-commit) || exit 1; [ -x \"$h\" ] || exit 0; exec \"$h\" 2>&1", 0};
-                (void)dv;
-                rc = run(gv, out, sizeof out);
+                char *tree[] = {"git", "write-tree", 0};
+                rc = run(tree, dry_tree, sizeof dry_tree);
+                if (rc || tx_len(dry_tree, sizeof dry_tree) != 40) {
+                    dry_tree[0] = 0;
+                    rc = 2;
+                    if (cx_fmt(out, sizeof out, "commit-own: REFUSE preview private tree")) co_die("preview identity", 0);
+                } else rc = run(gv, out, sizeof out);
             } else {
                 long gate_ms; int gate_rc;
                 rc = run(gv, out, sizeof out);
@@ -2224,7 +2243,8 @@ again:  /* Retry against the same HEAD whose paths were compared. */
             if (out[0]) fprintf(stderr, "%s\n", out);
             if (rc != 0) fprintf(stderr, "COMMIT_OWN_FAIL\tclass=%s\n", fcls);
             sy_printf(CO_PHASE, t_sel, t_pend, t_regm, t_commit, att + 1);
-            sy_printf("COMMIT_OWN_DRY\trc=%d\tpaths=%d\tforeign_kept=%d\tnothing committed, the shared index is untouched\n", rc, np, kept);
+            sy_printf("COMMIT_OWN_DRY\trc=%d\tpaths=%d\tforeign_kept=%d\tbase=%s\ttree=%s\tnothing committed, the shared index is untouched\n",
+                      rc, np, kept, basec, dry_tree[0] ? dry_tree : "-");
             return rc ? 1 : 0;
         }
         if (rc != 0 && tx_eqz(fcls, "head-moved")) {

@@ -4035,6 +4035,29 @@ static int tool_locked_cwd(const char *root, const char *lock, const char *tool,
     if (lock && mine) { F(req, sizeof req, "lock-release\t%s\t%s\t%s", lock, ow, pt); request(root, req, 0); }
     return rc;
 }
+
+/* Preview uses commit-own's private index, not the job service or its write locks. */
+static int git_commit_preview(const char *work, int argc, char **argv, const char *owner) {
+    char *v[FL_MAX_ARGV + 8];
+    int n = 0;
+    v[n++] = "sh"; v[n++] = (char *)cfg.product; v[n++] = "tools/commit-own.cx"; v[n++] = "--";
+    v[n++] = "--dry-run";  /* Do not depend on the forwarded argv being parsed as a preview. */
+    for (int i = 0; i < argc; i++) v[n++] = argv[i];
+    v[n] = 0;
+    if (sy_setenv("UNISACC_COMMIT_OWN_RUN", "1", 1) ||
+        (owner && sy_setenv("DEVSVC_OWNER", owner, 1))) return 3;
+    sy_spawn_t job; sy_exit_t status;
+    sy_spawn_init(&job);
+    job.argv = v; job.cwd = work; job.pgroup = -1; job.deadline_ms = cl_cmd_window_ms();
+    fflush(stdout);
+    int rc = sy_proc_run(&job, &status);
+    if (rc) {
+        fprintf(stderr, "GIT_COMMIT_PREVIEW\trc=3\treason=foreground-start\terror=%d\n", rc);
+        return 3;
+    }
+    return sy_exit_code(&status);
+}
+
 /* derive:--check(缺省)走并发版 tools/derive-flow.cx(约 14 s);--write 仍转串行 tools/derive.cx(持 derive 锁,保留失败快照还原)。
  * 并发版 rc 2(flow 装载或 --plan 失败)或缺失时回退串行。首行 DEVSVC_DERIVE via=flow|serial|serial-fallback 说明实际路径;
  * DEVSVC_DERIVE_DRY=1 只打印所选工具(plan=)不执行,供检查用;DEVSVC_DERIVE_FLOW 覆盖并发版路径(检查回退用)。 */
@@ -4083,6 +4106,15 @@ static int git_ci_prefix(const char *s, const char *pre) {
     return 1;
 }
 static int git_strip_n;   /* attribution lines dropped from the last -m (DEVSVC_GIT_PARSE_ONLY reports it) */
+static int git_commit_has_dry(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "-m") || tx_eqz(argv[i], "--owner") ||
+            tx_eqz(argv[i], "--cwd") || tx_eqz(argv[i], "--whole-from")) { i++; continue; }
+        if (tx_eqz(argv[i], "--keyed")) { i += 2; continue; }
+        if (tx_eqz(argv[i], "--dry-run")) return 1;
+    }
+    return 0;
+}
 static int git_commit_check(int argc, char **argv, char *owner) {
     int i, has_m = 0, has_src = 0, has_whole_from = 0, derive_flags = 0; const char *msg = 0;
     int whole_mode = 0, whole_paths = 0;
@@ -4096,7 +4128,14 @@ static int git_commit_check(int argc, char **argv, char *owner) {
             if (++derive_flags > 1) { fprintf(stderr, "devsvc: git commit: choose exactly one derive mode\n"); return 2; }
             continue;
         }
-        if (!strcmp(a, "--push") || !strcmp(a, "--dry-run") || !strcmp(a, "--bg")) continue;
+        if (!strcmp(a, "--dry-run")) continue;
+        if (!strcmp(a, "--push") || !strcmp(a, "--bg")) {
+            if (git_commit_has_dry(argc, argv)) {
+                fprintf(stderr, "GIT_COMMIT_REFUSE\treason=preview-with-push-or-background\n");
+                return 2;
+            }
+            continue;
+        }
         if (!strcmp(a, "--cwd")) { if (i + 1 >= argc || !argv[i + 1][0]) { fprintf(stderr, "devsvc: git commit: --cwd needs a work tree directory\n"); return 2; } i++; continue; }
         if (!strcmp(a, "--owner")) {
             if (given_owner[0] || i + 1 >= argc || argv[i + 1][0] == '-' ||
@@ -4116,9 +4155,15 @@ static int git_commit_check(int argc, char **argv, char *owner) {
             i++;
             continue;
         }
-        if (!strcmp(a, "--keyed") && i+3 < argc && argv[i+1][0]!='-' && argv[i+2][0]!='-' && argv[i+3][0]!='-') {
-            fprintf(stderr,"devsvc: REFUSE keys-need-comma-separated: use --keyed TABLE KEY1,KEY2\n");
-            return 2;
+        if (!strcmp(a, "--keyed")) {
+            if (i + 2 >= argc || argv[i + 1][0] == '-' || argv[i + 2][0] == '-') {
+                fprintf(stderr, "GIT_COMMIT_REFUSE\treason=invalid-keyed-arguments\n");
+                return 2;
+            }
+            if (i + 3 < argc && argv[i + 3][0] != '-') {
+                fprintf(stderr,"devsvc: REFUSE keys-need-comma-separated: use --keyed TABLE KEY1,KEY2\n");
+                return 2;
+            }
         }
         if (!strcmp(a, "--whole") || !strcmp(a, "--staged") || !strcmp(a, "--keyed") || !strcmp(a, "--registered") || !strcmp(a, "--new-tool") || !strcmp(a, "--batch") || !strcmp(a, "--merge-continue")) {
             has_src = 1;
@@ -5150,7 +5195,7 @@ static int git_full_oid(const char *id) {
 }
 static int cv_ready, cv_committed, cv_commit_rc, cv_push_rc;
 static char cv_sha[64], cv_local_sha[64], cv_published_sha[64], cv_ref_hint[200], cv_ref[200], cv_work[PW], cv_ref_before[64], cv_ref_after[64], cv_base[64], cv_reason[32];
-static int cv_is_git_commit, cv_skip_verdict;
+static int cv_is_git_commit, cv_skip_verdict, cv_dry_run;
 static int bg_defer_job_line, bg_receipt_written, in_bg;
 static char bg_job_dir[PW], bg_job_id[48];
 /* Read the full ref and strip refs/heads/: `symbolic-ref --short` answers heads/NAME when a tag NAME exists. */
@@ -6820,6 +6865,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
         v[n++] = argv[i];
     }
     if (!derive_mode && !merge_continue) { v[n++] = "--derive-selected"; derive_mode = 2; }
+    if (cv_dry_run && sy_setenv("DEVSVC_NO_AUTOSTART", "1", 1)) return 3;
     if (freeze_hit) {
         char fh[64];
         const char *who = has_ci_own ? ci_own : auto_owner();
@@ -6829,6 +6875,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
             return 1;
         }
     }
+    if (cv_dry_run) return git_commit_preview(froot, n, v, has_ci_own ? ci_own : 0);
     /* devsvc 拥有索引,第一阶段:commit 不再取 git-index 锁。commit-own 每个请求用私有索引(HEAD 加本请求路径)建树,
      * 门在私有树的检出上求值(不读共享索引与共享工作树),只在最后对 HEAD 做一次比较并交换(git update-ref NEW OLD);
      * HEAD 被他人推进且本请求路径未变则整遍重放,变了则具名报冲突。路径不重叠的 commit 因此真并行;
@@ -7598,7 +7645,7 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (!ovf && r == 0 && argc > a + 2) {   /* 写入或提交涉及 cx-dev 的表输入:确保有一个事件预建进程在(见 cxdev_kick;实例不在也拉起,那时只靠它自己的指纹轮询) */
+    if (!ovf && r == 0 && argc > a + 2 && !cv_dry_run) {   /* 写入或提交涉及 cx-dev 的表输入:确保有一个事件预建进程在(见 cxdev_kick;实例不在也拉起,那时只靠它自己的指纹轮询) */
         char root[PW]; int i;
         if (sy_cwd(root, sizeof root) >= 0) {
             if (!strcmp(argv[a], "f") && (!strcmp(argv[a + 1], "edit") || !strcmp(argv[a + 1], "write") || !strcmp(argv[a + 1], "edits"))) cxdev_kick(root, argv[a + 2]);
@@ -7618,6 +7665,8 @@ static int main2(int argc, char **argv) {
     cmd = argv[a]; argc -= a + 1; argv += a + 1;
     cv_is_git_commit = (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit")) ? 1 : 0;
     cv_skip_verdict = 0;
+    cv_dry_run = cv_is_git_commit && git_commit_has_dry(argc, argv);
+    if (cv_dry_run) cv_skip_verdict = 1;
     if (sy_cwd(root, sizeof root) < 0) return 3;
     if (tx_eqz(cmd, "deferred") && argc >= 1 && tx_eqz(argv[0], "retire"))
         return dr_retire(root, argc - 1, argv + 1);
@@ -7721,7 +7770,7 @@ static int main2(int argc, char **argv) {
                 }
             }
         }
-        if (main_root[0] && worktree_foreground_writer(cmd, argc, argv) && !skip_wt_lock) {
+        if (!cv_dry_run && main_root[0] && worktree_foreground_writer(cmd, argc, argv) && !skip_wt_lock) {
             worktree_foreground_fd = worktree_lifecycle_lock(main_root, 0, 1);
             if (worktree_foreground_fd < 0) {
                 fprintf(stderr, "DEVSVC_REFUSE\treason=worktree-lifecycle-active\tcommand=%s\n", cmd);
@@ -7791,10 +7840,10 @@ static int main2(int argc, char **argv) {
         if (argc <= 3) { cv_skip_verdict = 1; return commit_status(root, argc == 3 ? argv[2] : 0); }
         return 2;
     }
-    if(!strcmp(cmd,"git") && argc && !strcmp(argv[0],"commit")){report_kind="git.commit";report_window=cl_cmd_outer_ms();}
-    if(!strcmp(cmd,"flow") || !strcmp(cmd,"x") || (!strcmp(cmd,"git") && argc && !strcmp(argv[0],"commit")))
+    if (cv_is_git_commit && !cv_dry_run) { report_kind="git.commit";report_window=cl_cmd_outer_ms(); }
+    if(!strcmp(cmd,"flow") || !strcmp(cmd,"x") || (cv_is_git_commit && !cv_dry_run))
         dt_command(!strcmp(cmd,"git")?"git.commit":cmd,root,argc,argv);
-    if (!strcmp(cmd, "git") && argc >= 2 && argc <= 560 && !strcmp(argv[0], "commit") && (flag(argc, argv, "--untrack") || flag(argc, argv, "--untrack-file"))) {   /* commit --untrack PATH:tools/dvgitx.cx 私有索引停跟踪,工作副本不动 */
+    if (cv_is_git_commit && !cv_dry_run && argc >= 2 && argc <= 560 && (flag(argc, argv, "--untrack") || flag(argc, argv, "--untrack-file"))) {   /* commit --untrack PATH:tools/dvgitx.cx 私有索引停跟踪,工作副本不动 */
         char owner[64] = "";
         strip_pane_owner(opt(argc, argv, "--owner", ""), owner, sizeof owner);
         char br[80];
@@ -7835,6 +7884,7 @@ static int main2(int argc, char **argv) {
         ci_whole_snapshot(argc, argv)) { git_argerr = 1; return 2; }
     if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && !getenv("DEVSVC_GIT_PARSE_ONLY") &&
         shared_checkout_git_commit_gate(root, argc, argv, commit_owner)) return 1;
+    if (cv_dry_run) return cmd_git(root, argc, argv);
     if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && !in_bg && !flag(argc, argv, "--bg") && !getenv("DEVSVC_GIT_PARSE_ONLY")) {
         bg_defer_job_line = 1;
         int r = bg_launch(root, cmd, argc + a + 1, argv - (a + 1), 0);
