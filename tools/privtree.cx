@@ -187,12 +187,21 @@ static int cmd_make(int argc, char **argv) {
         if (pt_run_sh(cmd, 0, 0, 45) != 0) { fprintf(stderr, "REFUSE privtree: std-materialize failed\n"); return 2; }
     }
 
-    /* Write metadata */
+    /* Write metadata and register live alternates user in source common_dir/privtree-alt-users.tsv */
+    long now_s = sy_wall_s();
     char meta[2048];
     if (cx_fmt(meta, sizeof meta,
         "marker=privtree-v1\nrepo=%s\nrev=%s\nbranch=%s\ncommit=%s\ncreated_s=%ld\nttl_s=%ld\n",
-        repo, full_rev, branch, commit_sha, sy_wall_s(), ttl_s)) return 2;
+        repo, full_rev, branch, commit_sha, now_s, ttl_s)) return 2;
     if (cx_write(meta_file, meta, strlen(meta))) return 2;
+
+    char reg_file[1200], reg_line[2048];
+    if (!cx_fmt(reg_file, sizeof reg_file, "%s/privtree-alt-users.tsv", common_dir) &&
+        !cx_fmt(reg_line, sizeof reg_line, "%s\t%s\t%s\t%d\t%ld\t%ld\n",
+            git_dir, out, branch, (int)getpid(), now_s, ttl_s)) {
+        FILE *rf = fopen(reg_file, "ab");
+        if (rf) { fwrite(reg_line, 1, strlen(reg_line), rf); fclose(rf); }
+    }
 
     printf("PRIVTREE_MAKE\tout=%s\twork=%s\tgitdir=%s\tbranch=%s\tcommit=%s\tstd=%s\n",
         out, work_dir, git_dir, branch, commit_sha, mat_std ? "yes" : "no");
@@ -241,7 +250,12 @@ static int cmd_check(int argc, char **argv) {
         printf("PRIVTREE_CHECK\tstatus=FAIL\treason=broken-alternates\tout=%s\n", out);
         return 1;
     }
-    char cmd[2048], got[128];
+    char cmd[2048], got[128], head_br[128];
+    if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git symbolic-ref --short HEAD", git_dir)) return 2;
+    if (pt_run_sh(cmd, head_br, sizeof head_br, 15) != 0 || strcmp(head_br, branch)) {
+        printf("PRIVTREE_CHECK\tstatus=FAIL\treason=detached-head\tout=%s\n", out);
+        return 1;
+    }
     if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git rev-parse --verify 'refs/heads/%s'", git_dir, branch)) return 2;
     if (pt_run_sh(cmd, got, sizeof got, 15) != 0 || strcmp(got, commit)) {
         printf("PRIVTREE_CHECK\tstatus=FAIL\treason=branch-commit-mismatch\tout=%s\n", out);
@@ -252,10 +266,11 @@ static int cmd_check(int argc, char **argv) {
 }
 
 static int cmd_gc(int argc, char **argv) {
-    const char *root = 0;
+    const char *root = 0, *repo = 0;
     long now = sy_wall_s();
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+        else if (!strcmp(argv[i], "--repo") && i + 1 < argc) repo = argv[++i];
         else if (!strcmp(argv[i], "--now") && i + 1 < argc) now = pt_atol(argv[++i]);
         else { fprintf(stderr, "REFUSE privtree: unknown arg %s\n", argv[i]); return 2; }
     }
@@ -263,20 +278,66 @@ static int cmd_gc(int argc, char **argv) {
         fprintf(stderr, "REFUSE privtree: gc requires --root under /tmp or $TMPDIR\n");
         return 2;
     }
-    char cmd[2048], listing[16384];
-    if (cx_fmt(cmd, sizeof cmd, "ls -1 '%s'", root)) return 2;
+    char cmd[2048], listing[16384], common_dir[1024], want_obj[1200], reg_file[1200];
+    char *reg_buf = 0; size_t reg_n = 0;
+    common_dir[0] = 0; want_obj[0] = 0; reg_file[0] = 0;
+    if (repo) {
+        if (cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse --path-format=absolute --git-common-dir", repo)) return 2;
+        if (pt_run_sh(cmd, common_dir, sizeof common_dir, 15) != 0 || !common_dir[0]) {
+            fprintf(stderr, "REFUSE privtree-gc: invalid --repo %s\n", repo);
+            return 2;
+        }
+        if (cx_fmt(want_obj, sizeof want_obj, "%s/objects", common_dir) ||
+            cx_fmt(reg_file, sizeof reg_file, "%s/privtree-alt-users.tsv", common_dir)) return 2;
+        reg_buf = cx_read(reg_file, &reg_n);
+    }
+    if (cx_fmt(cmd, sizeof cmd, "ls -1 '%s'", root)) { if (reg_buf) free(reg_buf); return 2; }
     if (pt_run_sh(cmd, listing, sizeof listing, 15) != 0) {
-        printf("PRIVTREE_GC\tremoved=0\tkept=0\tskipped=0\n");
+        if (reg_buf) free(reg_buf);
+        printf("PRIVTREE_GC\tremoved=0\tkept=0\tskipped=0\tprotected=0\n");
         return 0;
     }
-    int removed = 0, kept = 0, skipped = 0;
+    /* First pass (when --repo given): refuse if any live alternates user under root is unregistered */
+    if (repo) {
+        char *q = listing;
+        while (*q) {
+            char *e = strchr(q, '\n');
+            char name[256]; size_t nl = e ? (size_t)(e - q) : strlen(q);
+            if (nl > 0 && nl < sizeof name) {
+                mm_copy(name, (long)sizeof name, q, (long)nl); name[nl] = 0;
+                char gd[1024], af[1200];
+                if (!cx_fmt(gd, sizeof gd, "%s/%s/gitdir", root, name) &&
+                    !cx_fmt(af, sizeof af, "%s/objects/info/alternates", gd)) {
+                    size_t an = 0; char *ab = cx_read(af, &an);
+                    if (ab) {
+                        while (an > 0 && (ab[an - 1] == '\n' || ab[an - 1] == '\r')) ab[--an] = 0;
+                        int points = !strcmp(ab, want_obj);
+                        free(ab);
+                        if (points) {
+                            char needle[1100];
+                            if (!cx_fmt(needle, sizeof needle, "%s\t", gd) &&
+                                (!reg_buf || !strstr(reg_buf, needle))) {
+                                fprintf(stderr, "REFUSE privtree-gc: unregistered live alternates user %s\n", gd);
+                                if (reg_buf) free(reg_buf);
+                                return 2;
+                            }
+                        }
+                    }
+                }
+            }
+            q = e ? e + 1 : q + strlen(q);
+        }
+    }
+    int removed = 0, kept = 0, skipped = 0, prot = 0;
     char *p = listing;
     while (*p) {
         char *e = strchr(p, '\n');
         if (e) *e = 0;
         if (p[0]) {
-            char sub[1024], mf[1024];
-            if (!cx_fmt(sub, sizeof sub, "%s/%s", root, p) && !cx_fmt(mf, sizeof mf, "%s/.privtree-meta.tsv", sub)) {
+            char sub[1024], mf[1024], gd[1024];
+            if (!cx_fmt(sub, sizeof sub, "%s/%s", root, p) &&
+                !cx_fmt(mf, sizeof mf, "%s/.privtree-meta.tsv", sub) &&
+                !cx_fmt(gd, sizeof gd, "%s/gitdir", sub)) {
                 size_t mn = 0;
                 char *mb = cx_read(mf, &mn);
                 if (!mb) {
@@ -292,6 +353,10 @@ static int cmd_gc(int argc, char **argv) {
                             removed++;
                         } else {
                             kept++;
+                            if (repo && reg_buf) {
+                                char needle[1100];
+                                if (!cx_fmt(needle, sizeof needle, "%s\t", gd) && strstr(reg_buf, needle)) prot++;
+                            }
                         }
                     } else {
                         skipped++;
@@ -302,7 +367,8 @@ static int cmd_gc(int argc, char **argv) {
         }
         p = e ? e + 1 : p + strlen(p);
     }
-    printf("PRIVTREE_GC\tremoved=%d\tkept=%d\tskipped=%d\n", removed, kept, skipped);
+    if (reg_buf) free(reg_buf);
+    printf("PRIVTREE_GC\tremoved=%d\tkept=%d\tskipped=%d\tprotected=%d\n", removed, kept, skipped, prot);
     return 0;
 }
 
