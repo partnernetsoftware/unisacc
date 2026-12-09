@@ -1,6 +1,7 @@
 /* tools/check-cxmod-tri.cx -- cxmod 三源一致性门(行为级)。
  *   Native checker: IMAGE --core EXTRACT_IMAGE | IMAGE --exports
  *   Linux ELF link receipt: IMAGE --asm-link PRODUCT MODELS (absolute paths).
+ *   Object cache: IMAGE --alias-cache LAUNCHER (absolute shell launcher path).
  *   Wire refusals: IMAGE --wire-rejections SIM DELTA LEX (absolute paths; E3 locations delta and ordinary located tokens).
  * 同一批夹具(取自 tests/module/units.cx 与 tests/cx-namespace.cx 的用例)由三源真正跑 plan:
  *   cx0   cx/cx0/plan.cx 的 CX0_COMPAT_BODY(cx0_plan)
@@ -475,11 +476,87 @@ static int alias_link_case(const char *product, const char *models) {
     return !ok;
 }
 
+/* Compare real objects: identical argv and importer, with only a provider edit. */
+static int alias_cache_bytes(const char *product, const char *cache, const char *name,
+                             const char *importer, const char *first, const char *second) {
+    char path[440], why[512];
+    if (cx_fmt(path, sizeof path, "%s/%s.o", dir, name)) return 1;
+    char *v[] = {"env", "-u", "UNISACC_CONTAINER", "-u", "UNISA_CONTAINER", "-u", "UNISACC_APE_SELF",
+                 "UNISACC_RUN_CACHE=1", "UNISACC_UNIT_CACHE=1", "UNISACC_RR_TIME=1", "UNISACC_RR_DEBUG=1", (char *)cache,
+                 "sh", (char *)product, "-funit", "-c", (char *)importer, "-o", path, 0};
+    char *obj[5] = {0};
+    size_t size[5] = {0};
+    int i, ok = 1;
+    put("provider.cx", first);
+    for (i = 0; i < 5; i++) {
+        np_result r = {0};
+        if (i == 2) put("provider.cx", second);
+        if (i == 4) { v[7] = "UNISACC_RUN_CACHE=0"; v[8] = "UNISACC_UNIT_CACHE=0"; }
+        if (np_run(v, dir, 0, 12, &r, why, sizeof why) || r.rc) {
+            if (r.err) fputs(r.err, stderr);
+            np_free(&r);
+            ok = 0;
+            break;
+        }
+        if (i < 4) {
+            int hit = r.err && strstr(r.err, "artifact_hit=1\tmode=5") != 0;
+            printf("CACHE_OBJECT\tcase=%s\tstep=%d\thit=%d\n", name, i, hit);
+            if (hit != i % 2) ok = 0;
+        }
+        np_free(&r);
+        obj[i] = cx_read(path, size + i);
+        if (!obj[i] || !size[i]) { ok = 0; break; }
+    }
+    if (i == 5) {
+        if (size[0] != size[1] || memcmp(obj[0], obj[1], size[0]) ||
+            size[2] != size[4] || memcmp(obj[2], obj[4], size[2]) ||
+            size[3] != size[4] || memcmp(obj[3], obj[4], size[3]) ||
+            (size[0] == size[4] && !memcmp(obj[0], obj[4], size[0]))) ok = 0;
+    }
+    for (i = 0; i < 5; i++) free(obj[i]);
+    printf("%s\tcxmod-alias-cache-bytes-%s\n", ok ? "PASS" : "FAIL", name);
+    return !ok;
+}
+
+/* Seed both base digests, then verify the persisted identity protocol for zero and one dependency. */
+static int alias_cache_key_vectors(void) {
+    const char *dep = "#pragma cx module keydep\nint dep(void){return 3;}\n";
+    char path[400], *args[] = {path}, material[136], dep_sha[65];
+    int errors = 0;
+    put("keydep.cx", dep);
+    put("keyempty.cx", "#pragma cx module keyempty\nint solo(void){return 1;}\n");
+    put("keyuse.cx", "#pragma cx use keydep\nint use(void){return dep();}\n");
+    cx_sha256_hex(dep, strlen(dep), dep_sha);
+    memcpy(material + 64, "CXFUNIT2", 8);
+    memcpy(material + 72, dep_sha, 64);
+    if (cxm_bind(cb_rd, cb_wr, cb_say, cb_sha, dir)) return 1;
+    cxm_set_funit(1);
+    for (int n = 0; n < 2; n++) {
+        char key[65], raw[65], want_key[65], want_raw[65];
+        const char *name = n ? "one-dependency" : "no-dependencies";
+        tx_snprintf(path, sizeof path, "%s/%s", dir, n ? "keyuse.cx" : "keyempty.cx");
+        memset(key, 'a', 64); key[64] = 0;
+        memset(raw, 'b', 64); raw[64] = 0;
+        memcpy(material, key, 64);
+        cx_sha256_hex(material, 72 + n * 64, want_key);
+        memcpy(material, raw, 64);
+        cx_sha256_hex(material, 72 + n * 64, want_raw);
+        int ok = !cxm_plan(args, 1) && !cxm_funit_object_key(key, raw) &&
+                 !strcmp(key, want_key) && !strcmp(raw, want_raw);
+        printf("%s\tcxmod-cache-key-%s\n", ok ? "PASS" : "FAIL", name);
+        errors += !ok;
+    }
+    cxm_set_funit(0);
+    return errors;
+}
+
 static int alias_cache_case(const char *product) {
     char why[512], cache[440];
     if (cx_fmt(cache, sizeof cache, "UNISACC_CACHE_DIR=%s", dir)) return 2;
-    char *v[] = {"env", "UNISACC_RUN_CACHE=1", "UNISACC_UNIT_CACHE=1", "UNISACC_RR_TIME=1",
-                 "UNISACC_RR_DEBUG=1", cache, "sh", (char *)product, "-funit", "-c", "importer.cx", "-o", "importer.o", 0};
+    /* A checker started by `unisacc -run` can inherit its own relative package path. */
+    char *v[] = {"env", "-u", "UNISACC_CONTAINER", "-u", "UNISA_CONTAINER", "-u", "UNISACC_APE_SELF",
+                 "UNISACC_RUN_CACHE=1", "UNISACC_UNIT_CACHE=1", "UNISACC_RR_TIME=1", "UNISACC_RR_DEBUG=1", cache,
+                 "sh", (char *)product, "-funit", "-c", "importer.cx", "-o", "importer.o", 0};
     static const char *cases[] = {"cold", "memo-hit", "provider-changed", "new-memo-hit"};
     put("provider.cx", "#pragma cx module provider\nint f(int x){return x;}\n");
     put("importer.cx", "#pragma cx use provider::f as ali\nint run(void){return ali(19);}\n");
@@ -495,7 +572,18 @@ static int alias_cache_case(const char *product) {
         printf("%s\tcxmod-alias-cache-%s\n", ok ? "PASS" : "FAIL", cases[i]);
         if (!ok) return 1;
     }
-    return 0;
+    const char *a = "#pragma cx module provider\nint f(int x){return x;}\n";
+    const char *b = "#pragma cx module provider\nlong f(int x){return x;}\n";
+    put("direct.cx", "#pragma cx use provider::f as af\nlong run(int x){return sizeof(af(x));}\n");
+    put("plain.cx", "#pragma cx use provider\nlong run(int x){return sizeof(f(x));}\n");
+    put("mid.cx", "#pragma cx module mid\n#pragma cx use provider\nT mid(int x){return x;}\n");
+    put("transitive.cx", "#pragma cx use mid\nlong run(int x){return sizeof(mid(x));}\n");
+    int errors = alias_cache_key_vectors();
+    errors += alias_cache_bytes(product, cache, "direct-alias", "direct.cx", a, b);
+    errors += alias_cache_bytes(product, cache, "plain-use", "plain.cx", a, b);
+    errors += alias_cache_bytes(product, cache, "transitive-use", "transitive.cx",
+        "#pragma cx module provider\ntypedef int T;\n", "#pragma cx module provider\ntypedef long T;\n");
+    return errors != 0;
 }
 
 static int wire_rejections(const char *sim, const char *delta, const char *lex) {
