@@ -20,7 +20,7 @@ on:
         type: string
         required: true
       release_tag:
-        description: 'Private v{version} draft with unisacc.com, pkg.bin and slice-win-arm64'
+        description: 'Private v{version} draft containing unisacc.com'
         type: string
         required: true
 permissions:
@@ -130,6 +130,8 @@ jobs:
     outputs:
       release_version: ${{ steps.release-metadata.outputs.version }}
       arm64_kernel_sha: ${{ steps.cell-material.outputs.arm64_kernel_sha }}
+      win_arm64_span: ${{ steps.ape-spans.outputs.win_arm64_span }}
+      p4_span: ${{ steps.ape-spans.outputs.p4_span }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -152,6 +154,28 @@ jobs:
           sh tools/std-bootstrap.sh
           version=$(timeout 55 sh ./unisacc.com tools/ci-candidate-check.cx -- --release-version "$PWD")
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Identify Windows ARM64 payload spans in the verified APE
+        id: ape-spans
+        shell: bash
+        run: |
+          set -euo pipefail
+          ape=candidate/unisacc.com
+          test "$(sha256sum < "$ape" | cut -d' ' -f1)" = "$APE_SHA"
+          audit=$(timeout 20 sh ./unisacc.com tools/slice-audit.cx -- --ape "$ape" --no-gz)
+          span() {
+            awk -F '\t' -v key="$1" '
+              $1 == "AUDIT_SEG" && $2 == key && $3 ~ /^off=[0-9]+$/ && $4 ~ /^len=[1-9][0-9]*$/ {
+                n++; print substr($3, 5), substr($4, 5)
+              }
+              END { if (n != 1) exit 1 }' <<< "$audit"
+          }
+          read -r wo wn <<< "$(span hidden_slice_win_arm64)"
+          read -r po pn <<< "$(span package_p4_plus_footer)"
+          test "$pn" -gt 16
+          # The standalone P4 includes its UNIPKG1 footer, as in the chain receipt.
+          win_sha=$(dd if="$ape" iflag=skip_bytes,count_bytes skip="$wo" count="$wn" status=none | gzip -dc | sha256sum | cut -d' ' -f1)
+          p4_sha=$(dd if="$ape" iflag=skip_bytes,count_bytes skip="$po" count="$pn" status=none | sha256sum | cut -d' ' -f1)
+          printf 'win_arm64_span=%s:%s:%s\np4_span=%s:%s:%s\n' "$wo" "$wn" "$win_sha" "$po" "$pn" "$p4_sha" >> "$GITHUB_OUTPUT"
       - name: Cross-compile the cell tool with the candidate
         shell: bash
         run: |
@@ -300,22 +324,36 @@ jobs:
           launcher: ./candidate/unisacc.com
           materializer: ${{ steps.native-std.outputs.path }}
           require: 'true'
-      - name: Fetch the private Windows ARM64 slice and model package
+      - name: Extract Windows ARM64 PE and P4 from the verified APE
         if: matrix.native_slice == 'file'
         timeout-minutes: 3
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          GH_TOKEN: ${{ github.token }}
+          WIN_ARM64_SPAN: ${{ needs.cell-tools.outputs.win_arm64_span }}
+          P4_SPAN: ${{ needs.cell-tools.outputs.p4_span }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
           umask 077
-          mkdir -p slice
-          gh release download "$RELEASE_TAG" --pattern slice-win-arm64 --pattern pkg.bin --repo "$GITHUB_REPOSITORY" --dir slice
-          test -s slice/slice-win-arm64
-          test -s slice/pkg.bin
+          command -v gzip >/dev/null
+          ape=candidate/unisacc.com
+          test "$(sha256sum < "$ape" | cut -d' ' -f1)" = "$APE_SHA"
+          ape_bytes=$(wc -c < "$ape")
+          mkdir -p out slice
+          extract_span() {
+            local spec=$1 dst=$2 encoding=$3 off len sha
+            [[ "$spec" =~ ^([1-9][0-9]{0,8}):([1-9][0-9]{0,8}):([0-9a-f]{64})$ ]]
+            off=${BASH_REMATCH[1]} len=${BASH_REMATCH[2]} sha=${BASH_REMATCH[3]}
+            (( off + len <= ape_bytes ))
+            if [ "$encoding" = gzip ]; then
+              dd if="$ape" iflag=skip_bytes,count_bytes skip="$off" count="$len" status=none | gzip -dc > "$dst"
+            else
+              dd if="$ape" iflag=skip_bytes,count_bytes skip="$off" count="$len" status=none > "$dst"
+            fi
+            test "$(sha256sum < "$dst" | cut -d' ' -f1)" = "$sha"
+            printf 'APE_EXTRACT\tfile=%s\tsha256=%s\tape_sha256=%s\n' "$dst" "$sha" "$APE_SHA"
+          }
+          extract_span "$P4_SPAN" slice/pkg.bin raw
+          extract_span "$WIN_ARM64_SPAN" out/ape-win-arm64.exe gzip
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.os == 'win' && matrix.arch == 'x86_64'
         with:
@@ -608,18 +646,16 @@ jobs:
           }
           Add-Row 'identity' 'PASS' 0 'HEAD, tracked bytes, ape sha and host all agree'
           if ($env:NATIVE_SLICE -ceq 'file') {
-            # Sixth slice, run natively as a file: --version must print the exact version text. Other checks stay NOT_RUN.
-            $slicePath = Join-Path $PWD 'slice/slice-win-arm64'
-            if (!(Test-Path -LiteralPath $slicePath)) { Add-Row 'version' 'FAIL' 1 'win/arm64 slice asset missing (release_tag needs a slice-win-arm64 asset)' }
+            # Run the numbered, verified PE extracted from the same APE as the other cells.
+            $sexe = Join-Path $PWD 'out/ape-win-arm64.exe'
+            if (!(Test-Path -LiteralPath $sexe)) { Add-Row 'version' 'FAIL' 1 'win/arm64 payload missing from verified APE' }
             else {
-              $sb = [IO.File]::ReadAllBytes($slicePath)
+              $sb = [IO.File]::ReadAllBytes($sexe)
               $spe = [BitConverter]::ToUInt32($sb, 60)
               $machine = if ($spe -le $sb.Length - 6 -and [BitConverter]::ToUInt32($sb, $spe) -eq 0x4550) { [BitConverter]::ToUInt16($sb, $spe + 4) } else { 0 }
-              $sha = (Get-FileHash -LiteralPath $slicePath -Algorithm SHA256).Hash.ToLowerInvariant()
+              $sha = (Get-FileHash -LiteralPath $sexe -Algorithm SHA256).Hash.ToLowerInvariant()
               if ($machine -ne 0xAA64) { Add-Row 'version' 'FAIL' 1 ("slice machine=0x{0:x4}, expected 0xaa64 sha={1}" -f $machine, $sha) }
               else {
-                $sexe = Join-Path $PWD 'out/slice-win-arm64.exe'
-                Copy-Item -LiteralPath $slicePath $sexe
                 # Same package the x86_64 cells find inside the APE: the slice file has none appended, so point it at pkg.bin before --version (S3 driveargs needs container).
                 $pkgPath = Join-Path $PWD 'slice/pkg.bin'
                 if (Test-Path -LiteralPath $pkgPath) {
@@ -627,9 +663,9 @@ jobs:
                   $env:UNISA_CONTAINER = $pkgPath
                 }
                 $sv = Invoke-Bounded $sexe @('--version')
-                Add-Row 'version' $(if ($sv.Code -eq 0 -and !$sv.Err -and $sv.Out -cmatch $versionPattern) { 'PASS' } else { 'FAIL' }) $sv.Code "slice-win-arm64 sha=$sha $($sv.Out) $($sv.Err)"
+                Add-Row 'version' $(if ($sv.Code -eq 0 -and !$sv.Err -and $sv.Out -cmatch $versionPattern) { 'PASS' } else { 'FAIL' }) $sv.Code "APE win/arm64 sha=$sha $($sv.Out) $($sv.Err)"
                 if ($sv.Code -eq 0) {
-                  if (!(Test-Path -LiteralPath $pkgPath)) { foreach ($check in @('hello', 'run', 'smoke', 'stdio-crossunit', 'stream-pipe')) { Add-Row $check 'FAIL' 1 'pkg.bin asset missing (release_tag needs a pkg.bin asset)' } }
+                  if (!(Test-Path -LiteralPath $pkgPath)) { foreach ($check in @('hello', 'run', 'smoke', 'stdio-crossunit', 'stream-pipe')) { Add-Row $check 'FAIL' 1 'P4 payload missing from verified APE' } }
                   else {
                     [IO.File]::WriteAllText((Join-Path $PWD 'out/hello.c'), "#include <stdio.h>`nint main(void){puts(`"candidate-hello`");return 0;}`n")
                     $build = Invoke-Bounded $sexe @('-o', 'out/hello.exe', 'out/hello.c')
@@ -912,9 +948,7 @@ jobs:
           # ---- drive-letter include probes (DRV lines), diagnostic only ----
           Say ("TEMPENV env:TEMP='{0}' GetTempPath='{1}'" -f $env:TEMP, [IO.Path]::GetTempPath())
           if ($env:TARGET -ceq 'win/arm64') {
-            $drvExe = Join-Path $PWD 'out/slice-win-arm64.exe'
-            $slicePath = Join-Path $PWD 'slice/slice-win-arm64'
-            if (!(Test-Path -LiteralPath $drvExe) -and (Test-Path -LiteralPath $slicePath)) { New-Item -ItemType Directory -Force -Path out | Out-Null; Copy-Item -LiteralPath $slicePath $drvExe }
+            $drvExe = Join-Path $PWD 'out/ape-win-arm64.exe'
             $env:UNISACC_CONTAINER = Join-Path $PWD 'slice/pkg.bin'
             $env:UNISA_CONTAINER = Join-Path $PWD 'slice/pkg.bin'
           } else { $drvExe = $com }
