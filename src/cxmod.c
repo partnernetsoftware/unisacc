@@ -2142,18 +2142,51 @@ int cxm_scan(int u, int mode) {
                 if (!used) { cxm_start(u, 1); cxm_m("CXM-E104 unused use"); return cxm_fail(); }
                 uk0 = uk0 + 1;
             }
-            /* E101 opaque struct field access (b->field when struct is from another module) */
+            /* E101 opaque struct field access (only when struct <name> has an imported module prefix and no local definition) */
             {
                 int sp5 = i;
                 while (sp5 + 2 < n) {
                     if (s[sp5] == '-' && s[sp5 + 1] == '>') {
                         int sp6 = i;
-                        int has_ext_struct = 0;
-                        while (sp6 + 7 < sp5) {
-                            if (s[sp6] == 's' && cxm_eqn(s + sp6, 6, "struct") && s[sp6 + 6] == ' ') { has_ext_struct = 1; break; }
+                        int hit_opaque = 0;
+                        while (sp6 + 7 < sp5 && !hit_opaque) {
+                            if (s[sp6] == 's' && (sp6 == 0 || !cxm_idch(s[sp6 - 1] & 255)) && cxm_eqn(s + sp6, 6, "struct") && (s[sp6 + 6] == ' ' || s[sp6 + 6] == '\t')) {
+                                int snb = sp6 + 7;
+                                while (snb < sp5 && (s[snb] == ' ' || s[snb] == '\t')) snb = snb + 1;
+                                int sne = snb;
+                                while (sne < sp5 && cxm_idch(s[sne] & 255)) sne = sne + 1;
+                                int snl = sne - snb;
+                                if (snl > 0) {
+                                    int uk1 = 0;
+                                    while (uk1 < cxm_nuse[u] && !hit_opaque) {
+                                        int vu1 = cxm_use[u][uk1];
+                                        char *vp1 = cxm_mprefix[vu1];
+                                        int vpl1 = cxm_len(vp1);
+                                        if (vpl1 > 0 && snl > vpl1 && cxm_eqn(s + snb, vpl1, vp1) && s[snb + vpl1] == '_') {
+                                            /* Confirm no local definition 'struct <name> {' in this unit */
+                                            int ld = i;
+                                            int is_local = 0;
+                                            while (ld + 7 + snl < n) {
+                                                if (s[ld] == 's' && cxm_eqn(s + ld, 6, "struct") && (s[ld + 6] == ' ' || s[ld + 6] == '\t')) {
+                                                    int lb2 = ld + 7;
+                                                    while (lb2 < n && (s[lb2] == ' ' || s[lb2] == '\t')) lb2 = lb2 + 1;
+                                                    if (lb2 + snl < n && cxm_eqsn(s + lb2, s + snb, snl) && !cxm_idch(s[lb2 + snl] & 255)) {
+                                                        int lb3 = lb2 + snl;
+                                                        while (lb3 < n && (s[lb3] == ' ' || s[lb3] == '\t' || s[lb3] == '\n')) lb3 = lb3 + 1;
+                                                        if (lb3 < n && s[lb3] == '{') { is_local = 1; break; }
+                                                    }
+                                                }
+                                                ld = ld + 1;
+                                            }
+                                            if (!is_local) hit_opaque = 1;
+                                        }
+                                        uk1 = uk1 + 1;
+                                    }
+                                }
+                            }
                             sp6 = sp6 + 1;
                         }
-                        if (has_ext_struct) { cxm_start(u, 1); cxm_m("CXM-E101 opaque struct field access"); return cxm_fail(); }
+                        if (hit_opaque) { cxm_start(u, 1); cxm_m("CXM-E101 opaque struct field access"); return cxm_fail(); }
                     }
                     sp5 = sp5 + 1;
                 }
