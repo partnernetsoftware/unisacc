@@ -1,0 +1,79 @@
+#pragma cx use cxlib.procrun
+#pragma cx use cxlib.ckrun
+#pragma cx use cxlib.outfmt
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+
+static int failed;
+static char table[1024], logpath[1024], envbuf[1100], launcher[4096];
+static const char *base = "aabbccaabbccaabbccaabbccaabbccaabbcc0011";
+
+static void ck(int ok, const char *name) {
+    printf("%s\tcheck-known-red.%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) failed++;
+}
+static int save(const char *path, const char *s) { return cx_write(path, s, tx_len(s, 8192)); }
+static int log_for(const char *text, const char *status, int rc, int transport) {
+    char b[2048], trailer[512], why[128];
+    OfBatchRun r = {.id = "check-fixture", .rc = rc, .transport = transport, .marker = "FIXTURE",
+        .candidate = "fixture", .headers = "product", .scope = "actual-one-batch-no-cached-result", .assertions = "1"};
+    if (tx_copy(r.status, sizeof r.status, status, tx_len(status, 16)) ||
+        of_fmt_batch_run(trailer, sizeof trailer, &r, why, sizeof why) < 0) return 1;
+    return cx_fmt(b, sizeof b, "%sBATCH_HEADERS\tcheck-fixture\tproduct\n%s", text, trailer) || save(logpath, b);
+}
+static int baseline(const char *sha, long expires, const char *owner) {
+    char b[2048];
+    return cx_fmt(b, sizeof b, "check-fixture\talpha\t%s\t%s\t%s\t%ld\tfixture\n", base, sha, owner, expires) || save(table, b);
+}
+static int judge(const char *want, int code) {
+    char *args[] = {"sh", launcher, "tools/known-red.cx", "--", "--judge", logpath, 0};
+    char *env[] = {envbuf, 0};
+    pr_result r;
+    int ok = !pr_run("known-red judge", args, 0, env, 8, &r) && r.rc == code &&
+        (*want ? (r.out && ckk_has(r.out, 8192, want)) || (r.err && ckk_has(r.err, 8192, want)) : !r.outn);
+    if (!ok) pr_echo(&r);
+    pr_free(&r);
+    return ok;
+}
+int main(void) {
+    char dir[768], raw[1024], hash[65], cwd[4096];
+    if (sy_cwd(cwd, sizeof cwd) < 0 || cx_path_join(launcher, sizeof launcher, cwd, "unisacc.com")) return 2;
+    if (cx_fmt(dir, sizeof dir, "%s/check-known-red-%d-%ld", sy_tmpdir(), sy_pid(), sy_now_ms()) || sy_mkdir(dir, 0700)) return 2;
+    if (cx_path_join(table, sizeof table, dir, "table.tsv") || cx_path_join(logpath, sizeof logpath, dir, "batch.log") ||
+        cx_path_join(raw, sizeof raw, dir, "check.log") || cx_fmt(envbuf, sizeof envbuf, "UNISACC_KNOWN_RED_TABLE=%s", table)) return 2;
+    const char *original = "FAIL\talpha\nerror: /tmp/one/cx.c pid=1782 ms=721 errno=13\n";
+    if (save(raw, original)) return 2;
+    char *fp[] = {"sh", launcher, "tools/known-red.cx", "--", "--fingerprint", "check-fixture", "1", raw, 0};
+    pr_result r;
+    int hashed = !pr_run("known-red fingerprint", fp, 0, 0, 8, &r) && !r.rc && r.outn == 85 && !tx_copy(hash, sizeof hash, r.out + 20, 64);
+    if (!hashed) pr_echo(&r);
+    pr_free(&r);
+    long now = sy_wall_s();
+    ck(hashed && !baseline(hash, now + 86400, "fixture-owner") &&
+       !log_for("FAIL\talpha\nerror: /tmp/two/cx.c pid=26 ms=9091 errno=13\n", "FAIL", 1, 0) && judge("KNOWN\tcheck-fixture\talpha", 0), "volatile-fields-do-not-change-fingerprint");
+    ck(!log_for("FAIL\talpha\nerror: /tmp/two/cx.c pid=26 ms=9091 errno=2\n", "FAIL", 1, 0) && judge("REGRESSION_CHANGED\tcheck-fixture\talpha", 1), "same-case-changed-diagnostic");
+    ck(!log_for("FAIL\tbeta\nerror: /tmp/one/cx.c pid=1782 ms=721 errno=13\n", "FAIL", 1, 0) && judge("REGRESSION_NEW\tcheck-fixture\tbeta", 1), "new-name");
+    ck(!baseline(hash, now - 1, "fixture-owner") && !log_for(original, "FAIL", 1, 0) && judge("EXPIRED\tcheck-fixture\talpha", 1), "past-expiry");
+    ck(!baseline(hash, now + 86400, "fixture-owner") && !log_for("PASS\talpha\n", "PASS", 0, 0) && judge("STALE\tcheck-fixture\talpha", 1), "green-but-listed");
+    ck(!log_for(original, "FAIL", 124, 0) && judge("UNKNOWN\tcheck-fixture\trc=124", 1), "timeout-124-never-known");
+    ck(!log_for(original, "FAIL", 142, 0) && judge("UNKNOWN\tcheck-fixture\trc=142", 1), "watchdog-142-never-known");
+    ck(!save(logpath, original) && judge("reason=missing-batch-result", 1), "truncated-run-never-known");
+    ck(!log_for(original, "UNKNOWN", 0, -1) && judge("UNKNOWN\tcheck-fixture\trc=124", 1), "batch-transport-timeout-never-known");
+    ck(!baseline(hash, now + 86400, "") && judge("invalid-baseline", 2), "empty-owner-refused");
+    ck(!save(table, "check-fixture\talpha\taabbccaabbccaabbccaabbccaabbccaabbcc0011\t0000000000000000000000000000000000000000000000000000000000000000\towner\t\treason\n") && judge("invalid-baseline", 2), "empty-expiry-refused");
+    ck(!baseline(hash, now + 8 * 86400, "fixture-owner") && judge("invalid-baseline", 2), "expiry-over-seven-days-refused");
+    ck(!save(table, "# empty\n") && !log_for("PASS\talpha\n", "PASS", 0, 0) && judge("", 0), "green-unlisted");
+    fp[5] = "mutation";
+    fp[7] = "tests/fixtures/known-red-mutation.log.txt";
+    int nested = !pr_run("known-red nested fingerprint", fp, 0, 0, 8, &r) && !r.rc &&
+        r.out && tx_eqz(r.out, "mutation\t*\t1588f19e10f486dd9603f3690751f78fa03fc14e27a99de300dc7393c8e2d05d\n");
+    if (!nested) pr_echo(&r);
+    pr_free(&r);
+    ck(nested, "real-mutation-log-is-one-whole-check-failure");
+    ck(!sy_unlink(raw) && !sy_unlink(logpath) && !sy_unlink(table) && !sy_rmdir(dir), "tmp-cleanup");
+    printf("CHECK_KNOWN_RED\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
