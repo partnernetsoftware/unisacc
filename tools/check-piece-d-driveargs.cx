@@ -499,8 +499,8 @@ static int run_all_checks(void) {
     char tmp[512], tpk_bin[600], p4e_bin[600], eb_bin[600], nat_bin[600], s3_bin[600], drv_bin[600];
     char probe_cx[640], drv_h_cx[640], tdir[600], eb_lnx[600], eb_arm[600];
     char cmd[16384], out[16384], nat_out[16384], s3_out[16384];
-    char m53_cx[640], m53_sl[640], da_sl[640], inv_da_cx[640], inv_da_sl[640];
-    char good_p4[640], inv_da_p4[640], bad_crc_da[640];
+    char m53_cx[640], m53_sl[640], da_sl[640], du_sl[640], inv_da_cx[640], inv_da_sl[640];
+    char good_p4[640], no_du_p4[640], inv_da_p4[640], bad_crc_da[640];
     char sbp[640], sbb[640], sbn[640];
 
     n_ok = 0; failed = 0;
@@ -520,9 +520,11 @@ static int run_all_checks(void) {
     cx_fmt(m53_cx, sizeof m53_cx, "%s/m53_guest.cx", tmp);
     cx_fmt(m53_sl, sizeof m53_sl, "%s/m53.tapeslice", tmp);
     cx_fmt(da_sl, sizeof da_sl, "%s/driveargs.tapeslice", tmp);
+    cx_fmt(du_sl, sizeof du_sl, "%s/driveutil.tapeslice", tmp);
     cx_fmt(inv_da_cx, sizeof inv_da_cx, "%s/inv_da.cx", tmp);
     cx_fmt(inv_da_sl, sizeof inv_da_sl, "%s/inv_da.tapeslice", tmp);
     cx_fmt(good_p4, sizeof good_p4, "%s/good.p4", tmp);
+    cx_fmt(no_du_p4, sizeof no_du_p4, "%s/no_du.p4", tmp);
     cx_fmt(inv_da_p4, sizeof inv_da_p4, "%s/inv_da.p4", tmp);
     cx_fmt(bad_crc_da, sizeof bad_crc_da, "%s/bad_crc_da.p4", tmp);
     cx_fmt(sbp, sizeof sbp, "%s/sb_p", tmp);
@@ -598,11 +600,12 @@ static int run_all_checks(void) {
                "%s & p5=$!; "
                "%s & p6=$!; "
                "sh ./unisacc.com -S exec/tape/guests/driveargs_guest.cx -o '%s.s' & p7=$!; "
+               "sh ./unisacc.com -S exec/tape/guests/driveutil_guest.cx -o '%s.s' & p7b=$!; "
                "sh ./unisacc.com -S '%s' -o '%s.s' & p8=$!; "
                "sh ./unisacc.com tools/entry-build.cx -o '%s' & p9=$!; "
-               "wait $p0 && wait $p1 && wait $p2 && wait $p3 && wait $p4 && wait $p5 && wait $p6 && wait $p7 && wait $p8 && wait $p9",
+               "wait $p0 && wait $p1 && wait $p2 && wait $p3 && wait $p4 && wait $p5 && wait $p6 && wait $p7 && wait $p7b && wait $p8 && wait $p9",
                tdir, tpk_bin, p4e_bin, probe_cx, nat_bin, probe_cx, s3_bin,
-               p5_cmd, p6_cmd, da_sl, inv_da_cx, inv_da_sl, eb_bin);
+               p5_cmd, p6_cmd, da_sl, du_sl, inv_da_cx, inv_da_sl, eb_bin);
     }
     {
         int b_rc = run_sh(cmd, out, sizeof out);
@@ -634,12 +637,14 @@ static int run_all_checks(void) {
         const char *clean_p4 = "P 4 1 1 1\nD r s in out 0\nM 1 1 1 0\nAF 4 4 4 0 3615426196\nkeepgood";
         (void)sy_write_file(base_p4, (const unsigned char *)clean_p4, (long)strlen(clean_p4), 0644);
         cx_fmt(cmd, sizeof cmd,
-               "for f in '%s' '%s' '%s'; do '%s' \"$f.s\" -o \"$f\" && '%s' --check \"$f.s\" \"$f\" || exit 1; done && "
+               "for f in '%s' '%s' '%s' '%s'; do '%s' \"$f.s\" -o \"$f\" && '%s' --check \"$f.s\" \"$f\" || exit 1; done && "
+               "'%s' '%s' '%s/tapemode.so' '%s' '%s' --extra driveargs.tapeslice '%s' --extra driveutil.tapeslice '%s' && "
                "'%s' '%s' '%s/tapemode.so' '%s' '%s' --extra driveargs.tapeslice '%s' && "
-               "'%s' '%s' '%s/tapemode.so' '%s' '%s' --extra driveargs.tapeslice '%s'",
-               m53_sl, da_sl, inv_da_sl, tpk_bin, tpk_bin,
-               p4e_bin, base_p4, tdir, m53_sl, good_p4, da_sl,
-               p4e_bin, base_p4, tdir, m53_sl, inv_da_p4, inv_da_sl);
+               "'%s' '%s' '%s/tapemode.so' '%s' '%s' --extra driveargs.tapeslice '%s' --extra driveutil.tapeslice '%s'",
+               m53_sl, da_sl, du_sl, inv_da_sl, tpk_bin, tpk_bin,
+               p4e_bin, base_p4, tdir, m53_sl, good_p4, da_sl, du_sl,
+               p4e_bin, base_p4, tdir, m53_sl, no_du_p4, da_sl,
+               p4e_bin, base_p4, tdir, m53_sl, inv_da_p4, inv_da_sl, du_sl);
     }
     {
         char crc_sha[65];
@@ -712,6 +717,76 @@ static int run_all_checks(void) {
          strstr(out, "driveargs tape refused") != 0 &&
          strstr(out, "FELL_THROUGH_PAST_474") == 0,
          "LOCAL", "g4-env-override-only-refused", "local-g4-env-override", "embed-env-override-forbidden");
+
+    /* 9c. Direct dv_cx=-2 refusal propagation: da_m1_dv_word must return -2 and emit DRIVEARGS_M1_REFUSE (never hint=1 -> 20) */
+    {
+        char neg_cx[640], neg_bin[640];
+        cx_fmt(neg_cx, sizeof neg_cx, "%s/neg_dvcx.cx", tmp);
+        cx_fmt(neg_bin, sizeof neg_bin, "%s/neg_dvcx", tmp);
+        const char *nsrc =
+            "#pragma cx use driver.driveargs_m1_impl\n"
+            "#pragma cx use sys.io\n"
+            "static int neg_dv_cx(const char *s) { (void)s; return -2; }\n"
+            "int main(void) {\n"
+            "  int r = da_m1_dv_word(\"plainword\", 0, neg_dv_cx);\n"
+            "  sy_printf(\"NEG_DVCX=%d\\n\", r);\n"
+            "  return r == -2 ? 0 : 1;\n"
+            "}\n";
+        (void)sy_write_file(neg_cx, (const unsigned char *)nsrc, (long)strlen(nsrc), 0644);
+        cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com '%s' cx/driver/cli.cx -o '%s' && UNISA_CONTAINER='%s' '%s'", neg_cx, neg_bin, good_p4, neg_bin);
+        ck_v(run_sh(cmd, out, sizeof out) == 0 &&
+             strstr(out, "NEG_DVCX=-2") != 0 &&
+             strstr(out, "DRIVEARGS_M1_REFUSE\treason=dv-cx-refused\tdetail=-2") != 0,
+             "LOCAL", "dv-cx-refusal-propagates-as-minus-2", "local-neg-dvcx", "dv-cx-refused");
+    }
+
+    /* 9d. End-to-end via real compiled src/drive.cx: missing driveutil.tapeslice makes dv_cx return -2 -> rc=2 + refusal text */
+    cx_fmt(cmd, sizeof cmd, "UNISACC_M53_S1= UNISACC_M53_S1_SO= UNISA_CONTAINER='%s' '%s' plainword", no_du_p4, drv_bin);
+    ck_v(run_sh(cmd, out, sizeof out) == 2 &&
+         strstr(out, "DRIVEARGS_M1_REFUSE\treason=dv-cx-refused\tdetail=-2") != 0 &&
+         strstr(out, "driveargs tape refused") != 0 &&
+         strstr(out, "FELL_THROUGH_PAST_474") == 0,
+         "LOCAL", "real-drive-cx-dv-cx-refusal-exit-2", "local-no-du-p4", "dv-cx-refused");
+
+    /* 9e. Input-side cxc_*_word=-2 refusals (entry, compat, inspect) must each refuse via fail -> rc=2 */
+    {
+        char in_cx[640], in_bin[640];
+        cx_fmt(in_cx, sizeof in_cx, "%s/neg_cxc_words.cx", tmp);
+        cx_fmt(in_bin, sizeof in_bin, "%s/neg_cxc_words", tmp);
+        const char *isrc =
+            "#pragma cx use driver.driveargs_m1_impl\n"
+            "#pragma cx use sys.io\n"
+            "static int g_e, g_c, g_i, g_fail;\n"
+            "int cxc_step(void *o, char **av, int ac, int *nx, char *w, long c) { (void)o;(void)av;(void)ac;(void)nx;(void)w;(void)c; return 1; }\n"
+            "int cxc_entry_word(const char *w) { (void)w; return g_e; }\n"
+            "int cxc_compat_word(const char *w) { (void)w; return g_c; }\n"
+            "int cxc_inspect_word(const char *w) { (void)w; return g_i; }\n"
+            "int cxp_step(void *o, char **av, int ac, int *nx, char *w, long c) { (void)o;(void)av;(void)ac;(void)nx;(void)w;(void)c; return 1; }\n"
+            "static int z_dvcx(const char *s) { (void)s; return 0; }\n"
+            "static int z_cxm(const char *s) { (void)s; return 0; }\n"
+            "static int z_dash(const char *s) { (void)s; return 0; }\n"
+            "static const char *z_ow(int d, const char *s) { (void)d;(void)s; return \"opt\"; }\n"
+            "static const char *z_cw(int p, int d, const char *s) { (void)p;(void)d;(void)s; return 0; }\n"
+            "static int my_fail(const char *m) { g_fail++; sy_printf(\"FAIL_MSG=%s\\n\", m ? m : \"\"); return 2; }\n"
+            "int main(void) {\n"
+            "  DaM1Ops ops = { 256, z_dvcx, z_cxm, z_dash, z_ow, z_cw };\n"
+            "  char *av[2] = { \"unisacc\", \"foo.c\" }; char *sv[4]; const char *src = 0; char why[128];\n"
+            "  int ns = 0, as = 0, ru = 0, dr = 0, r1, r2, r3;\n"
+            "  g_e = -2; g_c = 0; g_i = 0; r1 = da_m1_parse_args(&ops, 0, 0, sv, &ns, &src, &as, why, 2, av, &ru, &dr, my_fail);\n"
+            "  g_e = 0; g_c = -2; g_i = 0; r2 = da_m1_parse_args(&ops, 0, 0, sv, &ns, &src, &as, why, 2, av, &ru, &dr, my_fail);\n"
+            "  g_e = 0; g_c = 0; g_i = -2; r3 = da_m1_parse_args(&ops, 0, 0, sv, &ns, &src, &as, why, 2, av, &ru, &dr, my_fail);\n"
+            "  sy_printf(\"IN_RC=%d,%d,%d FAIL=%d\\n\", r1, r2, r3, g_fail);\n"
+            "  return (r1 == 2 && r2 == 2 && r3 == 2 && g_fail == 3) ? 0 : 1;\n"
+            "}\n";
+        (void)sy_write_file(in_cx, (const unsigned char *)isrc, (long)strlen(isrc), 0644);
+        cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com '%s' -o '%s' && UNISA_CONTAINER='%s' '%s'", in_cx, in_bin, good_p4, in_bin);
+        ck_v(run_sh(cmd, out, sizeof out) == 0 &&
+             strstr(out, "IN_RC=2,2,2 FAIL=3") != 0 &&
+             strstr(out, "DRIVEARGS_M1_REFUSE\treason=cxc-entry-refused\tdetail=-2") != 0 &&
+             strstr(out, "DRIVEARGS_M1_REFUSE\treason=cxc-compat-refused\tdetail=-2") != 0 &&
+             strstr(out, "DRIVEARGS_M1_REFUSE\treason=cxc-inspect-refused\tdetail=-2") != 0,
+             "LOCAL", "cxc-word-inputs-refusal-propagates-rc-2", "local-neg-cxc-words", "cxc-inputs-refused");
+    }
 
     /* 10. Formal v3 chain-receipt (rc_verify with rev+target+candidate_sha) & APE P4 footer locator self-checks */
     {
