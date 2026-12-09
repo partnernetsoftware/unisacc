@@ -1,5 +1,7 @@
 /* tools/check-cxmod-tri.cx -- cxmod 三源一致性门(行为级)。
  *   Native checker: IMAGE --core EXTRACT_IMAGE | IMAGE --exports
+ *   Linux ELF link receipt: IMAGE --asm-link PRODUCT MODELS (absolute paths).
+ *   Wire refusals: IMAGE --wire-rejections SIM DELTA LEX (absolute paths; E3 locations delta and ordinary located tokens).
  * 同一批夹具(取自 tests/module/units.cx 与 tests/cx-namespace.cx 的用例)由三源真正跑 plan:
  *   cx0   cx/cx0/plan.cx 的 CX0_COMPAT_BODY(cx0_plan)
  *   prod  cx/compiler/cxmod.cx(cxm_plan,产品源)
@@ -85,6 +87,24 @@ static int child_prod(const char *file, int plan) {
     printf("RC=%d\n", rc);
     if (plan && !rc) printf("PLAN-UNITS=%d\n",cxm_count());
     return 0;
+}
+static void alias_wire_case(void) {
+    static const unsigned char want[] = "CXMBIND1\001\000\000\000"
+        "\000\000\000\000\001\000\007\000\007\000renamedvisible";
+    char path[400], *args[] = {path};
+    unsigned char bytes[sizeof want - 1];
+    put("wireprovider.cx", "#pragma cx module wireprovider\nint visible(void){return 1;}\n");
+    put("wire.cx", "#pragma cx use wireprovider::visible as renamed\nint main(void){return renamed();}\n");
+    tx_snprintf(path, sizeof path, "%s/wire.cx", dir);
+    int ok = !cxm_bind(cb_rd, cb_wr, cb_say, cb_sha, dir);
+    cxm_set_funit(1);
+    ok = ok && !cxm_plan(args, 1);
+    int n = ok ? cxm_funit_bind(0, bytes, sizeof bytes) : -1;
+    ok = n == (int)sizeof bytes && !memcmp(bytes, want, sizeof bytes) &&
+         cxm_funit_bind(0, bytes, sizeof bytes - 1) < 0;
+    cxm_set_funit(0);
+    if (ok) pass++; else failed++;
+    printf("%s\tmodule-funit-bind-wire\tbytes=%d\n", ok ? "PASS" : "FAIL", n);
 }
 /* 跑一个源:rc 与合并输出;ex 1 表示期望拒绝 */
 static int run_src(const char *mode, const char *file, char *out, int cap) {
@@ -326,7 +346,210 @@ static void core_cases(char *extract) {
     maxu_case(257, 1, 1);
 }
 
+static int asm_object(const char *product, const char *models, const char *src, const char *obj) {
+    char *v[] = {"sh", (char *)product, "--models", (char *)models, "-funit", "-c", (char *)src, "-o", (char *)obj, 0};
+    np_result r = {0}; char why[512];
+    int failed_run = np_run(v, dir, 0, 15, &r, why, sizeof why) || r.rc;
+    if (failed_run && r.err) fputs(r.err, stderr);
+    np_free(&r);
+    return failed_run;
+}
+
+static int asm_link_case(const char *product, const char *models) {
+    char why[512];
+    char *inspect[] = {"readelf", "-Ws", "provider.o", 0};
+    char *link[] = {"sh", (char *)product, "--models", (char *)models, "provider.o", "consumer.o", "-o", "linked", 0};
+    char *run[] = {"./linked", 0};
+    np_result r = {0};
+    int global_func = 0, linked = 0, output = 0;
+    put("provider.cx", "int shared_name(void) __asm__(\"ma__shared_name\");\nint shared_name(void){return 17;}\n");
+    put("consumer.cx", "int local_name(void) __asm__(\"ma__shared_name\");\nint main(void){printf(\"%d\\n\",local_name());return 0;}\n");
+    if (asm_object(product, models, "provider.cx", "provider.o") ||
+        asm_object(product, models, "consumer.cx", "consumer.o")) return 1;
+    if (!np_run(inspect, dir, 0, 8, &r, why, sizeof why) && !r.rc) {
+        const char *p = r.out;
+        while (p && *p) {
+            char type[16], bind[16], name[64];
+            if (sscanf(p, " %*u: %*s %*u %15s %15s %*s %*s %63s", type, bind, name) == 3 &&
+                !strcmp(name, "ma__shared_name")) {
+                printf("CXMOD_ASM_SYMBOL\tname=%s\ttype=%s\tbind=%s\n", name, type, bind);
+                global_func = !strcmp(type, "FUNC") && !strcmp(bind, "GLOBAL");
+            }
+            p = strchr(p, '\n');
+            if (p) p++;
+        }
+    }
+    np_free(&r);
+    linked = !np_run(link, dir, 0, 15, &r, why, sizeof why) && !r.rc;
+    if (!linked && r.err) fputs(r.err, stderr);
+    np_free(&r);
+    if (linked) output = !np_run(run, dir, 0, 8, &r, why, sizeof why) && !r.rc && !strcmp(r.out, "17\n");
+    np_free(&r);
+    printf("CXMOD_ASM_LINK\tglobal_func=%d\tlinked=%d\toutput=%d\n", global_func, linked, output);
+    return !(global_func && linked && output);
+}
+
+static int alias_no_object(const char *name) {
+    char path[440];
+    sy_stat_t st;
+    tx_snprintf(path, sizeof path, "%s/%s", dir, name);
+    return sy_stat(path, &st) == -ENOENT;
+}
+
+static int alias_link_case(const char *product, const char *models) {
+    static const char *names[] = {"left.o", "right.o", "addr.o", "global.o", "variadic.o", 0};
+    static const char *symbols[] = {" U f\n", " U f\n", " U f\n", " U f\n", " U vf\n"};
+    char why[512];
+    char *link[] = {"sh", (char *)product, "--models", (char *)models, "provider.o",
+                    "left.o", "right.o", "addr.o", "global.o", "variadic.o", "shadow.o", "main.o", "-o", "linked", 0};
+    np_result r = {0};
+    int i;
+    put("provider.cx", "#pragma cx module provider\nint f(void){return 17;}\nint vf(int n,...){return n;}\n");
+    put("left.cx", "#pragma cx use provider::f as left_alias\nint left(void){return left_alias();}\n");
+    put("right.cx", "#pragma cx use provider::f as right_alias\nint right(void){return right_alias();}\n");
+    put("addr.cx", "#pragma cx use provider::f as addr_alias\nint addr(void){int (*p)(void)=&addr_alias;return p();}\n");
+    put("global.cx", "#pragma cx use provider::f as addr_alias\nint (*g)(void)=addr_alias;int global(void){return g();}\n");
+    put("variadic.cx", "#pragma cx use provider::vf as v_alias\nint variadic(void){return v_alias(29,1);}\n");
+    put("shadow.cx", "#pragma cx use provider::f as addr_alias\nstatic int own(void){return 42;}\n"
+        "static int param(int (*addr_alias)(void)){return addr_alias();}\n"
+        "int shadow(void){int (*addr_alias)(void)=own;return addr_alias()+param(own);}\n");
+    put("main.cx", "int left(void);int right(void);int addr(void);int global(void);int variadic(void);int shadow(void);\n"
+        "int main(void){printf(\"%d %d %d %d %d %d\\n\",left(),right(),addr(),global(),variadic(),shadow());return 0;}\n");
+    for (i = 4; link[i] && strcmp(link[i], "-o"); i++) {
+        char src[24];
+        tx_snprintf(src, sizeof src, "%.*scx", (int)strlen(link[i]) - 1, link[i]);
+        if (asm_object(product, models, src, link[i])) return 1;
+    }
+    for (i = 0; names[i]; i++) {
+        char *v[] = {"nm", "-u", (char *)names[i], 0};
+        int ok = !np_run(v, dir, 0, 8, &r, why, sizeof why) && !r.rc && r.out &&
+                 seen(r.out, symbols[i]) && !seen(r.out, "_alias");
+        np_free(&r);
+        if (!ok) { printf("FAIL\tcxmod-alias-relocation\tobject=%s\n", names[i]); return 1; }
+    }
+    int ok = !np_run(link, dir, 0, 15, &r, why, sizeof why) && !r.rc;
+    if (!ok && r.err) fputs(r.err, stderr);
+    np_free(&r);
+    char *run[] = {"./linked", 0};
+    ok = ok && !np_run(run, dir, 0, 8, &r, why, sizeof why) && !r.rc &&
+         r.out && !strcmp(r.out, "17 17 17 17 29 84\n");
+    np_free(&r);
+    printf("%s\tcxmod-alias-real-link\n", ok ? "PASS" : "FAIL");
+    if (!ok) return 1;
+    static const char *targets[] = {"lnx/arm64", "win/x86_64", "osx/x86_64", "win/arm64", "osx/arm64", 0};
+    for (i = 0; targets[i]; i++) {
+        char *v[] = {"sh", (char *)product, "--models", (char *)models, "--target", (char *)targets[i],
+                     "-funit", "-c", "left.cx", "-o", "unsupported.o", 0};
+        char refusal[128];
+        tx_snprintf(refusal, sizeof refusal, "REFUSE cx-link-alias-unsupported-target target=%s", targets[i]);
+        ok = !np_run(v, dir, 0, 8, &r, why, sizeof why) && r.rc == 1 && r.err && seen(r.err, refusal) &&
+             alias_no_object("unsupported.o");
+        np_free(&r);
+        printf("%s\tcxmod-alias-unsupported\ttarget=%s\n", ok ? "PASS" : "FAIL", targets[i]);
+        if (!ok) return 1;
+    }
+    put("asmprovider.cx", "#pragma cx module asmprovider\nint f(void) __asm__(\"fixed\");\nint f(void){return 17;}\n");
+    put("asmalias.cx", "#pragma cx use asmprovider::f as left_alias\nint left(void){return left_alias();}\n");
+    char *asmref[] = {"sh", (char *)product, "--models", (char *)models, "-funit", "-c", "asmalias.cx", "-o", "asmalias.o", 0};
+    ok = !np_run(asmref, dir, 0, 8, &r, why, sizeof why) && r.rc == 1 && r.err &&
+         seen(r.err, "REFUSE cx-link-alias-explicit-asm symbol=f");
+    np_free(&r);
+    printf("%s\tcxmod-alias-explicit-asm\n", ok ? "PASS" : "FAIL");
+    if (!ok) return 1;
+    put("weakprovider.cx", "#pragma cx module weakprovider\n__attribute__((weak)) int f(void){return 17;}\n");
+    put("weakalias.cx", "#pragma cx use weakprovider::f as left_alias\nint weak_call(void){return left_alias();}\n");
+    char *weak[] = {"sh", (char *)product, "--models", (char *)models, "-funit", "-c", "weakalias.cx", "-o", "weakalias.o", 0};
+    ok = !np_run(weak, dir, 0, 8, &r, why, sizeof why) && r.rc == 1 && r.err &&
+         seen(r.err, "REFUSE cx-link-alias-provider-attribute symbol=f") && alias_no_object("weakalias.o");
+    np_free(&r);
+    printf("%s\tcxmod-alias-weak-provider\n", ok ? "PASS" : "FAIL");
+    if (!ok) return 1;
+    put("multi1.cx", "#pragma cx use provider::f as m_alias\nint multi1(void){return m_alias();}\n");
+    put("multi2.cx", "int multi2(void){return 1;}\n");
+    char *multi[] = {"sh", (char *)product, "--models", (char *)models, "-funit", "-c", "multi1.cx", "multi2.cx", 0};
+    ok = !np_run(multi, dir, 0, 8, &r, why, sizeof why) && r.rc == 1 && r.err &&
+         seen(r.err, "REFUSE cx-link-alias-multiple-roots") &&
+         alias_no_object("multi1.o") && alias_no_object("multi2.o");
+    np_free(&r);
+    printf("%s\tcxmod-alias-multiple-roots\n", ok ? "PASS" : "FAIL");
+    return !ok;
+}
+
+static int alias_cache_case(const char *product) {
+    char why[512], cache[440];
+    if (cx_fmt(cache, sizeof cache, "UNISACC_CACHE_DIR=%s", dir)) return 2;
+    char *v[] = {"env", "UNISACC_RUN_CACHE=1", "UNISACC_UNIT_CACHE=1", "UNISACC_RR_TIME=1",
+                 "UNISACC_RR_DEBUG=1", cache, "sh", (char *)product, "-funit", "-c", "importer.cx", "-o", "importer.o", 0};
+    static const char *cases[] = {"cold", "memo-hit", "provider-changed", "new-memo-hit"};
+    put("provider.cx", "#pragma cx module provider\nint f(int x){return x;}\n");
+    put("importer.cx", "#pragma cx use provider::f as ali\nint run(void){return ali(19);}\n");
+    for (int i = 0; i < 4; i++) {
+        np_result r = {0};
+        int hot = i % 2;
+        if (i == 2) put("provider.cx", "#pragma cx module provider\nlong f(long x){return x;}\n");
+        int ok = !np_run(v, dir, 0, 12, &r, why, sizeof why) && !r.rc && r.err &&
+                 strstr(r.err, hot ? "RR_PLAN\tmemo=hit" : "RR_PLAN\tmemo=none") &&
+                 strstr(r.err, hot ? "artifact_hit=1\tmode=5" : "artifact_hit=0\tmode=5");
+        if (!ok && r.err) fputs(r.err, stderr);
+        np_free(&r);
+        printf("%s\tcxmod-alias-cache-%s\n", ok ? "PASS" : "FAIL", cases[i]);
+        if (!ok) return 1;
+    }
+    return 0;
+}
+
+static int wire_rejections(const char *sim, const char *delta, const char *lex) {
+    static const unsigned char wire[] = {
+        'C','X','M','B','I','N','D','1',1,0,0,0,0,0,0,0,1,0,1,0,1,0,'a','f'
+    };
+    static const unsigned offsets[] = {0, 17, 22};
+    static const unsigned char edits[] = {'?', 1, '!'};
+    static const char *names[] = {"header", "row", "payload"};
+    char why[512], refusal[80], path[420];
+    unsigned char bytes[sizeof wire];
+    if (cx_fmt(path, sizeof path, "%s/bind", dir)) return 2;
+    char *v[] = {(char *)sim, (char *)delta, (char *)lex, "--dangling=dead",
+                 "--resource", "cli/target=target", "--resource", "cli/funit=funit",
+                 "--resource", "cli/cx-linkage=bind", 0};
+    put("target", "lnx/x86_64");
+    put("funit", "\1");
+    for (int i = 0; i < 3; i++) {
+        np_result r = {0};
+        memcpy(bytes, wire, sizeof wire);
+        bytes[offsets[i]] = edits[i];
+        if (cb_wr(path, (char *)bytes, sizeof bytes) ||
+            cx_fmt(refusal, sizeof refusal, "reject: REFUSE cx-link-bind-%s\n", names[i])) return 2;
+        int ok = !np_run(v, dir, 0, 12, &r, why, sizeof why) && r.rc == 1 &&
+                 r.err && strstr(r.err, refusal) && !r.outn;
+        if (!ok && r.err) fputs(r.err, stderr);
+        np_free(&r);
+        printf("%s\tcxmod-alias-wire-%s\n", ok ? "PASS" : "FAIL", names[i]);
+        if (!ok) return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[1], "--wire-rejections") &&
+        argv[2][0] == '/' && argv[3][0] == '/' && argv[4][0] == '/') {
+        if (sy_mkdtemp(sy_tmpdir(), "cxmod-wire-", dir, sizeof dir)) return 2;
+        int rc = wire_rejections(argv[2], argv[3], argv[4]);
+        sy_remove_all(dir);
+        return rc;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--alias-cache") && argv[2][0] == '/') {
+        if (sy_mkdtemp(sy_tmpdir(), "cxmod-cache-", dir, sizeof dir)) return 2;
+        int rc = alias_cache_case(argv[2]);
+        sy_remove_all(dir);
+        return rc;
+    }
+    if (argc == 4 && (!strcmp(argv[1], "--asm-link") || !strcmp(argv[1], "--alias-link")) &&
+        argv[2][0] == '/' && argv[3][0] == '/') {
+        if (sy_mkdtemp(sy_tmpdir(), "cxmod-link-", dir, sizeof dir)) return 2;
+        int rc = !strcmp(argv[1], "--asm-link") ? asm_link_case(argv[2], argv[3]) : alias_link_case(argv[2], argv[3]);
+        sy_remove_all(dir);
+        return rc;
+    }
     if (argc == 3 && (!strcmp(argv[1],"--cx0") || !strcmp(argv[1],"--cx0-plan"))) { tx_snprintf(dir,sizeof dir,"/tmp"); return child_cx0(argv[2],!strcmp(argv[1],"--cx0-plan")); }
     if (argc >= 3 && !strcmp(argv[1], "--cx0-batch")) { tx_snprintf(dir, sizeof dir, "/tmp"); return child_cx0_batch(argc - 2, argv + 2); }
     if (argc == 3 && !strcmp(argv[1], "--cx0-if")) { tx_snprintf(dir, sizeof dir, "/tmp"); return child_cx0_if(argv[2]); }
@@ -340,10 +563,10 @@ int main(int argc, char **argv) {
     worker = argv[0];
     if (sy_mkdtemp(sy_tmpdir(), "cxmod-tri-", dir, sizeof dir)) { puts("FAIL\ttmpdir"); return 1; }
     if (core) core_cases(argv[2]);
-    else { export_cases(); pilot_rw(); }
+    else { export_cases(); alias_wire_case(); pilot_rw(); }
     sy_remove_all(dir);
     const char *shard = core ? "core" : "exports";
-    int want = core ? 31 : 22, actual = pass + failed + gaps;
+    int want = core ? 31 : 23, actual = pass + failed + gaps;
     if (actual != want) {
         printf("FAIL\tassertion-count\tshard=%s expected=%d actual=%d\n", shard, want, actual);
         failed++;
