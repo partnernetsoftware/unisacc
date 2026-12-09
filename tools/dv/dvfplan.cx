@@ -5,6 +5,7 @@
 #pragma cx use sys.proc
 #pragma cx use sys.time
 #pragma cx use sys.sha
+#pragma cx use sys.sig
 #pragma cx use dvffmt
 /* dvfplan: module (a) of devsvc fast: unit graph from `unisacc.com -cx-plan`, per-unit content key, change classes.
  * Opaque instance (dvfp_new/dvfp_free): no module globals. Anything not understood returns a reason string, never a guess. */
@@ -66,12 +67,20 @@ void dvfp_free(void *h) {
     for (int i = 0; i < p->nu; i++) { free(p->path[i]); free(p->sig[i]); for (int j = 0; j < p->nif[i]; j++) free(p->ifs[i][j]); }
     free(p);
 }
-int dvfp_count(void *h) { return ((dvfp_t *)h)->nu; }
-const char *dvfp_path(void *h, int i) { return ((dvfp_t *)h)->path[i]; }
-const char *dvfp_key_of(void *h, int i) { return ((dvfp_t *)h)->key[i]; }
-const char *dvfp_planhash(void *h) { return ((dvfp_t *)h)->planhash; }
+static dvfp_t *dvfp_require(void *h, const char *op) {
+    if (h) return h;
+    sy_eprintf("DVFP_REFUSE reason=missing-plan op=%s\n", op);
+    sy_exit(2);
+    return 0;
+}
+int dvfp_count(void *h) { return dvfp_require(h, "count")->nu; }
+const char *dvfp_path(void *h, int i) { return dvfp_require(h, "path")->path[i]; }
+const char *dvfp_key_of(void *h, int i) { return dvfp_require(h, "key")->key[i]; }
+const char *dvfp_planhash(void *h) { return dvfp_require(h, "planhash")->planhash; }
+int dvfp_iface_count(void *h, int i) { return dvfp_require(h, "interface-count")->nif[i]; }
 void dvfp_set_ident(void *h, const char *ident, const char *flags) {
-    dvfp_t *p = h; dvf_fmt(p->ident, sizeof p->ident, "%s", ident); dvf_fmt(p->flags, sizeof p->flags, "%s", flags);
+    dvfp_t *p = dvfp_require(h, "set-ident");
+    dvf_fmt(p->ident, sizeof p->ident, "%s", ident); dvf_fmt(p->flags, sizeof p->flags, "%s", flags);
 }
 
 static int is_hex16(const unsigned char *s) { for (int i = 0; i < 16; i++) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0; return 1; }
@@ -389,7 +398,7 @@ static void skel_digest(const unsigned char *b, int64_t n, char hex[65]) {
 
 /* key of unit i (content of unit, quoted includes, normalized interfaces, identity); sig = stat signature. Returns 0, 1 unreadable, 2 computed include. */
 int dvfp_unit_key(void *h, int i, int norm, char key[65], char *sig /* DVFP_SIGCAP+700 bytes */) {
-    dvfp_t *p = h;
+    dvfp_t *p = dvfp_require(h, "unit-key");
     char *acc = malloc(1 << 20); int64_t an = 0;
     if (!acc) return 1;
     p->g_sig = sig; p->g_sn = 0; sig[0] = 0;
@@ -455,7 +464,7 @@ static int sig_diff(dvfp_t *p, const char *sig, char *mark) {
 /* Is every unit as it was when keyed? Stat signatures first (equal stat = same bytes, the racy-tail rule above covers same-tick rewrites);
  * a unit whose signature differs is re-keyed in full and compared. 0 = unchanged. */
 int dvfp_unchanged(void *h, int norm) {
-    dvfp_t *p = h; char k2[65]; char *s2 = 0; char mark[DVFP_MAXU];
+    dvfp_t *p = dvfp_require(h, "unchanged"); char k2[65]; char *s2 = 0; char mark[DVFP_MAXU];
     for (int i = 0; i < p->nu; i++) {
         memset(mark, 0, sizeof mark);
         if (sig_diff(p, p->sig[i], mark) == 0) continue;
@@ -465,9 +474,43 @@ int dvfp_unchanged(void *h, int norm) {
     free(s2); return 0;
 }
 
+/* Routed plans emit a single comma-separated interface field, possibly empty.
+ * The released non-routed producer writes tab-separated fields after cx.h. */
+static const char *dvfp_plan_row(dvfp_t *p, char *row) {
+    char *path = strchr(row, '\t');
+    if (!path || !path[1] || p->nu >= DVFP_MAXU) return "bad plan line";
+    *path++ = 0;
+    char ordinal[16];
+    dvf_fmt(ordinal, sizeof ordinal, "%d", p->nu);
+    if (strcmp(row, ordinal)) return "bad plan line";
+    char *list = strchr(path, '\t');
+    if (list) *list++ = 0;
+    if (!*path) return "bad plan line";
+    int unit = p->nu++;
+    p->path[unit] = strdup(path);
+    if (!p->path[unit]) return "oom";
+    if (!list || !*list) return 0;
+    char sep = strchr(list, '\t') ? '\t' : ',';
+    for (;;) {
+        char *next = strchr(list, sep);
+        if (next) *next++ = 0;
+        if (strcmp(list, "cx.h")) {
+            if (!*list || !strstr(list, ".h")) return "unknown plan input kind";
+            int i = p->nif[unit];
+            if (i == DVFP_MAXI) return "too many interfaces";
+            p->ifs[unit][i] = strdup(list);
+            if (!p->ifs[unit][i]) return "oom";
+            p->nif[unit]++;
+        }
+        if (!next) return 0;
+        list = next;
+    }
+}
+
 /* Run `sh COM -cx-plan SRC` under the deadline and parse rows. why = reason on failure (rc != 0). */
 int dvfp_load(void *h, const char *com, const char *src, int secs_left, int norm, char *why, int whycap) {
     dvfp_t *p = h;
+    if (!p) { dvf_fmt(why, whycap, "missing-plan"); return 1; }
     char sb[32]; dvf_fmt(sb, sizeof sb, "%d", secs_left < 1 ? 1 : secs_left);
     char *pav[] = { "timeout", "-k", "2", sb, "sh", (char *)com, "-cx-plan", (char *)src, 0 };
     char *pb = malloc(4 << 20); int cut = 0;
@@ -479,17 +522,8 @@ int dvfp_load(void *h, const char *com, const char *src, int secs_left, int norm
     for (char *l = pb; l && *l; ) {
         char *e = strchr(l, '\n'); if (e) *e = 0;
         if (*l >= '0' && *l <= '9') {
-            char *f[DVFP_MAXI + 4]; int nf = 0;
-            for (char *q = l; nf < DVFP_MAXI + 3; ) { f[nf++] = q; char *t = strchr(q, '\t'); if (!t) break; *t = 0; q = t + 1; }
-            if (nf < 2 || p->nu >= DVFP_MAXU) { free(pb); dvf_fmt(why, whycap, "bad plan line"); return 1; }
-            p->path[p->nu] = strdup(f[1]);
-            for (int j = 2; j < nf; j++) {
-                if (!strcmp(f[j], "cx.h")) continue;
-                if (p->nif[p->nu] >= DVFP_MAXI) { free(pb); dvf_fmt(why, whycap, "too many interfaces"); return 1; }
-                if (!strstr(f[j], ".h")) { free(pb); dvf_fmt(why, whycap, "unknown plan input kind"); return 1; }
-                p->ifs[p->nu][p->nif[p->nu]++] = strdup(f[j]);
-            }
-            p->nu++;
+            const char *reason = dvfp_plan_row(p, l);
+            if (reason) { free(pb); dvf_fmt(why, whycap, "%s", reason); return 1; }
         } else if (!strncmp(l, "cx: ", 4) && strstr(l, "warning:")) {
         } else if (*l) { free(pb); dvf_fmt(why, whycap, "unknown plan line"); return 1; }
         l = e ? e + 1 : 0;
@@ -512,7 +546,7 @@ int dvfp_load(void *h, const char *com, const char *src, int secs_left, int norm
 /* Change classes between two keyings (old = earlier instance): 0 none, 1 body/edit (same unit set, some keys differ),
  * 2 plan (unit set or order differs). counts: *nchanged = units whose key differs (same set only). */
 int dvfp_classify(void *old_h, void *new_h, int *nchanged) {
-    dvfp_t *a = old_h, *b = new_h; int nc = 0;
+    dvfp_t *a = dvfp_require(old_h, "classify"), *b = dvfp_require(new_h, "classify"); int nc = 0;
     if (nchanged) *nchanged = 0;
     if (a->nu != b->nu) return 2;
     for (int i = 0; i < a->nu; i++) if (strcmp(a->path[i], b->path[i])) return 2;
@@ -634,6 +668,7 @@ static void state_key(dvfp_t *p, const char *com, const char *src, int norm, con
 /* how: 0 full plan, 1 nothing changed, 2 only unit sources with unchanged skeleton changed (p->nrekey re-keyed). Any doubt = full plan. */
 int dvfp_load_inc(void *h, const char *com, const char *src, int secs_left, int norm, const char *statedir, const char *salt, char *why, int whycap) {
     dvfp_t *p = h; char sk[65], sp[800], dir[760];
+    if (!p) { dvf_fmt(why, whycap, "missing-plan"); return 1; }
     dvf_fmt(dir, sizeof dir, "%s/plan", statedir);
     state_key(p, com, src, norm, salt, sk);
     dvf_fmt(sp, sizeof sp, "%s/%s.st", dir, sk);
@@ -689,9 +724,9 @@ int dvfp_load_inc(void *h, const char *com, const char *src, int secs_left, int 
     if (!r) state_save(p, sp);
     return r;
 }
-int dvfp_how(void *h) { return ((dvfp_t *)h)->how; }
-int dvfp_nrekey(void *h) { return ((dvfp_t *)h)->nrekey; }
-long dvfp_plan_ms(void *h) { return ((dvfp_t *)h)->plan_ms; }
-long dvfp_key_ms(void *h) { return ((dvfp_t *)h)->key_ms; }
+int dvfp_how(void *h) { return dvfp_require(h, "how")->how; }
+int dvfp_nrekey(void *h) { return dvfp_require(h, "rekey-count")->nrekey; }
+long dvfp_plan_ms(void *h) { return dvfp_require(h, "plan-ms")->plan_ms; }
+long dvfp_key_ms(void *h) { return dvfp_require(h, "key-ms")->key_ms; }
 /* test seam: skeleton digest of a text (check-s0-inc.cx compares digests of before/after sources directly) */
 void dvfp_skel_test(const char *text, char hex[65]) { skel_digest((const unsigned char *)text, (int64_t)strlen(text), hex); }

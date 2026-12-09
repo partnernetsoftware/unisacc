@@ -38,12 +38,15 @@ static void tree(int body, int extra) {
     dvf_fmt(b, sizeof b, "#pragma cx use mid\n#pragma cx use leaf\n%sint main(int argc, char **argv) { printf(\"v=%%d a=%%d\\n\", dfm_val() + dfx_val(), argc); return 3; }\n", extra ? "#pragma cx use extra\n" : "");
     wr("root.cx", b);
 }
-static void *load(int norm, char *why) {
-    void *p = dvfp_new(); char root[700]; dvf_fmt(root, sizeof root, "%s/root.cx", fx);
+static void *load_from(const char *launcher, int norm, char *why) {
+    void *p = dvfp_new();
+    if (!p) { dvf_fmt(why, 200, "oom"); return 0; }
+    char root[700]; dvf_fmt(root, sizeof root, "%s/root.cx", fx);
     dvfp_set_ident(p, "ident-test\n", "");
-    if (dvfp_load(p, com, root, 60, norm, why, 200)) { dvfp_free(p); return 0; }
+    if (dvfp_load(p, launcher, root, 60, norm, why, 200)) { dvfp_free(p); return 0; }
     return p;
 }
+static void *load(int norm, char *why) { return load_from(com, norm, why); }
 /* hooks */
 typedef struct { int kill_first; int edit_after; int edits; } hk_t;
 static void on_spawn(int job, int pid, void *c) { hk_t *h = c; (void)job; if (h->kill_first) { h->kill_first = 0; sy_kill(pid); } }
@@ -60,7 +63,9 @@ static void nhash(char *out, const char *bh, const char *gh, const char *pre, co
 
 /* key of the unit whose path ends with SUFFIX in the plan of ROOTF; 0 ok, 1 load refused (reason in why), 2 no such unit */
 static int key_for(const char *rootf, const char *flags, const char *suffix, char key[65], char *why) {
-    void *p = dvfp_new(); dvfp_set_ident(p, "ident-test\n", flags);
+    void *p = dvfp_new();
+    if (!p) { dvf_fmt(why, 200, "oom"); return 1; }
+    dvfp_set_ident(p, "ident-test\n", flags);
     if (dvfp_load(p, com, rootf, 60, 1, why, 200)) { dvfp_free(p); return 1; }
     int r = 2;
     for (int i = 0; i < dvfp_count(p); i++) { const char *u = dvfp_path(p, i); size_t ul = strlen(u), sl = strlen(suffix); if (ul >= sl && !strcmp(u + ul - sl, suffix)) { dvf_copy(key, 65, dvfp_key_of(p, i), 65); r = 0; break; } }
@@ -257,6 +262,9 @@ static const struct { const char *name; int part; } dvf_expect[] = {
     {"signature-overflow-refused", DP_PLAN},
     {"macro-built-include-refused", DP_PLAN},
     {"product-plain", DP_BUILD},
+    {"build-plan-interfaces", DP_BUILD},
+    {"malformed-plan-refused-before-build", DP_BUILD},
+    {"missing-plan-refused", DP_BUILD},
     {"edit-during-build", DP_BUILD},
     {"killed-builder", DP_BUILD},
     {"deadline", DP_BUILD},
@@ -317,6 +325,7 @@ static void verify_names(int mask) {
     dvf_say("assertion-set-complete", nb == 0, nb ? bad : "every expected assertion of the selected part(s) was run", &npass, &nfail);
 }
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--null-plan-accessor")) return dvfp_count(0);
     char why[300];
     com = sy_env_or("DF_COM", "./unisacc.com"); prod = sy_env("DF_PRODUCT");
     int only_cache_env = (argc == 2 || argc == 3) && !strcmp(argv[1], "--cache-env-controls");
@@ -355,9 +364,9 @@ int main(int argc, char **argv) {
     /* plan and change classes */
     tree(12, 0); void *a = load(1, why); dvf_say("plan-load", a != 0 && dvfp_count(a) >= 3, a ? "units>=3" : why, &npass, &nfail);
     if (!a) return 1;
-    int nc = 0; void *a2 = load(1, why); dvf_say("class-none", dvfp_classify(a, a2, &nc) == 0 && nc == 0, "same tree", &npass, &nfail);
-    tree(14, 0); void *b = load(1, why); dvf_say("class-body", dvfp_classify(a, b, &nc) == 1 && nc >= 1, "one edited unit", &npass, &nfail);
-    tree(14, 1); void *c = load(1, why); dvf_say("class-plan", c && dvfp_classify(b, c, &nc) == 2, "unit added", &npass, &nfail);
+    int nc = 0; void *a2 = load(1, why); dvf_say("class-none", a2 && dvfp_classify(a, a2, &nc) == 0 && nc == 0, a2 ? "same tree" : why, &npass, &nfail);
+    tree(14, 0); void *b = load(1, why); dvf_say("class-body", b && dvfp_classify(a, b, &nc) == 1 && nc >= 1, b ? "one edited unit" : why, &npass, &nfail);
+    tree(14, 1); void *c = load(1, why); dvf_say("class-plan", b && c && dvfp_classify(b, c, &nc) == 2, c ? "unit added" : why, &npass, &nfail);
     { void *bad = 0; wr("leaf.cx", "#pragma cx module leaf\n#define HH \"x.h\"\n#include HH\nint dfx_val(void) { return 1; }\n");
       bad = load(1, why); dvf_say("computed-include-refused", bad == 0 && strstr(why, "computed include"), why, &npass, &nfail); }
     /* interface normalization */
@@ -390,13 +399,42 @@ int main(int argc, char **argv) {
     }
     if (part & DP_BUILD) {
     /* build: edit during compile (event hook), killed builder, deadline */
-    tree(20, 0); void *d = load(1, why); hk_t h = { 0, 1, 0 };
-    int r = run_build(d, sy_now_ms() + 80000, &h, why); dvf_say("edit-during-build", r != 0 && strstr(why, "input changed during compile"), why, &npass, &nfail);
-    tree(21, 0); void *e = load(1, why); hk_t h2 = { 1, 0, 0 };
-    r = run_build(e, sy_now_ms() + 80000, &h2, why); dvf_say("killed-builder", r != 0 && strstr(why, "unit compile failed"), why, &npass, &nfail);
-    tree(22, 0); void *f = load(1, why); hk_t h3 = { 0, 0, 0 };
-    r = run_build(f, sy_now_ms() - 1, &h3, why); dvf_say("deadline", r != 0 && strstr(why, "build deadline"), why, &npass, &nfail);
-    r = run_build(f, sy_now_ms() + 80000, &h3, why); dvf_say("build-ok", r == 0, why, &npass, &nfail);
+    tree(20, 0);
+    void *d = load(1, why);
+    dvf_say("build-plan-interfaces", d && dvfp_count(d) == 3 && dvfp_iface_count(d, 0) == 2 &&
+            dvfp_iface_count(d, 1) == 1 && dvfp_iface_count(d, 2) == 0, d ? "three units, interfaces 2/1/0" : why, &npass, &nfail);
+    if (!d) return 1;
+    char malformed[700];
+    dvf_fmt(malformed, sizeof malformed, "%s/bad-plan.sh", fx);
+    wr("bad-plan.sh", "printf '0\\t%s\\ta.h,,b.h\\n' \"$2\"\n");
+    void *bad = load_from(malformed, 1, why);
+    dvf_say("malformed-plan-refused-before-build", !bad && !strcmp(why, "unknown plan input kind"),
+            bad ? "accepted malformed interface list" : why, &npass, &nfail);
+    dvfp_free(bad);
+    hk_t miss = {1, 1, 0};
+    int r = run_build(0, sy_now_ms() + 80000, &miss, why);
+    dvf_say("missing-plan-refused", r == 1 && !strcmp(why, "missing-plan") && miss.kill_first && !miss.edits,
+            why, &npass, &nfail);
+    hk_t h = {0, 1, 0};
+    r = run_build(d, sy_now_ms() + 80000, &h, why);
+    dvf_say("edit-during-build", r != 0 && strstr(why, "input changed during compile"), why, &npass, &nfail);
+    dvfp_free(d);
+    tree(21, 0);
+    void *e = load(1, why);
+    hk_t h2 = {1, 0, 0};
+    r = e ? run_build(e, sy_now_ms() + 80000, &h2, why) : 1;
+    dvf_say("killed-builder", e && r != 0 && strstr(why, "unit compile failed"), why, &npass, &nfail);
+    if (!e) return 1;
+    dvfp_free(e);
+    tree(22, 0);
+    void *f = load(1, why);
+    hk_t h3 = {0, 0, 0};
+    r = f ? run_build(f, sy_now_ms() - 1, &h3, why) : 1;
+    dvf_say("deadline", f && r != 0 && strstr(why, "build deadline"), why, &npass, &nfail);
+    if (!f) return 1;
+    r = run_build(f, sy_now_ms() + 80000, &h3, why);
+    dvf_say("build-ok", r == 0, why, &npass, &nfail);
+    if (r) { dvfp_free(f); return 1; }
     /* link refusals */
     { char o[700]; dvf_fmt(o, sizeof o, "%s/o/%s.o", cache, dvfp_key_of(f, 0));
       { unsigned char *ob = 0; int64_t on = 0; char to[700]; dvf_fmt(to, sizeof to, "%s/o/tape.o", cache);
@@ -406,6 +444,7 @@ int main(int argc, char **argv) {
       const char *objs[1] = { o }; char dst[700]; dvf_fmt(dst, sizeof dst, "%s/img/x.elf", cache);
       r = dvfl_link(1, objs, dst, why, sizeof why); dvf_say("link-refuse-before-write", r != 0 && sy_access(dst, 0) != 0, why, &npass, &nfail);
       r = dvfl_probe(prod, fx, why, sizeof why); printf("INFO\tprobe\trc=%d %s\n", r, why); }
+    dvfp_free(f);
     }
     if (sliced && (part & (DP_ENV | DP_ENV_SLICES | DP_IMAGE))) tree(22, 0);
     if (part & DP_ENV) {
