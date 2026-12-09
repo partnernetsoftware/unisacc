@@ -1,0 +1,166 @@
+name: native-hello-phases
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Commit that produced the prepared development APE
+        required: true
+        type: string
+      asset_tag:
+        description: Private draft v0.2.19 holding unisacc.com
+        required: true
+        type: string
+      ape_sha256:
+        description: SHA256 of the draft's unisacc.com
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15-intel, cell: osx-x86_64, host: Darwin/x86_64 }
+          - { runner: macos-15, cell: osx-arm64, host: Darwin/arm64 }
+          - { runner: ubuntu-24.04-arm, cell: lnx-arm64, host: Linux/aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    # Draft metadata is visible only with contents:write. Bind the token to the
+    # fetch step, keep the binary runner-local, and never upload it as an artifact.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        timeout-minutes: 1
+        with:
+          persist-credentials: false
+      - name: Fetch and pin a runner-local draft asset
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_TAG: ${{ inputs.asset_tag }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          APE_SHA: ${{ inputs.ape_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$ASSET_TAG" == v0.2.19 && "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$APE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh release view "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          install -d -m 700 "$RUNNER_TEMP/phase-asset"
+          gh release download "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --pattern unisacc.com --dir "$RUNNER_TEMP/phase-asset"
+          printf '%s  %s\n' "$APE_SHA" "$RUNNER_TEMP/phase-asset/unisacc.com" | shasum -a 256 -c -
+      - name: Measure startup, compile and execution
+        timeout-minutes: 4
+        shell: bash
+        env:
+          CELL: ${{ matrix.cell }}
+          HOST: ${{ matrix.host }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          APE_SHA: ${{ inputs.ape_sha256 }}
+        run: |
+          set -euo pipefail
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
+          unset UNISACC_TIME_SCALE
+          test "$(uname -s)/$(uname -m)" = "$HOST"
+          APE="$RUNNER_TEMP/phase-asset/unisacc.com"
+          printf '%s  %s\n' "$APE_SHA" "$APE" | shasum -a 256 -c -
+          chmod 0700 "$APE"
+          work=$(mktemp -d "$RUNNER_TEMP/native-hello.XXXXXXXX")
+          evidence="$RUNNER_TEMP/phase-evidence"
+          mkdir -m 700 "$evidence" "$work/home" "$work/xdg" "$work/tmp"
+          export HOME="$work/home" XDG_CACHE_HOME="$work/xdg" TMPDIR="$work/tmp" LC_ALL=C
+          export UNISACC_RUN_CACHE=0 UNISACC_JOBS=1 UNISA_JOBS=1
+          export UNISACC_TAPE_EXECUTOR_TRACE=1 UNISACC_RR_TIME=1
+          unset UNISACC_APE_SELF UNISACC_APE_PRIVATE UNISA_CONTAINER UNISACC_CONTAINER UNISACC_BOUND_DEADLINE_MONO
+          unset UNISACC_CACHE_DIR UNISACC_E3CACHE
+          printf 'candidate\t%s\nape_sha256\t%s\ncell\t%s\nhost\t%s\nworkflow_sha\t%s\nrun_id\t%s\nattempt\t%s\n' \
+            "$CANDIDATE_SHA" "$APE_SHA" "$CELL" "$HOST" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$evidence/identity.tsv"
+          uname -a > "$evidence/uname.txt"
+          printf 'phase\tbound_s\trc\n' > "$evidence/status.tsv"
+          # Initialize only the watchdog before measuring. Never warm the candidate here.
+          sh tools/bound --helper >/dev/null
+          cd "$work"
+          printf '%s\n' '#include <stdio.h>' 'int main(void){printf("hi %d\n",42);return 0;}' > hello.c
+          printf '%s\n' 'int f(int x){return x*2;}' 'int main(void){return f(21)-42;}' > plain.c
+          printf 'hi 42\n' > expected.txt
+          shasum -a 256 hello.c plain.c > "$evidence/source.sha256"
+          measure() {
+            local phase="$1" bound="$2" rc=0
+            shift 2
+            { time -p sh "$GITHUB_WORKSPACE/tools/bound" "$bound" sh -c '
+                out=$1 err=$2; shift 2; exec "$@" >"$out" 2>"$err"
+              ' phase "$evidence/$phase.stdout" "$evidence/$phase.stderr" "$@"; } 2>"$evidence/$phase.time" || rc=$?
+            printf '%s\t%s\t%s\n' "$phase" "$bound" "$rc" | tee -a "$evidence/status.tsv"
+            return "$rc"
+          }
+          measure version-cold 15 sh "$APE" --version
+          measure version-warm 15 sh "$APE" --version
+          cmp "$evidence/version-cold.stdout" "$evidence/version-warm.stdout"
+          failed=0
+          shopt -s nullglob
+          extracted=("$XDG_CACHE_HOME"/unisacc/unisacc-????????????????)
+          if [[ ${#extracted[@]} == 1 && -x "${extracted[0]}" ]]; then
+            measure version-direct 15 env UNISACC_CONTAINER="$APE" UNISA_CONTAINER="$APE" UNISACC_APE_SELF="$APE" "${extracted[0]}" --version &&
+              cmp "$evidence/version-cold.stdout" "$evidence/version-direct.stdout" || failed=1
+          else
+            printf 'UNMEASURED reason=no-unique-executable-extraction count=%s\n' "${#extracted[@]}" > "$evidence/version-direct.txt"
+          fi
+          inventory() {
+            local phase="$1"
+            {
+              for d in "$XDG_CACHE_HOME/unisacc" "$HOME/.cache/unisacc"; do
+                if [[ -d "$d" ]]; then find "$d" -type f -print; fi
+              done
+            } | LC_ALL=C sort > "$evidence/$phase.cache-files.txt"
+            find "$TMPDIR" -type d \( -name 'unisacc-run.*' -o -name 'unisacc-run-*' \) -print > "$evidence/$phase.run-dirs.txt"
+            printf '%s\t%s\t%s\t%s\n' "$phase" \
+              "$(grep -c '/e3cache/' "$evidence/$phase.cache-files.txt" || true)" \
+              "$(wc -l < "$evidence/$phase.cache-files.txt" | tr -d ' ')" \
+              "$(wc -l < "$evidence/$phase.run-dirs.txt" | tr -d ' ')" >> "$evidence/cache.tsv"
+          }
+          printf 'phase\te3_files\tall_cache_files\ttmp_run_dirs\n' > "$evidence/cache.tsv"
+          inventory after-version
+          # Each -o emits the actual RR_TIME model/inference/output records. Its wall includes launcher cost.
+          export UNISACC_RUN_CACHE=1
+          if measure hello-compile-first 55 sh "$APE" -O0 -o hello hello.c; then
+            inventory after-compile-first
+            measure hello-first-exec 20 ./hello && cmp expected.txt "$evidence/hello-first-exec.stdout" || failed=1
+            measure hello-repeat-exec 20 ./hello && cmp expected.txt "$evidence/hello-repeat-exec.stdout" || failed=1
+          else
+            failed=1
+          fi
+          measure hello-compile-repeat 55 sh "$APE" -O0 -o hello hello.c || failed=1
+          inventory after-compile-repeat
+          export UNISACC_RUN_CACHE=0
+          measure plain-reference 20 sh "$APE" -O0 -o plain plain.c || failed=1
+          if [[ "$HOST" == Darwin/* ]] && command -v sample >/dev/null; then
+            # A separate replicate: sampling must not perturb the baseline compile elapsed times.
+            measure sampled-compile 55 bash -c '
+              ape=$1 evidence=$2
+              sh "$ape" -O0 -o hello.sampled hello.c & pid=$!
+              sleep 0.15
+              if kill -0 "$pid" 2>/dev/null; then
+                sample "$pid" 12 5 -file "$evidence/compile.sample.txt" >"$evidence/sample.log" 2>&1
+                printf "sample_rc=%s\n" "$?" >> "$evidence/sample.log"
+              else
+                printf "UNMEASURED reason=process-finished-before-sampling\n" > "$evidence/sample.log"
+              fi
+              wait "$pid"
+            ' sampled "$APE" "$evidence" || failed=1
+          fi
+          for f in "$evidence"/*.time; do printf '\n%s\n' "${f##*/}"; cat "$f"; done
+          grep -hE '^RR_TIME|^TAPE_EXECUTOR|CACHE_RETAIN.*FALLBACK' "$evidence"/*.stderr || true
+          cat "$evidence/cache.tsv"
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: hello-phases-${{ matrix.cell }}
+          path: ${{ runner.temp }}/phase-evidence/
+          retention-days: 3
+          if-no-files-found: error
