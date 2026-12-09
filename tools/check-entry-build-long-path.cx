@@ -9,6 +9,7 @@
 #pragma unisa use sys.io
 #pragma unisa use sys.env
 #pragma unisa use sys.posix
+#pragma cx use sys.sig
 #pragma unisa use text.text
 #pragma unisa use text.fmt
 #pragma unisa use mem.heap
@@ -22,13 +23,29 @@ static void ck(int ok, const char *name) {
     else { g_fail++; sy_eprintf("FAIL\tentry-build-long-path.%s\n", name); }
 }
 
+static char short_root[32], short_tmp[32];
+static void clean_short_root(void) {
+    if (short_root[0]) (void)sy_remove_all(short_root);
+    if (short_tmp[0]) (void)sy_remove_all(short_tmp);
+}
+
 #define run_cmd np_run_capture
 
 static int plan_stdout(const char *cwd, char **av, char *dst, long cap) {
-    np_result r = {0}; char why[128];
-    int rc = np_run(av, cwd, 0, 25, &r, why, sizeof why);
-    if (rc || r.residue || r.outn >= cap || (r.outn && mm_copy(dst, cap, r.out, r.outn))) rc = -1;
+    static char probe[] = "printf 'PLAN_TMPDIR\\t%s\\n' \"$TMPDIR\" >&2; exec \"$@\"";
+    char *child[] = {"sh", "-c", probe, "plan", av[0], av[1], av[2], av[3], av[4], 0};
+    char env_tmp[64], proof[64], why[128];
+    if (cx_fmt(env_tmp, sizeof env_tmp, "TMPDIR=%s", short_tmp) ||
+        cx_fmt(proof, sizeof proof, "PLAN_TMPDIR\t%s\n", short_tmp)) return -1;
+    char *env[] = {env_tmp, 0};
+    np_result r = {0};
+    int rc = np_run(child, cwd, env, 25, &r, why, sizeof why);
+    long n = tx_len(proof, sizeof proof);
+    if (rc || r.residue || r.errn < n || memcmp(r.err, proof, (size_t)n) ||
+        r.outn >= cap || (r.outn && mm_copy(dst, cap, r.out, r.outn))) rc = -1;
     else { dst[r.outn] = 0; rc = r.rc; }
+    if (rc) sy_eprintf("DIAG_SHORT_PLAN rc=%d child_rc=%d out=%ld err=%.300s\n",
+                      rc, r.rc, r.outn, r.err ? r.err : "");
     np_free(&r);
     return rc;
 }
@@ -77,9 +94,32 @@ int main(int argc, char **argv) {
     char eb_bin[640], base_cx[640], base_bin[640], ctor_cx[640], ctor_bin[640], fail_cx[640], fail_bin[640];
     char outdir[640], outdir2[640], outdir3[640], outdir_short[640], outdir_base[640];
     char p3[640], p3_repo[640], cmd[4096], out[65536], out_base[65536];
-    char short_root[640], short_p3[640];
+    char short_p3[640];
     if (sy_realpath(".", repo, sizeof repo) < 0) return 2;
-    if (sy_mkdtemp(sy_tmpdir(), "eb-lp-", base, sizeof base) != 0) return 2;
+    /* Exercise a long scratch parent even when TMPDIR has its default value. */
+    if (sy_mkdtemp(sy_tmpdir(), "eb-lp-long-parent-fixture-", base, sizeof base) != 0) return 2;
+    if (!timeout_only) {
+        char physical[512];
+        int rc = sy_atexit(clean_short_root);
+        if (!rc) rc = sy_mkdtemp("/tmp", "e-", short_root, sizeof short_root);
+        if (!rc) rc = sy_mkdtemp("/tmp", "t-", short_tmp, sizeof short_tmp);
+        if (rc) {
+            sy_eprintf("REFUSE short-root-unavailable rc=%d\n", rc);
+            (void)sy_remove_all(base);
+            return 2;
+        }
+        const char *dirs[] = {short_root, short_tmp};
+        for (int i = 0; i < 2; i++) {
+            long n = sy_realpath(dirs[i], physical, sizeof physical) < 0 ? -1L :
+                     (long)tx_len(physical, sizeof physical);
+            if (n < 0 || n > 18) {
+                sy_eprintf("REFUSE short-plan-path-length kind=%s len=%ld max=18\n",
+                           i ? "tmpdir" : "root", n);
+                (void)sy_remove_all(base);
+                return 2;
+            }
+        }
+    }
 
     if (cx_fmt(long_root, sizeof long_root,
                "%s/seg01_aaaaaaaaaaaaaaaaaaaaaaaaaaaa/seg02_bbbbbbbbbbbbbbbbbbbbbbbbbbbb/"
@@ -99,7 +139,6 @@ int main(int argc, char **argv) {
         cx_fmt(outdir_base, sizeof outdir_base, "%s/eb_base", base) ||
         cx_fmt(p3, sizeof p3, "%s/unisacc.com", long_root) ||
         cx_fmt(p3_repo, sizeof p3_repo, "%s/unisacc.com", repo) ||
-        cx_fmt(short_root, sizeof short_root, "%s/short", base) ||
         cx_fmt(short_p3, sizeof short_p3, "%s/unisacc.com", short_root) ||
         sy_mkdir_all(long_root, 0755) ||
         sy_mkdir_all(outdir, 0755) || sy_mkdir_all(outdir2, 0755) || sy_mkdir_all(outdir3, 0755) ||
@@ -152,7 +191,7 @@ int main(int argc, char **argv) {
                " cp -a \"$R/cx/.\" \"$L/cx\" && cp -a \"$R/ext/.\" \"$L/ext\" && "
                " cp -a \"$R/build/chain-facts.tsv\" \"$L/build/\" && "
                " cp -a \"$R/tools/bound\" \"$R/tools/bound.c\" \"$R/tools/entry-build.cx\" \"$L/tools/\" && "
-               " cp -L \"$R/unisacc.com\" \"$L/unisacc.com\" && cp -a \"$L\" \"$S\") & p1=$!; "
+               " cp -L \"$R/unisacc.com\" \"$L/unisacc.com\" && cp -a \"$L/.\" \"$S/\") & p1=$!; "
                "(sh ./unisacc.com tools/entry-build.cx -o '%s') & p2=$!; "
                "(if git cat-file -e a30661822:tools/entry-build.cx 2>/dev/null; then "
                "  git show a30661822:tools/entry-build.cx > '%s' && "
@@ -248,6 +287,9 @@ int main(int argc, char **argv) {
         int obj_eq = d1 && d2 && n1 > 0 && n1 == n2 && !memcmp(d1, d2, n1);
         mm_free(d1); mm_free(d2);
         ck(parity_ok && obj_eq, "short-root-plan-and-object-parity");
+        ck(parity_ok && tx_len(base, sizeof base) >= 38 &&
+           tx_len(short_root, sizeof short_root) <= 18 &&
+           tx_len(short_tmp, sizeof short_tmp) <= 18, "historical-plan-parity-with-long-temp-parent");
         vo1[5] = "win/x86_64"; vo2[5] = "win/x86_64";
         vo1[3] = outdir2;
         paths_ok = !cx_fmt(b1, sizeof b1, "%s/bind.o", outdir2);
