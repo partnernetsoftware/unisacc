@@ -62,15 +62,37 @@ static char *cq_find(const char *s, const char *w) {
 static char *cq_p(char *b, size_t n, const char *leaf) { if (cx_fmt(b, n, "%s/%s", cq_wd, leaf)) b[0] = 0; return b; }
 static int cq_failed;
 
-static void cq_row(const char *check, const char *status, int rc, long ms, const char *detail) {
+static int cq_evidence_stream(const char *name, const char *data, size_t len) {
+    static const char hex[] = "0123456789abcdef";
+    char encoded[8192];
+    size_t i, n = len > sizeof encoded / 2 ? sizeof encoded / 2 : len;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)data[i];
+        encoded[2 * i] = hex[c >> 4];
+        encoded[2 * i + 1] = hex[c & 15];
+    }
+    return fprintf(cq_out, " %s_bytes=%ld %s_head_hex=", name, (long)len, name) < 0 ||
+           fwrite(encoded, 1, 2 * n, cq_out) != 2 * n;
+}
+
+static void cq_row_result(const char *check, const char *status, int rc, long ms, const char *detail, const np_result *r) {
     char d[400]; size_t i, n = 0;
     for (i = 0; detail[i] && n + 1 < sizeof d; i++) d[n++] = (detail[i] == '\t' || detail[i] == '\n' || detail[i] == '\r') ? ' ' : detail[i];
     d[n] = 0;
-    if (fprintf(cq_out, "%s\t%s\t%s\t%d\t%ld\t%s\t%s\t%s\n", cq_t, check, status, rc, ms, cq_sha, cq_commit, n ? d : "-") < 0) { fprintf(stderr, "candidate-qualify: evidence write failed\n"); exit(2); }
-    fflush(cq_out);
+    if (fprintf(cq_out, "%s\t%s\t%s\t%d\t%ld\t%s\t%s\t%s", cq_t, check, status, rc, ms, cq_sha, cq_commit, n ? d : "-") < 0 ||
+        (r && tx_eqz(status, "FAIL") && (cq_evidence_stream("stdout", r->out, r->outn) ||
+                                        cq_evidence_stream("stderr", r->err, r->errn))) ||
+        fputc('\n', cq_out) == EOF || fflush(cq_out)) {
+        fprintf(stderr, "candidate-qualify: evidence write failed\n");
+        exit(2);
+    }
     printf("%s\t%s\t%s\trc=%d\tms=%ld\t%s\n", status, check, cq_t, rc, ms, d);
     fflush(stdout);
     if (tx_eqz(status, "FAIL")) cq_failed = 1;
+}
+
+static void cq_row(const char *check, const char *status, int rc, long ms, const char *detail) {
+    cq_row_result(check, status, rc, ms, detail, 0);
 }
 
 /* Runs argv from the root, 55 s for its whole process group.  Returns rc, or -1 when it could not be observed. */
@@ -170,7 +192,7 @@ static void cq_batch(const char *check, char **argv, const char *marker) {
     good = rc == 0 && cq_marker(&r, marker);
     char clock_detail[350]; int mac_clock = tx_eqz(check, "smoke") && !strncmp(cq_t, "osx/", 4);
     if (mac_clock && cq_mac_clock(clock_detail, sizeof clock_detail)) {
-        cq_row(check, "FAIL", 1, sy_now_ms() - t0, clock_detail);
+        cq_row_result(check, "FAIL", 1, sy_now_ms() - t0, clock_detail, &r);
         if (rc >= 0 || r.out || r.err) np_free(&r);
         return;
     }
@@ -192,7 +214,7 @@ static void cq_batch(const char *check, char **argv, const char *marker) {
         else { if (cx_fmt(detail, sizeof detail, "expected rc0 with %s; stderr=%.200s", marker, r.err ? r.err : "")) detail[0] = 0; }
         free(z);
     }
-    cq_row(check, good ? "PASS" : "FAIL", rc, sy_now_ms() - t0, detail);
+    cq_row_result(check, good ? "PASS" : "FAIL", rc, sy_now_ms() - t0, detail, &r);
     if (rc >= 0 || r.out || r.err) np_free(&r);
 }
 
@@ -427,8 +449,9 @@ static int cq_cell(const char *target, const char *out) {
         if (cx_write(rp, src, sizeof src - 1)) { fprintf(stderr, "candidate-qualify: cannot write run.cx\n"); return 2; }
         {   char *v[] = {"sh", "./unisacc.com", rp, 0}; rc = cq_exec(v, &r, w, sizeof w); }
         good = rc == 0 && r.outn == 14 && !memcmp(r.out, "candidate-run\n", 14);
-        cq_row("run", good ? "PASS" : "FAIL", rc, sy_now_ms() - t, good ? "default -run printed the literal" : (rc < 0 ? w : (r.errn ? r.err : "wrong rc or stdout")));
-        if (rc >= 0) np_free(&r); }
+        cq_row_result("run", good ? "PASS" : "FAIL", rc, sy_now_ms() - t,
+                      good ? "default -run printed the literal" : (rc < 0 ? w : (r.errn ? r.err : "wrong rc or stdout")), &r);
+        if (rc >= 0 || r.out || r.err) np_free(&r); }
     cq_stdio_crossunit();
     { char detail[500];long start=sy_now_ms();int ok=cq_stream_parts(detail,sizeof detail,0);
       cq_row("stream-pipe",ok?"PASS":"FAIL",ok?0:1,sy_now_ms()-start,detail); }
@@ -475,7 +498,7 @@ static int cq_aggregate(const char *dir, const char *out) {
                     else if (cell[t][idx][0] && !(idx == 0 && tx_eqz(f[2], "FAIL"))) { invalid++; printf("INVALID\t%s\tduplicate %s\n", cq_target[t], f[1]); }
                     else {
                         { if (cx_fmt(cell[t][idx], sizeof cell[t][idx], "%s", f[2])) cell[t][idx][0] = 0; }
-                        if (!tx_eqz(f[2], "PASS") || cq_find(f[7], "portable subset")) { if (cx_fmt(detail + dn, sizeof detail - dn, "- `%s` %s %s rc=%s: %s\n", cq_target[t], f[1], f[2], f[3], f[7])) return 2; dn += strlen(detail + dn); }
+                        if (!tx_eqz(f[2], "PASS") || cq_find(f[7], "portable subset")) { if (cx_fmt(detail + dn, sizeof detail - dn, "- `%s` %s %s rc=%s: %.399s\n", cq_target[t], f[1], f[2], f[3], f[7])) return 2; dn += strlen(detail + dn); }
                     }
                 }
             }
