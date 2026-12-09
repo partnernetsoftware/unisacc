@@ -349,15 +349,26 @@ static void fl_finish(fl_ctx *x, fl_node *nd, int st, int rc, const char *note) 
 /* exec operator: start ND's child in its own process group. 0 started, else node failed (event written). */
 static int fx_start(fl_ctx *x, fl_node *nd) {
     static char buf[1 << 17];
-    char *argv[FL_MAX_ARGV + 1], key[16], cwd[1024], sin[2600], sn[256], po[2600], pe[2600], **env = 0, why[300];
-    long off = 0; int na = 0, r, ne = 0, i, base = 0, ofd = -1, efd = -1, ifd = -1;
+    char **argv = 0, key[16], cwd[1024], sin[2600], sn[256], po[2600], pe[2600], **env = 0, why[300];
+    long off = 0; int na = 0, argv_cap = 64, r, ne = 0, i, base = 0, ofd = -1, efd = -1, ifd = -1;
     sy_spawn_t o;
     why[0] = 0;
-    for (na = 0; na < FL_MAX_ARGV; na++) {
+    argv = mm_alloc((long)(argv_cap + 1) * (long)sizeof(char *));
+    if (!argv) { fl_say(why, sizeof why, "out of memory"); goto bad; }
+    for (na = 0; ; na++) {
         fl_say(key, sizeof key, "a%d", na);
         r = fl_arg(nd->args, key, 0, buf + off, (long)sizeof buf - off);
         if (r == -1) break;
         if (r == -2) { fl_say(why,sizeof why, "argv too long, or the file of %s@= is unreadable", key); goto bad; }
+        if (na >= argv_cap) {
+            int ncap = argv_cap * 2;
+            char **na_v = mm_alloc((long)(ncap + 1) * (long)sizeof(char *));
+            if (!na_v) { fl_say(why, sizeof why, "out of memory"); goto bad; }
+            for (i = 0; i < na; i++) na_v[i] = argv[i];
+            mm_free(argv);
+            argv = na_v;
+            argv_cap = ncap;
+        }
         argv[na] = buf + off; off += r + 1;
     }
     argv[na] = 0;
@@ -417,7 +428,8 @@ static int fx_start(fl_ctx *x, fl_node *nd) {
     r = sy_proc_spawn(&o, &nd->child);
     sy_close(ofd); sy_close(efd); if (ifd >= 0) sy_close(ifd);
     if (env) mm_free(env);
-    if (r < 0) { fl_say(why,sizeof why, "spawn %.200s failed (%d)", argv[0], r); fl_finish(x, nd, FL_FAIL, 127, why); return 1; }
+    if (r < 0) { fl_say(why,sizeof why, "spawn %.200s failed (%d)", argv[0], r); mm_free(argv); fl_finish(x, nd, FL_FAIL, 127, why); return 1; }
+    mm_free(argv);
     nd->state = FL_RUNNING;
     return 0;
 bad:
@@ -425,6 +437,7 @@ bad:
     if (efd >= 0) sy_close(efd);
     if (ifd >= 0) sy_close(ifd);
     if (env) mm_free(env);
+    if (argv) mm_free(argv);
     nd->t0 = sy_now_ms();
     fl_evt(x, nd, FL_RUNNING, 0, 0, "exec");
     fl_finish(x, nd, FL_FAIL, 2, why);
