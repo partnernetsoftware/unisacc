@@ -1072,6 +1072,8 @@ tape_run_x86_64:
     testb $1,3(%rsp)
     jz .Lrun_host
     movq 8(%rsp),%rdi
+    cmpq $37,%rdi
+    je .Lrun_token_scan
     cmpq $15,%rdi
     ja .Lrun_host
     cmpq $7,%rdi
@@ -1232,6 +1234,103 @@ tape_run_x86_64:
 .Lrun_fstat_done:
     addq $80,%rsp
     jmp .Lrun_sys_result
+.Lrun_token_scan:
+    movq 48(%rsp,%rcx,8),%rsi
+    movq 48(%rsp,%rdx,8),%r9
+    movzbl 5(%rsp),%ecx
+    andl $15,%ecx
+    movq 48(%rsp,%rcx,8),%r8
+    cmpq $256,%r9
+    ja .Lrun_memory
+    movq 72(%r12),%rdx
+    testq %rdx,%rdx
+    jz .Lrun_memory
+    movq %rsi,%rcx
+    subq %rdx,%rcx
+    movq 16(%r12),%rdx
+    subq %r9,%rdx
+    jb .Lrun_memory
+    cmpq %rdx,%rcx
+    ja .Lrun_memory
+    xorl %ecx,%ecx
+    leaq .Ltoken_id_bytes(%rip),%rdi
+    movl %r8d,%eax
+    shrq $32,%r8
+    jnz .Lrun_operand_mode
+.Lrun_token_loop:
+    cmpq %r9,%rcx
+    je .Lrun_token_done
+    movzbl (%rsi,%rcx),%edx
+    cmpb $0,(%rdi,%rdx)
+    je .Lrun_token_done
+    imull $33,%eax,%eax
+    addl %edx,%eax
+    incq %rcx
+    jmp .Lrun_token_loop
+.Lrun_token_done:
+    shlq $32,%rcx
+    orq %rcx,%rax
+    jmp .Lrun_sys_result
+.Lrun_operand_mode:
+    cmpq $2,%r8
+    ja .Lrun_host
+    xorl %eax,%eax
+.Lrun_operand_next:
+    cmpq %r9,%rcx
+    je .Lrun_token_done
+    movzbl (%rsi,%rcx),%edx
+    leaq 1(%rcx),%r10
+    movzbl (%rdi,%rdx),%r11d
+    testl %r11d,%r11d
+    jz .Lrun_operand_sep
+    cmpl $3,%r11d
+    jne .Lrun_operand_tail
+    cmpq $2,%r8
+    jne .Lrun_token_done
+    cmpl $114,%edx
+    je .Lrun_operand_reg
+    cmpl $116,%edx
+    je .Lrun_operand_reg
+    cmpl $118,%edx
+    jne .Lrun_token_done
+.Lrun_operand_reg:
+    cmpq %r9,%r10
+    je .Lrun_token_done
+    movzbl (%rsi,%r10),%edx
+    subl $48,%edx
+    cmpl $9,%edx
+    ja .Lrun_token_done
+    incq %r10
+.Lrun_operand_tail:
+    cmpq %r9,%r10
+    je .Lrun_token_done
+    movzbl (%rsi,%r10),%edx
+    cmpb $0,(%rdi,%rdx)
+    je .Lrun_operand_advance
+    incq %r10
+    jmp .Lrun_operand_tail
+.Lrun_operand_sep:
+    cmpl $34,%edx
+    je .Lrun_token_done
+.Lrun_operand_advance:
+    movq %r10,%rcx
+    jmp .Lrun_operand_next
+.pushsection .rodata
+.Ltoken_id_bytes:
+    .zero 36
+    .byte 1
+    .zero 9
+    .byte 1
+    .zero 1
+    .fill 10,1,1
+    .zero 7
+    .fill 26,1,3
+    .zero 4
+    .byte 3
+    .zero 1
+    .fill 26,1,3
+    .zero 133
+.popsection
 .Lrun_mem_builtin:
     movq 48(%rsp,%rcx,8),%rsi
     movq 48(%rsp,%rdx,8),%rdx

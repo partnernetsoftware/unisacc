@@ -45,6 +45,9 @@ long __tape_mem_copy(void *dst, const void *src, long n) { (void)dst; (void)src;
 long __tape_mem_cmp(const void *a, const void *b, long n) { (void)a; (void)b; (void)n; return 0; }
 long __tape_mem_chr(const void *buf, long byte_val, long n) { (void)buf; (void)byte_val; (void)n; return -1; }
 long __tape_mem_set(void *dst, long byte_val, long n) { (void)dst; (void)byte_val; (void)n; return 0; }
+unsigned long long __tape_token_scan(const void *buf, unsigned long long n, unsigned long long mode_hash) {
+    (void)buf; (void)n; return mode_hash & 0xffffffffULL;
+}
 
 /* Per-unit symbol hash table (backed by .bss or persistent buf scratch) */
 static int s_hat[TLNK_UNIT_HASH];
@@ -651,6 +654,30 @@ static void tl_name(TlOut *o, const char *s, int n, int u) {
     tl_os(o, s, n);
 }
 
+/* Scan spans always belong to the request block copied into linear guest
+ * memory by tape_unit_call_bytes_inout, never to a guest mmap region. */
+static long long tl_token(const char *b, long long p, long long e, unsigned int *hash) {
+    unsigned int h = 5381U;
+    for (;;) {
+        unsigned long long n = (unsigned long long)(e - p);
+        if (n > 256ULL) n = 256ULL;
+        unsigned long long token = __tape_token_scan(b + p, n, h);
+        unsigned long long used = token >> 32;
+        h = (unsigned int)token;
+        p += (long long)used;
+        if (used < n || p == e) break;
+    }
+    *hash = h;
+    return p;
+}
+
+static long long tl_operand_prefix(const char *b, long long p, long long e, int has_vreg) {
+    unsigned long long n = (unsigned long long)(e - p);
+    if (n > 256ULL) n = 256ULL;
+    unsigned long long mode = has_vreg ? 1ULL : 2ULL;
+    return p + (long long)(__tape_token_scan(b + p, n, mode << 32) >> 32);
+}
+
 static void tl_operands(TlOut *o, const char *t, int seg, int p, int e, int u) {
     int q, m;
     const unsigned char *idtab;
@@ -664,6 +691,8 @@ static void tl_operands(TlOut *o, const char *t, int seg, int p, int e, int u) {
     if (!g_idtab_ready) tl_init_idtab();
     idtab = g_idtab;
     while (p < e) {
+        p = (int)tl_operand_prefix(t, p, e, has_vreg);
+        if (p == e) break;
         unsigned char c0 = (unsigned char)t[p];
         unsigned char tc = idtab[c0];
         if (tc & 2) {
@@ -675,12 +704,7 @@ static void tl_operands(TlOut *o, const char *t, int seg, int p, int e, int u) {
                 while (p < e && idtab[(unsigned char)t[p]]) p++;
                 continue;
             }
-            hv = 5381u * 33u + (unsigned int)c0;
-            q = p + 1;
-            while (q < e && idtab[(unsigned char)t[q]]) {
-                hv = hv * 33u + (unsigned int)(unsigned char)t[q];
-                q++;
-            }
+            q = (int)tl_token(t, p, e, &hv);
             m = q - p;
             if (c0 == 95) {
                 if (m == 8 && tl_same(t + p, 8, "__init_u", 8)) {
@@ -1180,6 +1204,8 @@ static void tl_dscan(const TlState *st, long long i, long long e, int mode, int 
         p = q;
     }
     while (p < e) {
+        p = tl_operand_prefix(b, p, e, g_dce_has_vreg);
+        if (p == e) break;
         unsigned char c0 = (unsigned char)b[p];
         unsigned char tc = idtab[c0];
         if (tc & 2) {
@@ -1193,12 +1219,8 @@ static void tl_dscan(const TlState *st, long long i, long long e, int mode, int 
                 p++;
                 continue;
             }
-            unsigned int h = 5381u * 33u + (unsigned int)c0;
-            q = p + 1;
-            while (q < e && idtab[(unsigned char)b[q]]) {
-                h = h * 33u + (unsigned int)(unsigned char)b[q];
-                q++;
-            }
+            unsigned int h;
+            q = tl_token(b, p, e, &h);
             m = (int)(q - p);
             k = (int)(h & (unsigned int)g_dmask);
             while (g_dh[k]) {
