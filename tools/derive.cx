@@ -53,8 +53,8 @@
 #define MAXR 64
 #define MAXTOK 40
 #define MAXSNAP 512
-enum { ST_SKIPPED, ST_OK, ST_DRIFT, ST_REFUSED, ST_TIMEOUT, ST_WROTE, ST_NEEDS_BUMP, ST_NOTRUN, ST_IDENTICAL };
-static const char *stname[] = {"SKIPPED", "OK", "DRIFT", "REFUSED", "TIMEOUT", "WROTE", "NEEDS_BUMP", "NOTRUN", "IDENTICAL"};
+enum { ST_SKIPPED, ST_OK, ST_DRIFT, ST_REFUSED, ST_TIMEOUT, ST_WROTE, ST_NEEDS_BUMP, ST_NOTRUN, ST_IDENTICAL, ST_INDEX_ONLY };
+static const char *stname[] = {"SKIPPED", "OK", "DRIFT", "REFUSED", "TIMEOUT", "WROTE", "NEEDS_BUMP", "NOTRUN", "IDENTICAL", "INDEX_ONLY"};
 typedef struct {
     char name[64], gen[200], chk[500], wr[500], outs[700], ins[2048], why[300];
     int order, bound, sel, pid, fd, rc, status, done, pathset, weight;
@@ -453,7 +453,7 @@ static int summary(long t0) {
     int i, ok = 0, drift = 0, refused = 0, skipped = 0;
     for (i = 0; i < nr; i++) {
         int s = rows[i].status;
-        if (s == ST_OK || s == ST_WROTE || s == ST_IDENTICAL) ok++;
+        if (s == ST_OK || s == ST_WROTE || s == ST_IDENTICAL || s == ST_INDEX_ONLY) ok++;
         else if (s == ST_DRIFT || s == ST_NEEDS_BUMP) drift++;
         else if (s == ST_REFUSED || s == ST_TIMEOUT) refused++;
         else skipped++;
@@ -647,6 +647,25 @@ static void touched_print(void) {
 }
 static int usage(void) { sy_printf("usage: derive.cx -- --check|--write [--only NAME,...] [--changed PATH...] [--index] [--manifest FILE] [--full] [--input-facts FILE] [--cache-dir DIR] [--touched FILE] [--plan|--prepare-native]\n"); return 2; }
 
+static int bump_pending_status(const char *out) {
+    const char *p = out;
+    if (!p) return ST_WROTE;
+    while (*p) {
+        const char *e = p;
+        while (*e && *e != '\n') e++;
+        if (e - p >= 13 && !memcmp(p, "BUMP_PENDING\t", 13)) {
+            long len = (long)(e - p);
+            if (tx_find(p, len, "\tbumped=0\t", 10) >= 0) {
+                if (tx_find(p, len, "\tworktree_differs=yes\t", 22) >= 0) return ST_INDEX_ONLY;
+                return ST_IDENTICAL;
+            }
+            return ST_WROTE;
+        }
+        p = *e ? e + 1 : e;
+    }
+    return ST_WROTE;
+}
+
 int main(int argc, char **argv) {
     int prepare_only = 0;
     const char *mf = "exec/facts/derive.tsv", *only = 0; char **changed = 0; int nchanged = 0, has_changed = 0, index = 0, mode = 0;
@@ -735,7 +754,8 @@ int main(int argc, char **argv) {
             }
             if (mode == 1) r->status = classify(r->rc);
             else if (seq(r->wr, "-")) { r->status = classify(r->rc); if (r->status == ST_DRIFT) r->status = ST_NEEDS_BUMP; }
-            else r->status = r->rc == 0 ? ST_WROTE : r->rc == 142 ? ST_TIMEOUT : ST_REFUSED;
+            else if (r->rc == 0) r->status = bump_pending_status(r->out);
+            else r->status = r->rc == 142 ? ST_TIMEOUT : ST_REFUSED;
             report(r);
         }
         return summary(t0);
@@ -769,6 +789,7 @@ int main(int argc, char **argv) {
                 r->status = ST_WROTE;
                 run_group(g, 1);
                 if (r->rc != 0) { r->status = r->rc == 142 ? ST_TIMEOUT : ST_REFUSED; failed_at = i; }
+                else r->status = bump_pending_status(r->out);
             }
             report(r);
             if (failed_at >= 0) restore();

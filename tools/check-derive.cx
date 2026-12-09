@@ -39,6 +39,17 @@ static int file_is(const char *rel, const char *want) {
     return t && (long)m == tx_len(want, 4096) && mm_same(t, want, (long)m);
 }
 static void rm(const char *rel) { char p[500]; cx_fmt(p, sizeof p, "%s/%s", dir, rel); unlink(p); }
+static int run_sh(const char *cmd) {
+    char *v[4]; char *o = 0; size_t n = 0; int rc;
+    v[0] = "sh"; v[1] = "-c"; v[2] = (char *)cmd; v[3] = 0;
+    rc = cx_runv_timeout(v, 60, &o, &n);
+    out[0] = 0;
+    if (o) {
+        long k = (long)n; if (k >= (long)sizeof out) k = (long)sizeof out - 1;
+        mm_copy(out, (long)sizeof out, o, k); out[k] = 0; mm_free(o);
+    }
+    return rc;
+}
 static long elapsed(void) {
     const char *k = "elapsed_ms="; long hn = tx_len(out, 200000), i, v = 0;
     for (i = 0; i + 11 <= hn; i++) if (mm_same(out + i, k, 11)) { i += 11; while (out[i] >= '0' && out[i] <= '9') v = v * 10 + (out[i++] - '0'); return v; }
@@ -395,6 +406,75 @@ int main(int argc,char**argv) {
     }
     ck(rc == 0 && hasl(out, "DERIVE\ta\tOK\t3\n") && hasl(out, "DERIVE\tb\tSKIPPED\t0") && hasl(out, "DERIVE\tc\tSKIPPED\t0") &&
        hasl(out, "DERIVE_SUMMARY\tok=1\tdrift=0\trefused=0\tskipped=2\t"), "from-run-unselected-rc0");
+    /* --write BUMP_PENDING: bumped=0 + worktree_differs=no -> IDENTICAL; bumped=0 + worktree_differs=yes -> INDEX_ONLY; bumped=1 -> WROTE */
+    {   char mfb[1024], b0[512], b1[512], b2[512];
+        cx_fmt(b0, sizeof b0, "%s/bp0.sh", dir); cx_fmt(b1, sizeof b1, "%s/bp1.sh", dir); cx_fmt(b2, sizeof b2, "%s/bp2.sh", dir);
+        cx_write(b0, "#!/bin/sh\nprintf 'BUMP_PENDING\\tok\\tbumped=0\\tunchanged=1\\tview=index\\tworktree_differs=no\\t-\\n'\nexit 0\n", 102);
+        cx_write(b1, "#!/bin/sh\nprintf 'BUMP_PENDING\\tok\\tbumped=1\\tunchanged=0\\tview=index\\tworktree_differs=no\\t-\\n'\nexit 0\n", 102);
+        cx_write(b2, "#!/bin/sh\nprintf 'BUMP_PENDING\\tok\\tbumped=0\\tunchanged=1\\tview=index\\tworktree_differs=yes\\t-\\n'\nexit 0\n", 103);
+        cx_fmt(mfb, sizeof mfb,
+               "bp0\tfake/bp0\tsh %s\tsh %s\t%s/bp0.out\t-\t1\t20\n"
+               "bp1\tfake/bp1\tsh %s\tsh %s\t%s/bp1.out\t-\t2\t20\n"
+               "bp2\tfake/bp2\tsh %s\tsh %s\t%s/bp2.out\t-\t3\t20\n", b0, b0, dir, b1, b1, dir, b2, b2, dir);
+        put("derive.tsv", mfb);
+        rc = runm("--write");
+        ck(rc == 0 && hasl(out, "DERIVE\tbp0\tIDENTICAL\t") && !hasl(out, "DERIVE\tbp0\tWROTE\t"), "write-bumped0-reports-identical");
+        ck(rc == 0 && hasl(out, "DERIVE\tbp1\tWROTE\t"), "write-bumped1-reports-wrote");
+        ck(rc == 0 && hasl(out, "DERIVE\tbp2\tINDEX_ONLY\t") && !hasl(out, "DERIVE\tbp2\tWROTE\t") && !hasl(out, "DERIVE\tbp2\tIDENTICAL\t"), "write-bumped0-wt-diff-reports-index-only");
+    }
+    /* real layer-api.cx --bump-pending on a private git repo with two packages:
+     * (1) pkg A staged + pkg B unstaged -> rc 0, bumped=1, worktree_differs=yes, pkg B BUMP line marks worktree_differs=yes;
+     * (2) only pkg B unstaged -> rc 0, bumped=0, worktree_differs=yes -> derive --write maps to INDEX_ONLY;
+     * (3) same package (pkg A) staged + unstaged -> rc 2 dirty-package-path refusal. */
+    {   char cmd[4096], repo[512], mf2[512];
+        cx_fmt(repo, sizeof repo, "%s/realrepo", dir);
+        cx_fmt(mf2, sizeof mf2, "%s/real-derive.tsv", dir);
+        cx_fmt(cmd, sizeof cmd,
+               "set -e; R='%s'; rm -rf \"$R\"; mkdir -p \"$R/build/layer-api\" \"$R/pkg/a\" \"$R/pkg/b\" \"$R/tools\"; "
+               "cp tools/bound tools/bound.c \"$R/tools/\"; "
+               "printf '#pragma cx module pkg.a\\nint fa(void) { return 1; }\\n' > \"$R/pkg/a/a.cx\"; "
+               "printf '#pragma cx module pkg.b\\nint fb(void) { return 2; }\\n' > \"$R/pkg/b/b.cx\"; "
+               "printf '# pkg\\tversion\\tapi_sha\\troots\\texclude\\tdeps\\tnote\\topaque\\tfrozen\\n"
+               "pkg.a\\t0.1.0\\t0000000000000000000000000000000000000000000000000000000000000000\\tpkg/a\\t-\\t-\\ta\\t-\\t-\\n"
+               "pkg.b\\t0.1.0\\t0000000000000000000000000000000000000000000000000000000000000000\\tpkg/b\\t-\\t-\\tb\\t-\\t-\\n' > \"$R/build/tlib-packages.tsv\"; "
+               "git -C \"$R\" init -q; git -C \"$R\" config user.email t@t; git -C \"$R\" config user.name t; "
+               "git -C \"$R\" add .; git -C \"$R\" commit -q -m init; "
+               "ln -s \"$PWD/unisacc.com\" \"$R/unisacc.com\"; "
+               "sh ./unisacc.com tools/layer-api.cx -- --bump-pending --root \"$R\" >/dev/null; "
+               "git -C \"$R\" add build; git -C \"$R\" commit -q -m adopted; "
+               "printf '#pragma cx module pkg.b\\nint fb(void) { return 22; }\\n' > \"$R/pkg/b/b.cx\"; "
+               "sh ./unisacc.com tools/layer-api.cx -- --bump-pending --root \"$R\"", repo);
+        rc = run_sh(cmd);
+        ck(rc == 0 && hasl(out, "BUMP\tpkg.b\tunchanged\t") && hasl(out, "worktree_differs=yes") &&
+           hasl(out, "BUMP_PENDING\tok\tbumped=0\tunchanged=2\tview=index\tworktree_differs=yes\t-"),
+           "real-layer-api-only-unstaged-rc0-wt-diff");
+        cx_fmt(cmd, sizeof cmd,
+               "layer-api\ttools/layer-api.cx\tsh ./unisacc.com tools/layer-api.cx -- --check --root %s\tsh ./unisacc.com tools/layer-api.cx -- --bump-pending --root %s\t%s/build/tlib-packages.tsv\t-\t1\t60\n",
+               repo, repo, repo);
+        cx_write(mf2, cmd, (size_t)tx_len(cmd, sizeof cmd));
+        cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/derive.cx -- --write --manifest %s", mf2);
+        rc = run_sh(cmd);
+        ck(rc == 0 && hasl(out, "DERIVE\tlayer-api\tINDEX_ONLY\t") && !hasl(out, "DERIVE\tlayer-api\tIDENTICAL\t") && !hasl(out, "DERIVE\tlayer-api\tWROTE\t"),
+           "real-derive-only-unstaged-maps-index-only");
+        cx_fmt(cmd, sizeof cmd,
+               "set -e; R='%s'; "
+               "printf '#pragma cx module pkg.a\\nint fa(void) { return 11; }\\n' > \"$R/pkg/a/a.cx\"; "
+               "git -C \"$R\" add pkg/a/a.cx; "
+               "sh ./unisacc.com tools/layer-api.cx -- --bump-pending --root \"$R\"", repo);
+        rc = run_sh(cmd);
+        ck(rc == 0 && hasl(out, "BUMP\tpkg.b\tunchanged\t") && hasl(out, "worktree_differs=yes") &&
+           hasl(out, "BUMP_PENDING\tok\tbumped=1\tunchanged=1\tview=index\tworktree_differs=yes\t-"),
+           "real-layer-api-foreign-unstaged-not-blocking");
+        cx_fmt(cmd, sizeof cmd,
+               "set -e; R='%s'; "
+               "printf '#pragma cx module pkg.a\\nint fa(void) { return 12; }\\n' > \"$R/pkg/a/a.cx\"; "
+               "git -C \"$R\" add pkg/a/a.cx; "
+               "printf '#pragma cx module pkg.a\\nint fa(void) { return 13; }\\n' > \"$R/pkg/a/a.cx\"; "
+               "sh ./unisacc.com tools/layer-api.cx -- --bump-pending --root \"$R\"", repo);
+        rc = run_sh(cmd);
+        ck(rc == 2 && hasl(out, "REFUSE\tpkg.a\tdirty-package-path\tpkg/a/a.cx"),
+           "real-layer-api-same-pkg-dirty-refused");
+    }
     sy_printf("DERIVE_CHECK\tok=%d\tfailed=%d\n", nok, failed);
     return failed ? 1 : 0;
 }
