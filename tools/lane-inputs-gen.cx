@@ -167,29 +167,43 @@ static void load_cand_rules(const char *root) {
     if (!c_nrules) die("cand-manifest-empty");
 }
 
-static void walk_cand(const char *root, const char *rel, int depth, StrVec *out) {
-    if (depth > 64) die("cand-depth");
-    char full[4400];
-    if (cx_fmt(full, sizeof full, "%s/%s", root, rel)) die("path-bound");
+static void list_candidate_paths(const char *root, StrVec *out) {
+    char dotgit[4400], scratch[4400], why[512];
     sy_stat_t st;
-    int rc = sy_lstat(full, &st);
-    if (rc == -ENOENT) return;
-    if (rc) die("cand-lstat");
-    if (st.kind != 'd') {
-        if (cand_listed(rel)) sv_push(out, rel, strlen(rel));
-        return;
+    if (cx_fmt(dotgit, sizeof dotgit, "%s/.git", root)) die("git-path");
+    int sr = sy_lstat(dotgit, &st);
+    if (sr && sr != -ENOENT) die("git-path-stat");
+    const char *git_dir = sy_env("GIT_DIR");
+    int archive = sr == -ENOENT && !(git_dir && *git_dir);
+    np_result r = {0};
+    char *tracked[] = { "git", "-C", (char *)root, "ls-files", "-z", 0 };
+    char *untracked[] = { "git", "--git-dir", scratch, "--work-tree", (char *)root,
+                          "ls-files", "--others", "--exclude-per-directory=.gitignore", "-z", 0 };
+    if (archive) {
+        /* Give Git an empty index so archive walks honor the same nested ignore syntax. */
+        if (sy_mkdtemp(sy_tmpdir(), "lane-inputs-archive-", scratch, sizeof scratch)) die("archive-git-scratch");
+        char *init[] = { "git", "init", "--quiet", "--bare", "--template=", scratch, 0 };
+        int bad = np_run(init, root, 0, 10, &r, why, sizeof why) || r.rc || r.residue;
+        np_free(&r);
+        r = (np_result){0};
+        if (bad) {
+            sy_remove_all(scratch);
+            die("archive-git-init");
+        }
     }
-    sy_dir_t d;
-    if (sy_dir_open(&d, full)) die("cand-opendir");
-    int next;
-    while ((next = sy_dir_next(&d)) == 1) {
-        if (tx_eqz(d.name, ".") || tx_eqz(d.name, "..")) continue;
-        char sub[4400];
-        if (cx_fmt(sub, sizeof sub, "%s/%s", rel, d.name)) die("path-bound");
-        walk_cand(root, sub, depth + 1, out);
+    int bad = np_run(archive ? untracked : tracked, root, 0, 30, &r, why, sizeof why) ||
+              r.rc || r.residue || (r.outn && !r.out);
+    if (archive && sy_remove_all(scratch)) die("archive-git-cleanup");
+    if (bad) {
+        np_free(&r);
+        die("git-ls-files-failed");
     }
-    sy_dir_close(&d);
-    if (next < 0) die("cand-readdir");
+    for (size_t at = 0; at < r.outn; ) {
+        size_t n = strlen(r.out + at);
+        if (n && cand_listed(r.out + at)) sv_push(out, r.out + at, n);
+        at += n + 1;
+    }
+    np_free(&r);
 }
 
 static int is_ext_dir_link(const char *path) {
@@ -412,27 +426,7 @@ static void generate_tsv(const char *root, np_buf *out) {
     /* 3. Remaining APE/model-package inputs from tools/candidate-trigger-inputs.tsv (minus SID and pure-B) */
     load_cand_rules(root);
     StrVec cand_all = {0};
-    char gitp[4400];
-    sy_stat_t gst;
-    if (cx_fmt(gitp, sizeof gitp, "%s/.git", root)) die("git-path");
-    if (sy_lstat(gitp, &gst) == 0) {
-        char *gv[] = { "git", "-C", (char *)root, "ls-files", "-z", 0 };
-        np_result gr = {0};
-        if (np_run(gv, root, 0, 30, &gr, why, sizeof why) || gr.rc != 0 || !gr.out) {
-            np_free(&gr);
-            die("git-ls-files-failed");
-        }
-        for (size_t at = 0; at < gr.outn; ) {
-            size_t kl = strlen(gr.out + at);
-            if (kl > 0 && cand_listed(gr.out + at)) sv_push(&cand_all, gr.out + at, kl);
-            at += kl + 1;
-        }
-        np_free(&gr);
-    } else {
-        for (int i = 0; i < c_nrules; i++) {
-            if (!tx_eqz(c_rules[i].kind, "exclude")) walk_cand(use_root, c_rules[i].path, 0, &cand_all);
-        }
-    }
+    list_candidate_paths(root, &cand_all);
     if (has_view) rm_view_tree(view, 0);
     sv_sort_uniq(&cand_all);
 
