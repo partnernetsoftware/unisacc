@@ -886,6 +886,38 @@ int main(int argc, char **argv) {
     ck(rc == 2 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tSTALE") && ckk_has(out, sizeof out, "patch-sha-mismatch"),
        "receipt-one-byte-patch-change-stale");
 
+    /* unit (c): flock(LOCK_EX|LOCK_NB) slot lock held for worker lifetime */
+    cx_fmt(sc, sizeof sc,
+           "mkdir -p %s/slk/slot-0 %s/slk/m && "
+           "printf 'par\\t1\\nmin\\t0.60\\ncheck\\ttrue\\n' > %s/slk/conf.tsv && "
+           "printf '' > %s/slk/mutants.tsv && "
+           "flock -x %s/slk/slot-0.lock sh -c 'echo $$ > %s/slk/h.pid; exec sleep 30' & sleep 0.2; "
+           "sh ./unisacc.com tools/mutation-gate.cx -- worker --out %s/slk --slot 0 2>&1; RC=$?; "
+           "HP=$(cat %s/slk/h.pid 2>/dev/null); [ -n \"$HP\" ] && kill -9 \"$HP\" 2>/dev/null; wait 2>/dev/null; exit $RC",
+           T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "slot lock busy"), "unit-c-live-flock-holder-refused");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- worker --out %s/slk --slot 0 2>&1", T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 0 && ckk_has(out, sizeof out, "MG_WORKER slot=0"), "unit-c-killed-holder-releases-flock");
+    cx_fmt(sc, sizeof sc,
+           "mkdir -p %s/slk2/slot-0 %s/slk2/m && "
+           "printf 'exit 0\\n' > %s/slk2/slot-0/unisacc.com && "
+           "printf 'int f(void){return 1;}\\n' > %s/slk2/slot-0/a.c && "
+           "printf 'par\\t1\\nmin\\t0.60\\ncheck\\tsleep 0.1\\n' > %s/slk2/conf.tsv && "
+           "printf '0\\ta.c\\t1\\top\\td\\n' > %s/slk2/mutants.tsv && "
+           "printf 'int f(void){return 2;}' > %s/slk2/m/0.line && "
+           "ok=0; for k in $(seq 1 20); do "
+           "  sh ./unisacc.com tools/mutation-gate.cx -- worker --out %s/slk2 --slot 0 >/dev/null 2>&1 & P1=$!; "
+           "  sh ./unisacc.com tools/mutation-gate.cx -- worker --out %s/slk2 --slot 0 >/dev/null 2>&1 & P2=$!; "
+           "  wait $P1; R1=$?; wait $P2; R2=$?; "
+           "  if { [ $R1 -eq 0 ] && [ $R2 -eq 2 ]; } || { [ $R1 -eq 2 ] && [ $R2 -eq 0 ]; }; then ok=$((ok+1)); fi; "
+           "done; echo CONC_OK=$ok; test $ok -eq 20",
+           T, T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 45);
+    ck(rc == 0 && ckk_has(out, sizeof out, "CONC_OK=20"), "unit-c-concurrent-pair-20x-one-wins");
+
     ck(quality_fixture(0) == 0, "quality-fixture-ready");
     execution_fixture();
     scope_product_fixture();

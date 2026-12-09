@@ -1074,14 +1074,60 @@ static size_t subst_probe(char *dst, size_t cap, const char *src, size_t sn, con
     return k;
 }
 
+static int mg_proc_start(int pid, char *out, size_t cap) {
+    char p[64]; size_t n = 0; char *b;
+    if (pid <= 0 || cap < 2) return -1;
+    out[0] = 0;
+    cx_fmt(p, sizeof p, "/proc/%d/stat", pid);
+    b = slurp(p, &n);
+    if (!b) return -1;
+    const char *rp = strrchr(b, ')');
+    if (!rp) { mm_free(b); return -1; }
+    const char *q = rp + 1;
+    int col = 0;
+    while (*q && col < 20) {
+        while (*q == ' ') q++;
+        if (!*q) break;
+        col++;
+        if (col == 20) {
+            const char *e = q; while (*e && *e != ' ' && *e != '\n') e++;
+            size_t l = (size_t)(e - q);
+            if (l > 0 && l < cap) { cp(out, (long)cap, q, (long)l); out[l] = 0; mm_free(b); return 0; }
+            break;
+        }
+        while (*q && *q != ' ') q++;
+    }
+    mm_free(b);
+    return -1;
+}
+
+static int mg_acquire_slot_lock(const char *slock) {
+    int fd = sy_open(slock, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) die2("slot lock open failed", slock);
+    /* LOCK_EX (2) | LOCK_NB (4) = 6; kernel releases automatically on process death */
+    if (sy_flock(fd, 6) != 0) {
+        sy_close(fd);
+        die2("slot lock busy", slock);
+    }
+    char my_st[64], body[128]; my_st[0] = 0;
+    int my_pid = sy_pid();
+    (void)mg_proc_start(my_pid, my_st, sizeof my_st);
+    cx_fmt(body, sizeof body, "pid\t%d\nstart\t%s\n", my_pid, my_st[0] ? my_st : "0");
+    (void)ftruncate(fd, 0);
+    (void)sy_write_all(fd, body, (long)strlen(body));
+    return fd;
+}
+
 static void worker(void) {
-    char p[1024], out_abs[1024], q3[2048], sd[1024], res[1024]; size_t n; char *tsv, *s, *e; int fd_rows = 0;
+    char p[1024], out_abs[1024], q3[2048], sd[1024], res[1024], slock[1024]; size_t n; char *tsv, *s, *e; int fd_rows = 0;
     load_conf();
     char cur_prep[32]; cur_prep[0] = 0;
     (void)mg_read_prep_id(g_out, cur_prep);
     if (g_prep_id && g_prep_id[0] && (!cur_prep[0] || strcmp(g_prep_id, cur_prep) != 0))
         die2("prep identity mismatch", g_prep_id);
     if (!realpath(g_out, out_abs)) cx_fmt(out_abs, sizeof out_abs, "%s", g_out);
+    cx_fmt(slock, sizeof slock, "%s/slot-%d.lock", g_out, g_slot);
+    int lock_fd = mg_acquire_slot_lock(slock);
     cx_fmt(sd, sizeof sd, "%s/slot-%d", g_out, g_slot); shq(q3, sizeof q3, sd);
     cx_fmt(p, sizeof p, "%s/mutants.tsv", g_out); tsv = slurp(p, &n); if (!tsv) die2("missing", p);
     cx_fmt(res, sizeof res, "%s/res-%d.tsv", g_out, g_slot);
@@ -1218,6 +1264,7 @@ static void worker(void) {
         spit(res, acc, (size_t)ak); fd_rows++;
     } }
     cx_fmt(p, sizeof p, "%s/done-%d", g_out, g_slot); spit(p, "1\n", 2);
+    sy_close(lock_fd);
     printf("MG_WORKER slot=%d rows=%d\n", g_slot, fd_rows);
 }
 
