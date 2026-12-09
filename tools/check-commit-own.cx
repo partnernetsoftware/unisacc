@@ -729,7 +729,8 @@ int main(int argc, char **argv) {
     }
     /* These groups compile against the pinned library, which git clone omits. */
     if (co_has(g, "keyed", "s2") || tx_eqz(g, "reg-refuse") ||
-        tx_eqz(g, "reg-emit-target") || tx_eqz(g, "reg-dry")) {
+        tx_eqz(g, "reg-emit-target") || tx_eqz(g, "reg-dry") ||
+        tx_eqz(g, "slotleak")) {
         if (cx_fmt(prep, sizeof prep, "cd '%s' && UNISACC_LAUNCHER=\"$COMMIT_GATE_FIXTURE_PRODUCT\" "
                                       "sh tools/std-bootstrap.sh >/dev/null", clone) ||
             sh(prep, out, sizeof out)) {
@@ -809,6 +810,55 @@ int main(int argc, char **argv) {
         sh(script, out, sizeof out);
         ck(tx_find(out, tx_len(out, sizeof out), "pending-derived=", 16) < 0 &&
            tx_find(out, tx_len(out, sizeof out), "RC=0", 4) >= 0, "no-pending-derived-for-unrelated");
+    }
+    if (co_has(g, "slotleak", 0)) {
+        char out[8192], script[4096];
+        if (cx_fmt(script, sizeof script,
+            "cd %s/clone; G=$(git rev-parse --path-format=absolute --git-common-dir); "
+            "H=$(printf '%%s' \"$G\" | sha256sum | cut -c1-16); "
+            "printf 'leaktest\\n' > zz-leak.txt; "
+            "OUT=$(TMPDIR=/tmp sh ./unisacc.com tools/commit-own.cx -- --dry-run -m leak --whole zz-leak.txt 2>&1); RC=$?; "
+            "LOK=0; [ -f \"/tmp/commit-own-$H.lock\" ] && [ ! -s \"/tmp/commit-own-$H.lock\" ] && LOK=1; "
+            "IN1=$(stat -c %%i \"/tmp/commit-own-$H.lock\" 2>/dev/null); "
+            "echo \"$OUT\" | grep -q 'COMMIT_OWN_DRY' && test \"$RC\" -eq 0 && test ! -e \"/tmp/commit-own-$H\" && test \"$LOK\" -eq 1 && test -n \"$IN1\" && echo NO_LEAK", base)) die("script");
+        sh(script, out, sizeof out);
+        ck(tx_find(out, tx_len(out, sizeof out), "NO_LEAK", 7) >= 0, "storage-a-commit-own-no-tmp-slot-leak");
+        if (cx_fmt(script, sizeof script,
+            "cd %s/clone; G=$(git rev-parse --path-format=absolute --git-common-dir); "
+            "H=$(printf '%%s' \"$G\" | sha256sum | cut -c1-16); "
+            "IN1=$(stat -c %%i \"/tmp/commit-own-$H.lock\" 2>/dev/null); "
+            "OUT=$(TMPDIR=/tmp sh ./unisacc.com tools/commit-own.cx -- --dry-run -m leak-ino --whole zz-leak.txt 2>&1); RC=$?; "
+            "IN2=$(stat -c %%i \"/tmp/commit-own-$H.lock\" 2>/dev/null); "
+            "echo \"$OUT\" | grep -q 'COMMIT_OWN_DRY' && test \"$RC\" -eq 0 && test -n \"$IN1\" && test \"$IN1\" = \"$IN2\" && echo INO_SAME", base)) die("script");
+        sh(script, out, sizeof out);
+        ck(tx_find(out, tx_len(out, sizeof out), "INO_SAME", 8) >= 0, "storage-a-commit-own-no-lock-inode-split");
+        if (cx_fmt(script, sizeof script,
+            "cd %s/clone; G=$(git rev-parse --path-format=absolute --git-common-dir); "
+            "H=$(printf '%%s' \"$G\" | sha256sum | cut -c1-16); "
+            "PF=$(mktemp /tmp/co-hp.XXXXXX); RDY=$(mktemp /tmp/co-rdy.XXXXXX); rm -f \"$RDY\"; "
+            "flock -s \"/tmp/commit-own-$H.lock\" sh -c 'echo $$ > \"$1\"; touch \"$2\"; exec sleep 30' _ \"$PF\" \"$RDY\" & "
+            "i=0; while [ ! -f \"$RDY\" ] && [ $i -lt 200 ]; do i=$((i+1)); done; "
+            "OUT=$(TMPDIR=/tmp sh ./unisacc.com tools/commit-own.cx -- --dry-run -m leak2 --whole zz-leak.txt 2>&1); RC=$?; "
+            "KEPT=0; [ -d \"/tmp/commit-own-$H\" ] && KEPT=1; "
+            "HP=$(cat \"$PF\" 2>/dev/null); [ -n \"$HP\" ] && kill -9 \"$HP\" 2>/dev/null; wait 2>/dev/null; "
+            "rm -f \"$PF\" \"$RDY\"; "
+            "OUT2=$(TMPDIR=/tmp sh ./unisacc.com tools/commit-own.cx -- --dry-run -m leak2-clean --whole zz-leak.txt 2>&1); "
+            "echo \"$OUT\" | grep -q 'COMMIT_OWN_DRY' && test \"$RC\" -eq 0 && test ! -e \"/tmp/commit-own-$H\" && echo KEPT=$KEPT", base)) die("script");
+        sh(script, out, sizeof out);
+        ck(tx_find(out, tx_len(out, sizeof out), "KEPT=1", 6) >= 0, "storage-a-commit-own-busy-lock-skips-clean");
+        if (cx_fmt(script, sizeof script,
+            "cd %s/clone; G=$(git rev-parse --path-format=absolute --git-common-dir); "
+            "H=$(printf '%%s' \"$G\" | sha256sum | cut -c1-16); "
+            "SHF=$(mktemp /tmp/co-sh.XXXXXX); rm -f \"$SHF\"; "
+            "HK=$(git rev-parse --git-path hooks/pre-commit); "
+            "printf '#!/bin/sh\\nif ! flock -n -x /tmp/commit-own-%%s.lock true 2>/dev/null && [ -d /tmp/commit-own-%%s ]; then echo SH_HELD > %%s; fi\\nexit 0\\n' \"$H\" \"$H\" \"$SHF\" > \"$HK\"; "
+            "chmod +x \"$HK\"; "
+            "OUT=$(TMPDIR=/tmp sh ./unisacc.com tools/commit-own.cx -- --dry-run -m leak-sh --whole zz-leak.txt 2>&1); RC=$?; "
+            "rm -f \"$HK\"; "
+            "GOT=$(cat \"$SHF\" 2>/dev/null); rm -f \"$SHF\"; "
+            "echo \"$OUT\" | grep -q 'COMMIT_OWN_DRY' && test \"$RC\" -eq 0 && echo \"$GOT\"", base)) die("script");
+        sh(script, out, sizeof out);
+        ck(tx_find(out, tx_len(out, sizeof out), "SH_HELD", 7) >= 0, "storage-a-commit-own-sh-lock-blocks-ex");
     }
     if (co_has(g, "hookfail", 0)) 
     {   char out[8192], script[4096], dvcmd[2048];   /* git commit 失败:末行 refused 带 git stderr 首行原因(此处由失败的 pre-commit 钩子给出) */

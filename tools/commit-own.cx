@@ -142,6 +142,10 @@ static int run(char **argv, char *out, long cap) {
 static int co_via_devsvc;
 static char co_product[4400];
 static char *co_product_path(void){if(!co_product[0]&&sy_realpath("unisacc.com",co_product,sizeof co_product)<0)co_die("product path",0);return co_product;}
+static const char *co_tmpdir(void);
+static char co_temp_slotdir[460], co_slot_lock_path[480];
+static int co_slot_lock_fd = -1;
+
 /* The shared flock slots keep their existing identity across tool upgrades. */
 static const char *co_slotdir(void) {
     static char dir[460];
@@ -159,8 +163,32 @@ static const char *co_slotdir(void) {
                   !mm_copy(gdir, sizeof gdir, od, (size_t)(odn - 8));
     if (from_od) gdir[odn - 8] = 0;
     if ((from_od || run(gv, gdir, sizeof gdir) == 0) && gdir[0] && !sy_sha256_hex(gdir, strlen(gdir), h) &&
-        tx_snprintf(dir, sizeof dir, "%s/commit-own-%.16s", td, h) < (int)sizeof dir &&
-        (sy_mkdir(dir, 0700) == 0 || sy_exists(dir) == 1)) return dir;
+        tx_snprintf(dir, sizeof dir, "%s/commit-own-%.16s", td, h) < (int)sizeof dir) {
+        size_t tdl = strlen(td);
+        int is_tmp_repo = (!strncmp(gdir, td, tdl) && gdir[tdl] == '/');
+        if (is_tmp_repo && tx_snprintf(co_slot_lock_path, sizeof co_slot_lock_path, "%s.lock", dir) < (int)sizeof co_slot_lock_path) {
+            int lfd = sy_open(co_slot_lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+            if (lfd >= 0) {
+                int tries = 0;
+                int got = 0;
+                /* LOCK_SH|LOCK_NB (5) retry loop with bounded 10s deadline; O_CLOEXEC prevents child inheritance */
+                while (tries < 1000) {
+                    if (sy_flock(lfd, 5) == 0) { got = 1; break; }
+                    sy_sleep_ms(10);
+                    tries++;
+                }
+                if (got) co_slot_lock_fd = lfd;
+                else sy_close(lfd);
+            }
+        }
+        if (sy_mkdir(dir, 0700) == 0 || sy_exists(dir) == 1) {
+            if (is_tmp_repo) {
+                mm_copy(co_temp_slotdir, sizeof co_temp_slotdir, dir, strlen(dir) + 1);
+                (void)co_tmpdir(); /* ensure atexit(co_scratch_clean) is registered */
+            }
+            return dir;
+        }
+    }
     dir[0] = 0;
     return td;
 }
@@ -168,6 +196,16 @@ static char co_scratch[350];
 static void co_scratch_clean(void) {
     if (co_scratch[0] && sy_remove_all(co_scratch))
         fprintf(stderr, "commit-own: scratch cleanup failed %s\n", co_scratch);
+    if (co_temp_slotdir[0] && co_slot_lock_fd >= 0) {
+        /* Upgrade LOCK_SH -> LOCK_EX|LOCK_NB (6); delete only while holding the exclusive lock */
+        if (sy_flock(co_slot_lock_fd, 6) == 0) {
+            if (sy_remove_all(co_temp_slotdir))
+                fprintf(stderr, "commit-own: temp slotdir cleanup failed %s\n", co_temp_slotdir);
+            /* Never unlink co_slot_lock_path: avoids inode-split races across concurrent processes */
+        }
+        sy_close(co_slot_lock_fd);
+        co_slot_lock_fd = -1;
+    }
 }
 static const char *co_tmpdir(void) {
     if (co_scratch[0]) return co_scratch;
