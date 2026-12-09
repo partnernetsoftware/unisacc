@@ -16,7 +16,7 @@
  * --check: 独立再跑一次生成器并与缓存/首次产出逐字节对拍(确定性校验),一致打 DQ_CHECK<TAB><NAME><TAB>OK, 不一致打 MISMATCH rc 1。
  * 输出:正文到 stdout(--sha 只打正文 sha256,--key 只打 key);结果行到 stderr:
  *   DQ  <NAME>  hit|miss|recovered  key=K  sha=S  bytes=N  ms=T [unstable=1]
- * 退出码:0 成功;1 check 不一致;2 参数错;3 源树在途变化;4 现算失败;124 现算超时。 */
+ * 退出码:0 成功;1 check 不一致或文档链接基线拒绝;2 参数错;3 源树在途变化;4 输入或生成基础设施失败;124 生成超时。 */
 #pragma cx use sys.io
 #pragma cx use sys.fs
 #pragma cx use sys.posix
@@ -290,6 +290,13 @@ static int run_producer(const char *what, const char *root, const char *out_path
     *rc_out = r ? r : sy_exit_code(&st);
     return (r || st.timed_out || sy_exit_code(&st) != 0) ? -1 : 0;
 }
+static int producer_failure(const char *what, int timed_out, int child_rc) {
+    fprintf(stderr, "DQ\t%s\tfail\twhy=%s\trc=%d\n", what, timed_out ? "timeout" : "generator", child_rc);
+    if (timed_out) return 124;
+    /* Only doc-links-gen reserves rc 1 for a failed link policy judgement. */
+    return child_rc == 1 && seq(what, "doc-links") ? 1 : 4;
+}
+
 
 /* Entry for tools/derived-query.cx and devsvc tool-index (in process). argv[0] is the
    program name; paths are relative to the current directory. Static state is reset
@@ -349,8 +356,7 @@ int dq_main(int argc, char **argv) {
         if (cx_fmt(tmp, sizeof tmp, "%s/.tmp-%ld-%ld", dir, (long)getpid(), sy_now_ms())) return 2;
         if (run_producer(what, root, tmp, tmo, &to, &grc) != 0) {
             sy_unlink(tmp);
-            fprintf(stderr, "DQ\t%s\tfail\twhy=%s\trc=%d\n", what, to ? "timeout" : "generator", grc);
-            return to ? 124 : 4;
+            return producer_failure(what, to, grc);
         }
         if (sy_read_file(tmp, &b, &n, FILEMAX)) { sy_unlink(tmp); fprintf(stderr, "DQ\t%s\tfail\twhy=read-emit\n", what); return 4; }
         if (sy_sha256_hex(b, n, hex)) { sy_unlink(tmp); return 4; }
@@ -365,8 +371,11 @@ int dq_main(int argc, char **argv) {
     if (check) {
         char fresh[1100]; char *actual = 0; long an = 0; int to = 0, grc = 0;
         if (cx_fmt(fresh, sizeof fresh, "%s/.verify-%ld-%ld", dir, (long)getpid(), sy_now_ms())) return 2;
-        if (run_producer(what, root, fresh, tmo, &to, &grc) != 0 || sy_read_file(fresh, &actual, &an, FILEMAX)) {
-            sy_unlink(fresh); return to ? 124 : 4;
+        int producer_rc = run_producer(what, root, fresh, tmo, &to, &grc);
+        if (producer_rc || sy_read_file(fresh, &actual, &an, FILEMAX)) {
+            sy_unlink(fresh);
+            mm_free(b);
+            return producer_rc ? producer_failure(what, to, grc) : 4;
         }
         sy_unlink(fresh); int same = (an == n && mm_same(b, actual, n)); mm_free(actual);
         if (!same) { fprintf(stderr, "DQ_CHECK\t%s\tMISMATCH\n", what); mm_free(b); return 1; }
