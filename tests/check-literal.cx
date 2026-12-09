@@ -2,6 +2,9 @@
  *
  *   sh ./unisacc.com tests/check-literal.cx [-- --check | --write | --count FILE]
  *   sh ./unisacc.com tests/check-literal.cx -- --oracle-facts [SOURCE...]
+ *   sh ./unisacc.com tests/check-literal.cx -- --oracle-fact-diff OLD_TSV NEW_TSV [SOURCE...]
+ * Fact diff rejects an old numeric value near the same fact's name. Exceptions
+ * are checked against the new table and scoped to one fact, source and value.
  * The oracle inventory reports coincidences, not violations: equal integers
  * can be independent. C comments, quoted text and floating literals are ignored.
  *
@@ -51,6 +54,13 @@ static int count_file(const char *path) {
 static int ends(const char *s, const char *x) { size_t a = strlen(s), b = strlen(x); return a >= b && !strcmp(s + a - b, x); }
 
 typedef struct { unsigned long long value; const char *key; } OracleFact;
+typedef struct { char *text; OracleFact *rows; int n; } FactTable;
+typedef struct { const char *key, *path; unsigned long long value; int selected, seen; } Independent;
+typedef struct { unsigned long long now; OracleFact old; } FactChange;
+typedef struct {
+    FactChange *changes; int nchanges;
+    Independent *exempt; int nexempt;
+} Audit;
 static int integer_token(const char *p, const char *stop, unsigned long long *value) {
     char *end;
     errno = 0;
@@ -63,12 +73,66 @@ static int word_byte(char c) {
     return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
            (c >= 'a' && c <= 'z') || c == '_';
 }
-static int oracle_source(const char *path, const OracleFact *facts, int nf) {
+static char lower_ascii(char c) { return c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c; }
+static int key_sep(char c) { return c == '_' || c == '-' || c == ' ' || c == '\t'; }
+static int related(const char *p, const char *end, const char *name) {
+    for (const char *s = p; s < end; s++) {
+        if (s > p && word_byte(s[-1])) continue;
+        const char *q = s, *k = name;
+        while (q < end && *k) {
+            if (key_sep(*k) && key_sep(*q)) {
+                do { q++; } while (q < end && key_sep(*q));
+                k++;
+            } else if (lower_ascii(*k) == lower_ascii(*q)) { q++; k++; }
+            else break;
+        }
+        if (!*k && (q == end || !word_byte(*q))) return 1;
+    }
+    return 0;
+}
+static int fact_near(const char *src, const char *stop, const char *at, const char *key) {
+    const char *from = at, *to = at, *name = strchr(key, '/') + 1;
+    for (int lines = 0; from > src && lines < 6; ) if (*--from == '\n') lines++;
+    for (int lines = 0; to < stop && lines < 6; ) if (*to++ == '\n') lines++;
+    if (related(from, to, name)) return 1;
+    /* lower-data calls this same reserved stack win_bss; the old layout oracle
+     * called it "BSS on Windows". Neither "BSS" nor "Windows" alone is enough. */
+    return !strcmp(key, "lower/WIN_STACK") &&
+           (related(from, to, "BSS on Windows") || related(from, to, "Windows BSS") ||
+            related(from, to, "win_bss"));
+}
+static int audit_token(Audit *a, const char *path, int line, const char *src,
+                       const char *stop, const char *at, unsigned long long value) {
+    int hits = 0;
+    for (int i = 0; i < a->nexempt; i++) {
+        Independent *x = &a->exempt[i];
+        if (!x->selected || x->value != value || strcmp(x->path, path)) continue;
+        if (fact_near(src, stop, at, x->key)) x->seen = 1;
+    }
+    for (int i = 0; i < a->nchanges; i++) {
+        const FactChange *c = &a->changes[i];
+        if (c->old.value != value || !fact_near(src, stop, at, c->old.key)) continue;
+        int allowed = 0;
+        for (int j = 0; j < a->nexempt && !allowed; j++) {
+            const Independent *x = &a->exempt[j];
+            allowed = x->value == value && !strcmp(x->key, c->old.key) && !strcmp(x->path, path);
+        }
+        if (!allowed) {
+            printf("ORACLE_FACT_DIFF\t%s:%d\t%s\told=%llu\tnew=%llu\n",
+                   path, line, c->old.key, value, c->now);
+            hits++;
+        }
+    }
+    return hits;
+}
+static int oracle_source(const char *path, const OracleFact *facts, int nf, Audit *a) {
     size_t bytes;
     char *src = cx_read(path, &bytes);
     if (!src) { fprintf(stderr, "ORACLE_LITERAL\tread-failed\t%s\n", path); return -1; }
     const char *p = src, *stop = src + bytes;
     int line = 1, hits = 0;
+    if (a) for (int i = 0; i < a->nexempt; i++)
+        if (!strcmp(path, a->exempt[i].path)) a->exempt[i].selected = 1;
     while (p < stop) {
         char c = *p++, next = p < stop ? *p : 0;
         if (c == '\n') { line++; continue; }
@@ -96,6 +160,7 @@ static int oracle_source(const char *path, const OracleFact *facts, int nf) {
                     ((*p == '-' || *p == '+') && (p[-1] == 'e' || p[-1] == 'E' || p[-1] == 'p' || p[-1] == 'P')))) p++;
             unsigned long long v;
             if (c == '.' || !integer_token(start, p, &v)) continue;
+            if (a) { hits += audit_token(a, path, line, src, stop, start, v); continue; }
             int matched = 0;
             for (int i = 0; i < nf; i++) {
                 if (v != facts[i].value) continue;
@@ -111,15 +176,16 @@ static int oracle_source(const char *path, const OracleFact *facts, int nf) {
     free(src);
     return hits;
 }
-static int oracle_inventory(int argc, char **argv) {
-    size_t bytes;
-    char *tab = cx_read("exec/facts/enc-literals.tsv", &bytes);
+static int load_facts(const char *path, FactTable *out) {
+    size_t bytes, rows = 1;
+    char *tab = cx_read(path, &bytes);
     if (!tab) return 2;
-    size_t rows = 1;
     for (size_t i = 0; i < bytes; i++) if (tab[i] == '\n') rows++;
     OracleFact *facts = malloc(rows * sizeof *facts);
     if (!facts) { free(tab); return 2; }
-    int nf = 0, scanned = 0, hits = 0, bad = 0;
+    out->text = tab;
+    out->rows = facts;
+    int nf = 0;
     for (char *row = tab; row < tab + bytes;) {
         char *e = strchr(row, '\n');
         if (!e) e = tab + bytes;
@@ -128,13 +194,63 @@ static int oracle_inventory(int argc, char **argv) {
         unsigned long long v;
         if (key && integer_token(key + 1, e, &v)) {
             *kind = '/'; *key = 0;
+            for (int i = 0; i < nf; i++) if (!strcmp(facts[i].key, row)) {
+                fprintf(stderr, "ORACLE_FACT_DIFF\tduplicate-fact\t%s\t%s\n", path, row);
+                return 2;
+            }
             facts[nf].key = row; facts[nf++].value = v;
         }
         row = e < tab + bytes ? e + 1 : e;
     }
+    out->n = nf;
+    return nf ? 0 : 2;
+}
+static const OracleFact *find_fact(const FactTable *t, const char *key) {
+    for (int i = 0; i < t->n; i++) if (!strcmp(t->rows[i].key, key)) return &t->rows[i];
+    return 0;
+}
+static int load_independent(const FactTable *now, Audit *a, char **text) {
+    const char *path = "tests/oracle-independent.tsv";
+    size_t n, rows = 1;
+    char *b = cx_read(path, &n);
+    if (!b) return 2;
+    *text = b;
+    for (size_t i = 0; i < n; i++) if (b[i] == '\n') rows++;
+    a->exempt = malloc(rows * sizeof *a->exempt);
+    if (!a->exempt) return 2;
+    int line = 0;
+    for (char *p = b; p < b + n; ) {
+        char *e = strchr(p, '\n');
+        if (!e) e = b + n;
+        char *next = e < b + n ? e + 1 : e;
+        *e = 0;
+        line++;
+        if (*p && *p != '#') {
+            char *f = strchr(p, '\t'), *r = f ? strchr(f + 1, '\t') : 0;
+            char *v = r ? strchr(r + 1, '\t') : 0;
+            if (!v || strchr(v + 1, '\t')) goto invalid;
+            *f++ = 0; *r++ = 0; *v++ = 0;
+            const OracleFact *fact = find_fact(now, p);
+            int independent = !strncmp(v, "independent:", 12);
+            unsigned long long value;
+            if (!fact || !*f || !*r || !integer_token(v + (independent ? 12 : 0), e, &value) ||
+                (!independent && value != fact->value)) goto invalid;
+            for (int i = 0; i < a->nexempt; i++)
+                if (!strcmp(p, a->exempt[i].key) && !strcmp(f, a->exempt[i].path)) goto invalid;
+            a->exempt[a->nexempt++] = (Independent){p, f, value, 0, 0};
+        }
+        p = next;
+    }
+    return 0;
+invalid:
+    fprintf(stderr, "ORACLE_FACT_DIFF\tinvalid-or-stale-independent\t%s:%d\n", path, line);
+    return 2;
+}
+static int oracle_scan(int argc, char **argv, const OracleFact *facts, int nf, Audit *a) {
+    int scanned = 0, hits = 0, bad = 0;
     if (argc) {
         for (int i = 0; i < argc; i++) {
-            int n = oracle_source(argv[i], facts, nf);
+            int n = oracle_source(argv[i], facts, nf, a);
             if (n < 0) bad = 1; else { scanned++; hits += n; }
         }
     } else {
@@ -147,15 +263,54 @@ static int oracle_inventory(int argc, char **argv) {
                     !ends(f->d_name, "-cases.cx") && !ends(f->d_name, "-oracle.cx")) continue;
                 char p[300];
                 if (cx_fmt(p, sizeof p, "tools/%s", f->d_name)) { bad = 1; break; }
-                int n = oracle_source(p, facts, nf);
+                int n = oracle_source(p, facts, nf, a);
                 if (n < 0) bad = 1; else { scanned++; hits += n; }
             }
             if (closedir(d)) bad = 1;
         }
     }
-    printf("ORACLE_LITERALS\tfiles=%d\tfacts=%d\thits=%d\tmode=report-only\n", scanned, nf, hits);
-    free(facts); free(tab);
-    return bad || !nf || !scanned ? 2 : 0;
+    if (a) {
+        for (int i = 0; i < a->nexempt; i++) {
+            const Independent *x = &a->exempt[i];
+            if ((x->selected || !argc) && !x->seen) {
+                fprintf(stderr, "ORACLE_FACT_DIFF\tunmatched-independent\t%s\t%s\n", x->key, x->path);
+                bad = 1;
+            }
+        }
+        printf("ORACLE_FACT_DIFF_SUMMARY\tfiles=%d\tchanged=%d\thits=%d\tstatus=%s\n",
+               scanned, a->nchanges, hits, bad || !scanned ? "INVALID" : hits ? "FAIL" : "PASS");
+    } else printf("ORACLE_LITERALS\tfiles=%d\tfacts=%d\thits=%d\tmode=report-only\n", scanned, nf, hits);
+    return bad || !scanned ? 2 : a && hits ? 1 : 0;
+}
+static int oracle_inventory(int argc, char **argv) {
+    FactTable t = {0};
+    int rc = load_facts("exec/facts/enc-literals.tsv", &t);
+    if (!rc) rc = oracle_scan(argc, argv, t.rows, t.n, 0);
+    free(t.rows); free(t.text);
+    return rc;
+}
+static int oracle_fact_diff(int argc, char **argv) {
+    if (argc < 2) {
+        fputs("usage: --oracle-fact-diff OLD_TSV NEW_TSV [SOURCE...]\n", stderr);
+        return 2;
+    }
+    FactTable old = {0}, now = {0};
+    Audit a = {0};
+    char *exempt = 0;
+    int rc = 2;
+    if (load_facts(argv[0], &old) || load_facts(argv[1], &now) || load_independent(&now, &a, &exempt)) goto done;
+    a.changes = malloc((size_t)old.n * sizeof *a.changes);
+    if (!a.changes) goto done;
+    for (int i = 0; i < old.n; i++) {
+        const OracleFact *f = find_fact(&now, old.rows[i].key);
+        if (f && f->value != old.rows[i].value)
+            a.changes[a.nchanges++] = (FactChange){f->value, old.rows[i]};
+    }
+    rc = oracle_scan(argc - 2, argv + 2, 0, 0, &a);
+done:
+    free(a.changes); free(a.exempt); free(exempt);
+    free(old.rows); free(old.text); free(now.rows); free(now.text);
+    return rc;
 }
 static int baseline(const char *t, const char *path) {
     size_t n = strlen(path); const char *p = t;
@@ -167,6 +322,7 @@ static int baseline(const char *t, const char *path) {
 }
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "--oracle-facts")) return oracle_inventory(argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "--oracle-fact-diff")) return oracle_fact_diff(argc - 2, argv + 2);
     int write = argc > 1 && !strcmp(argv[1], "--write"), bad = 0, total = 0;
     if (argc == 3 && !strcmp(argv[1], "--count")) { printf("LITERAL\t%d\n", count_file(argv[2])); return 0; }
     int scoped = argc >= 4 && !strcmp(argv[1], "--check") && !strcmp(argv[2], "--files"), full = !scoped, scanned = 0;
