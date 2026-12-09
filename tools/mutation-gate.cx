@@ -95,7 +95,7 @@ static int g_expect_check[64], g_expect_code[64];
 static const char *g_expect_name[64];
 static int g_nchk, g_max = 30, g_par = 0, g_cov, g_mutchecks, g_git, g_slot = -1, g_deadline = 280, g_deadline_set;
 static const char *g_prep_id = 0, *g_exp_checks = 0, *g_class = "tool";
-static int g_mut_lo = -1, g_mut_hi = -1, g_nice = 0;
+static int g_mut_lo = -1, g_mut_hi = -1, g_nice = 0, g_select_guard = 0;
 static char g_conf_patch_sha[65], g_conf_base[128];
 static long g_run_end_ms;
 static int g_scope_product, g_prod_touched, g_hunks;
@@ -302,6 +302,10 @@ static void save_conf(void) {
         if (cx_fmt(b + k, sizeof b - k, "quality\t1\n")) die2("conf", "too long");
         k += (int)strlen(b + k);
     }
+    if (g_select_guard) {
+        if (cx_fmt(b + k, sizeof b - k, "select\tguard\n")) die2("conf", "too long");
+        k += (int)strlen(b + k);
+    }
     for (i = 0; i < g_nchk; i++) {
         if (cx_fmt(b + k, sizeof b - k, "check\t%s\n", g_chk[i])) die2("conf", "too long");
         k += (int)strlen(b + k);
@@ -334,6 +338,7 @@ static void load_conf(void) {
         else if (!strncmp(s, "build\t", 6)) g_build_cmd = s + 6;
         else if (!strncmp(s, "min\t", 4) && !g_min_set) g_min = atof(s + 4);
         else if (!strcmp(s, "quality\t1")) g_quality = 1;
+        else if (!strcmp(s, "select\tguard")) g_select_guard = 1;
         else if (!strncmp(s, "check\t", 6) && g_nchk < MG_MAXCHK) g_chk[g_nchk++] = s + 6;
         else if (!strncmp(s, "expect-name\t", 12)) expect_failure("name", s + 12);
         else if (!strncmp(s, "expect-rc\t", 10)) expect_failure("rc", s + 10);
@@ -411,8 +416,8 @@ static int is_preproc(const char *l) {
 
 /* ---------- candidates ---------- */
 typedef struct { int file, line, kind; char *text; char desc[96]; } Cand;
-static const char *KN[] = { "cmp", "neg", "int", "str", "del", "arg", "logic", "stmt", "retc", "cov" };
-#define NK 10
+static const char *KN[] = { "cmp", "neg", "int", "str", "del", "arg", "logic", "stmt", "retc", "cov", "guard" };
+#define NK 11
 static Cand *g_c; static int g_nc, g_cc;
 static char *g_files[512]; static int g_nf;
 
@@ -665,6 +670,77 @@ static int seen_line_add(int *seen, int cap, int ln) {
     return 1;
 }
 
+static int is_guard_body_line(const char *s) {
+    return strstr(s, "die2") || strstr(s, "die(") || strstr(s, "REFUSE") ||
+           strstr(s, "return 1") || strstr(s, "return 2") || strstr(s, "return -1") ||
+           strstr(s, "exit(") || strstr(s, "blocked");
+}
+
+static void gen_guard(int f, char **L, int *sts, int nlines, int ln) {
+    const char *s = L[ln - 1];
+    char m[MG_LINE];
+    if (strlen(s) >= MG_LINE - 64) return;
+    code_mask(s, m, sts[ln - 1]);
+    /* Find "if (" or "if(" in code */
+    int p = -1, n = (int)strlen(s);
+    for (int i = 0; i + 2 < n; i++) {
+        if (m[i] && s[i] == 'i' && s[i + 1] == 'f' && (i == 0 || !isid((unsigned char)s[i - 1]))) {
+            int j = i + 2;
+            while (j < n && (s[j] == ' ' || s[j] == '\t')) j++;
+            if (j < n && s[j] == '(') { p = j; break; }
+        }
+    }
+    if (p < 0) return;
+    int hit = is_guard_body_line(s) || strstr(s, "&&") != 0 || strstr(s, "||") != 0;
+    for (int k = 1; !hit && k <= 4 && ln + k <= nlines; k++) {
+        if (is_guard_body_line(L[ln - 1 + k])) hit = 1;
+    }
+    if (!hit) return;
+    /* Find matching ')' on this line if present */
+    int depth = 0, rp = -1;
+    for (int i = p; i < n; i++) {
+        if (!m[i]) continue;
+        if (s[i] == '(') depth++;
+        else if (s[i] == ')') { depth--; if (depth == 0) { rp = i; break; } }
+    }
+    if (rp > p + 1) {
+        /* Operator (a): condition always false -> if (0 && (<cond>)) */
+        char out[MG_LINE];
+        int k = 0;
+        mm_copy(out, sizeof out, s, (size_t)(p + 1)); k = p + 1;
+        mm_copy(out + k, sizeof out - k, "0 && (", 6); k += 6;
+        mm_copy(out + k, sizeof out - k, s + p + 1, (size_t)(rp - p - 1)); k += (rp - p - 1);
+        out[k++] = ')';
+        mm_copy(out + k, sizeof out - k, s + rp, (size_t)(n - rp) + 1);
+        if (!has_cand_text(f, ln, out)) add(f, ln, NK - 1, out, "guard-always-false");
+    }
+    /* Operator (b): drop one && / || clause on this line */
+    int lim = rp > p ? rp : n;
+    for (int i = p + 1; i + 1 < lim; i++) {
+        if (!m[i] || !m[i + 1]) continue;
+        if ((s[i] == '&' && s[i + 1] == '&') || (s[i] == '|' && s[i + 1] == '|')) {
+            /* Replace clause before && with 1, or before || with 0 */
+            int cs = p + 1;
+            for (int j = i - 1; j > p; j--) {
+                if (m[j] && ((s[j] == '&' && j > p + 1 && s[j - 1] == '&') || (s[j] == '|' && j > p + 1 && s[j - 1] == '|'))) {
+                    cs = j + 1; break;
+                }
+            }
+            while (cs < i && (s[cs] == ' ' || s[cs] == '\t')) cs++;
+            if (cs < i) {
+                char out[MG_LINE];
+                int k = 0;
+                mm_copy(out, sizeof out, s, (size_t)cs); k = cs;
+                out[k++] = (s[i] == '&') ? '1' : '0';
+                out[k++] = ' ';
+                mm_copy(out + k, sizeof out - k, s + i, (size_t)(n - i) + 1);
+                if (!has_cand_text(f, ln, out)) add(f, ln, NK - 1, out, s[i] == '&' ? "guard-drop-and-clause" : "guard-drop-or-clause");
+                break;
+            }
+        }
+    }
+}
+
 static void gen_cov(int f, char **L, int *sts, int nlines, int ln, int *seen, int nseen_cap) {
     if (!g_scope_product) {
         int j, k; char d[MG_LINE + 64], desc[96];
@@ -678,7 +754,7 @@ static void gen_cov(int f, char **L, int *sts, int nlines, int ln, int *seen, in
                 int o = (int)(br - l);
                 if (splice(d, sizeof d, l, o + 1, o + 1, " *(volatile int *)0 = 0; ")) return;
                 cx_fmt(desc, sizeof desc, "abort at entry of %.60s", l);
-                add(f, j, NK - 1, d, desc);
+                add(f, j, NK - 2, d, desc);
                 return;
             }
         }
@@ -691,7 +767,7 @@ static void gen_cov(int f, char **L, int *sts, int nlines, int ln, int *seen, in
     if (!seen_line_add(seen, nseen_cap, bj)) return;
     if (splice(d, sizeof d, L[bj - 1], o + 1, o + 1, ins)) return;
     cx_fmt(desc, sizeof desc, "abort at entry of %.60s", L[hj - 1]);
-    add(f, bj, NK - 1, d, desc);
+    add(f, bj, NK - 2, d, desc);
 }
 
 static void gen_retc(int f, char **L, int *sts, int nlines, int ln, int *seen, int nseen_cap) {
@@ -867,6 +943,7 @@ static void prep(void) {
             if (!has_code(L[i - 1], sts[i - 1])) continue;
             gen_line(f, i, L[i - 1], sts[i - 1]);
             if (g_cov) gen_cov(f, L, sts, nl, i, seen, 256);
+            if (g_select_guard) gen_guard(f, L, sts, nl, i);
             if (g_scope_product) gen_retc(f, L, sts, nl, i, seen_retc, 256);
         }
         mm_free(sts);
@@ -878,7 +955,7 @@ static void prep(void) {
         char tsv[1 << 16]; int tk = 0;
         for (round = 0; np < g_max; round++) {
             any = 0;
-            for (f = 0; f < g_nf && np < g_max; f++) for (int k = 0; k < NK - 1 && np < g_max; k++) {
+            for (f = 0; f < g_nf && np < g_max; f++) for (int k = 0; k < NK - 2 && np < g_max; k++) {
                 int seen = 0, c, cand = 0; for (c = 0; c < g_nc; c++) if (g_c[c].file == f && g_c[c].kind == k) cand++;
                 if (cand == 0) continue;
                 /* stride through the bucket so later rounds spread over the file */
@@ -890,7 +967,8 @@ static void prep(void) {
             }
             if (!any) break;
         }
-        if (g_cov) for (int c = 0; c < g_nc; c++) if (g_c[c].kind == NK - 1) pick[np++] = c;
+        if (g_cov) for (int c = 0; c < g_nc; c++) if (g_c[c].kind == NK - 2) pick[np++] = c;
+        if (g_select_guard) for (int c = 0; c < g_nc; c++) if (g_c[c].kind == NK - 1) pick[np++] = c;
         for (i = 0; i < np; i++) {
             Cand *c = &g_c[pick[i]];
             char mp[1024]; cx_fmt(mp, sizeof mp, "%s/m/%d.line", g_out, id);
@@ -1386,7 +1464,7 @@ static void dyn_app(DynBuf *d, const char *s, size_t n) {
 }
 
 static int report(void) {
-    char p[1024], sv[1 << 16], unc[8192]; size_t n; char *tsv, *s, *e; int N = 0, K = 0, S = 0, C = 0, CN = 0, CK = 0, CS = 0, sk = 0, missing = 0, verdict;
+    char p[1024], sv[1 << 16], unc[8192]; size_t n; char *tsv, *s, *e; int N = 0, K = 0, S = 0, C = 0, CN = 0, CK = 0, CS = 0, GN = 0, GS = 0, sk = 0, missing = 0, verdict;
     int A = 0, CW = 0, uk = 0, md_N = 0, md_K = 0, md_S = 0, md_L = 0, md_A = 0, md_F = 0, md_C = 0, md_D = 0; char **AU, **AJ; int nau, naj;
     DynBuf sum_buf = {0}, md_buf = {0};
     FILE *quality_file = 0;
@@ -1525,8 +1603,10 @@ static int report(void) {
         }
         else {
             N++;
+            int isguard = !strncmp(kind, "guard", 5);
+            if (isguard) GN++;
             if (!strncmp(r, "killed", 6)) K++;
-            else { S++; A += is_adj; }
+            else { S++; A += is_adj; if (isguard) GS++; }
         }
         if (!strncmp(r, "survived", 8)) {
             size_t mn; cx_fmt(mp, sizeof mp, "%s/m/%d.line", g_out, id); char *ml = slurp(mp, &mn);
@@ -1587,10 +1667,10 @@ static int report(void) {
         const char *eff_base = g_conf_base[0] ? g_conf_base : (g_base ? g_base : "-");
         cx_fmt(rp, sizeof rp, "%s/mutation-receipt.tsv", g_out);
         cx_fmt(rbuf, sizeof rbuf,
-               "prep_id\tpatch_sha\tbase\tcheck_sha\tmutants\tkilled\tsurvived\tcompile_fail\tscore_adj\tadj_sha\tclass\tverdict\tmin\tmissing\tselection_weak\n"
-               "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%.9f\t%s\t%s\t%s\t%.9f\t%d\t%d\n",
+               "prep_id\tpatch_sha\tbase\tcheck_sha\tmutants\tkilled\tsurvived\tcompile_fail\tscore_adj\tadj_sha\tclass\tverdict\tmin\tmissing\tselection_weak\tguard_mutants\tguard_survived\n"
+               "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%.9f\t%s\t%s\t%s\t%.9f\t%d\t%d\t%d\t%d\n",
                cur_prep[0] ? cur_prep : "-", psha, eff_base, csha,
-               N, K, S, C, sa, asha, g_class, verdict ? "FAIL" : "PASS", eff_min, missing, sel_weak);
+               N, K, S, C, sa, asha, g_class, verdict ? "FAIL" : "PASS", eff_min, missing, sel_weak, GN, GS);
         spit(rp, rbuf, strlen(rbuf));
     }
     if (g_scope_product && (md_K + md_S + md_L != md_N || md_C + md_D != md_F))
@@ -1823,6 +1903,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--class")) {
             if (strcmp(v, "gate") && strcmp(v, "tool")) die2("unknown --class (want gate|tool)", v);
             g_class = v;
+        }
+        else if (!strcmp(a, "--select")) {
+            if (!strcmp(v, "guard")) g_select_guard = 1;
+            else if (!strcmp(v, "all")) g_select_guard = 0;
+            else die2("unknown --select (want guard|all)", v);
         }
         else if (!strcmp(a, "--expected-checks")) g_exp_checks = v;
         else if (!strcmp(a, "--mutants")) {
