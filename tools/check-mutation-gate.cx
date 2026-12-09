@@ -69,6 +69,7 @@ static int quality_fixture(const char *native) {
                  "if grep -q 'return 8;' probe.c; then kill -SEGV $$; fi\n"
                  "exit 0\n");
     quality_file("conf.tsv", "par\t1\nmax\t12\nmin\t0.6\ncov\t1\nquality\t1\n"
+                 "patch_sha\t0000000000000000000000000000000000000000000000000000000000000000\n"
                  "check\tsh check.sh\nexpect-name\tdeliberate\nexpect-rc\t17\n");
     quality_file("mutants.tsv",
                  "0\tprobe.c\t1\tint\tsame\n1\tprobe.c\t1\tint\tdeadline\n2\tprobe.c\t1\tint\tnot-found\n"
@@ -773,19 +774,37 @@ int main(int argc, char **argv) {
     rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
     ck(rc == 2 && ckk_has(out, sizeof out, "bad --out for flow-table"), "receipt-flow-table-bad-out-refused");
 
-    /* S2: verify-receipt requires --expected-checks, STALE rc 2, FRESH_FAIL rc 1, report unlinks old receipt */
+    /* S2 + unit (a): patch_sha binding fail-closed + verify-receipt */
     cx_fmt(sc, sizeof sc,
-           "cp %s/fx2.patch %s/rcp.patch && "
+           "cp %s/fx2.patch %s/rcp.patch && PSHA=$(sha256sum %s/rcp.patch | cut -c1-64) && "
            "mkdir -p %s/rcp/m && printf '0000000000000000' > %s/rcp/prep.id && "
-           "printf 'repo\\t%s/repo2\\nbase\\tbase\\npar\\t1\\nmin\\t0.60\\ncov\\t1\\ncheck\\techo OK\\n' > %s/rcp/conf.tsv && "
+           "printf 'repo\\t%s/repo2\\nbase\\tbase\\npatch_sha\\t%%s\\npar\\t1\\nmin\\t0.60\\ncov\\t1\\ncheck\\techo OK\\n' \"$PSHA\" > %s/rcp/conf.tsv && "
            "printf 'echo OK\\n' > %s/rcp/exp-ok.lf && printf 'echo OTHER\\n' > %s/rcp/exp-bad.lf && "
            "printf '0\\tf.c\\t1\\top\\td0\\n1\\tf.c\\t2\\top\\td1\\n2\\tf.c\\t3\\top\\td2\\n3\\tf.c\\t4\\top\\td3\\n4\\tf.c\\t5\\top\\td4\\n' > %s/rcp/mutants.tsv && "
            "printf '0\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n1\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n2\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n3\\tsurvived\\t0\\t1\\t-\\t0\\t-1\\n4\\tsurvived\\t0\\t1\\t-\\t0\\t-1\\n' > %s/rcp/res-0.tsv && "
            "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch 2>&1 && "
            "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1",
-           T, T, T, T, T, T, T, T, T, T, T, T, T, T, T);
+           T, T, T, T, T, T, T, T, T, T, T, T, T, T, T, T);
     rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
     ck(rc == 0 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tFRESH\t"), "receipt-verify-fresh-with-checks");
+    /* unit (a) reds: patch swap against prep conf refused; missing/empty patch_sha in conf refused */
+    cx_fmt(sc, sizeof sc,
+           "cp %s/rcp.patch %s/rcp-other.patch && printf 'Z' >> %s/rcp-other.patch && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp-other.patch 2>&1", T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "patch-sha-mismatch against prep conf"), "unit-a-patch-swap-against-conf-refused");
+    cx_fmt(sc, sizeof sc,
+           "mkdir -p %s/rcp-nopsha && cp %s/rcp/mutants.tsv %s/rcp/res-0.tsv %s/rcp/prep.id %s/rcp-nopsha/ && "
+           "printf 'par\\t1\\nmin\\t0.60\\ncheck\\techo OK\\n' > %s/rcp-nopsha/conf.tsv && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp-nopsha --patch %s/rcp.patch 2>&1",
+           T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "missing patch_sha in conf.tsv"), "unit-a-conf-missing-patch-sha-refused");
+    cx_fmt(sc, sizeof sc,
+           "printf 'par\\t1\\nmin\\t0.60\\npatch_sha\\t\\ncheck\\techo OK\\n' > %s/rcp-nopsha/conf.tsv && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp-nopsha --patch %s/rcp.patch 2>&1", T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "missing patch_sha in conf.tsv"), "unit-a-conf-empty-patch-sha-refused");
     cx_fmt(sc, sizeof sc,
            "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch --min-score 0.8 2>&1; "
            "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1", T, T, T, T, T);

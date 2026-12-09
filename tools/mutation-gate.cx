@@ -95,6 +95,7 @@ static const char *g_expect_name[64];
 static int g_nchk, g_max = 30, g_par = 0, g_cov, g_mutchecks, g_git, g_slot = -1, g_deadline = 280, g_deadline_set;
 static const char *g_prep_id = 0, *g_exp_checks = 0;
 static int g_mut_lo = -1, g_mut_hi = -1, g_nice = 0;
+static char g_conf_patch_sha[65], g_conf_base[128];
 static long g_run_end_ms;
 static int g_scope_product, g_prod_touched, g_hunks;
 static const char *g_build_cmd;
@@ -240,6 +241,19 @@ static void save_conf(void) {
     char p[1024], b[16384]; int k = 0, i;
     cx_fmt(p, sizeof p, "%s/conf.tsv", g_out);
     k += snprintf(b + k, sizeof b - k, "par\t%d\nmax\t%d\nmin\t%g\ncov\t%d\n", g_par, g_max, g_min, g_cov);
+    if (g_base && g_base[0]) {
+        if (cx_fmt(b + k, sizeof b - k, "base\t%s\n", g_base)) die2("conf", "too long");
+        k += (int)strlen(b + k);
+    }
+    {   char cmd2[1400], hb[128], psha[65]; psha[0] = 0;
+        if (!g_patch || !g_patch[0]) die2("prep requires --patch for patch_sha binding", "");
+        cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_patch);
+        if (sh(cmd2, hb, sizeof hb, 5) != 0 || strlen(hb) < 64)
+            die2("cannot hash --patch for conf.tsv", g_patch);
+        cp(psha, sizeof psha, hb, 64); psha[64] = 0;
+        if (cx_fmt(b + k, sizeof b - k, "patch_sha\t%s\n", psha)) die2("conf", "too long");
+        k += (int)strlen(b + k);
+    }
     if (g_scope_product) {
         if (cx_fmt(b + k, sizeof b - k, "scope\tproduct\nhunks\t%d\n", g_hunks)) die2("conf", "too long");
         k += (int)strlen(b + k);
@@ -275,6 +289,8 @@ static void load_conf(void) {
     for (s = b; s < b + n; s = e + 1) {
         e = s; while (e < b + n && *e != '\n') e++; *e = 0;
         if (!strncmp(s, "par\t", 4)) g_par = atoi(s + 4);
+        else if (!strncmp(s, "base\t", 5)) { cp(g_conf_base, sizeof g_conf_base - 1, s + 5, (long)strlen(s + 5)); }
+        else if (!strncmp(s, "patch_sha\t", 10)) { cp(g_conf_patch_sha, sizeof g_conf_patch_sha - 1, s + 10, (long)strlen(s + 10)); }
         else if (!strncmp(s, "max\t", 4)) g_max = atoi(s + 4);
         else if (!strncmp(s, "cov\t", 4)) g_cov = atoi(s + 4);
         else if (!strcmp(s, "scope\tproduct")) g_scope_product = 1;
@@ -1435,12 +1451,19 @@ static int report(void) {
     verdict = (N > 0 && sa + 1e-9 >= g_min && CS == CW && missing == 0) ? 0 : 1;
     {   char rp[1024], rbuf[2048], psha[65], csha[65], asha[65], cfile[1024];
         psha[0] = csha[0] = asha[0] = 0;
-        { char cmd2[1400], hb[128];
+        { char cmd2[1400], hb[128], caller_psha[65];
+          caller_psha[0] = 0;
+          if (!g_conf_patch_sha[0] || strlen(g_conf_patch_sha) != 64)
+              die2("missing patch_sha in conf.tsv", g_out);
           if (g_patch && g_patch[0]) {
               cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_patch);
-              if (sh(cmd2, hb, sizeof hb, 5) == 0 && strlen(hb) >= 64) { cp(psha, sizeof psha, hb, 64); psha[64] = 0; }
+              if (sh(cmd2, hb, sizeof hb, 5) != 0 || strlen(hb) < 64)
+                  die2("cannot hash --patch", g_patch);
+              cp(caller_psha, sizeof caller_psha, hb, 64); caller_psha[64] = 0;
+              if (strcmp(caller_psha, g_conf_patch_sha) != 0)
+                  die2("patch-sha-mismatch against prep conf", g_patch);
           }
-          if (!psha[0]) cx_fmt(psha, sizeof psha, "-");
+          cp(psha, sizeof psha, g_conf_patch_sha, 64); psha[64] = 0;
           cx_fmt(cfile, sizeof cfile, "%s/checks.lf", g_out);
           { FILE *cf = fopen(cfile, "w");
             if (!cf) die2("write", cfile);
@@ -1458,11 +1481,12 @@ static int report(void) {
           } else cx_fmt(asha, sizeof asha, "-");
         }
         int sel_weak = ((N + C) > 0 && C * 4 > (N + C)) ? 1 : 0;
+        const char *eff_base = g_conf_base[0] ? g_conf_base : (g_base ? g_base : "-");
         cx_fmt(rp, sizeof rp, "%s/mutation-receipt.tsv", g_out);
         cx_fmt(rbuf, sizeof rbuf,
                "prep_id\tpatch_sha\tbase\tcheck_sha\tmutants\tkilled\tsurvived\tcompile_fail\tscore_adj\tadj_sha\tclass\tverdict\tmin\tmissing\tselection_weak\n"
                "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%.9f\t%s\ttool\t%s\t%.9f\t%d\t%d\n",
-               cur_prep[0] ? cur_prep : "-", psha, g_base ? g_base : "-", csha,
+               cur_prep[0] ? cur_prep : "-", psha, eff_base, csha,
                N, K, S, C, sa, asha, verdict ? "FAIL" : "PASS", g_min, missing, sel_weak);
         spit(rp, rbuf, strlen(rbuf));
     }
