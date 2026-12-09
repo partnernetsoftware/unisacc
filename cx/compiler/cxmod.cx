@@ -750,12 +750,68 @@ int cxm_samefile(char *a, char *b) {
     }
     return cxm_eq(ra, rb);
 }
+/* Resolve a dependency NAME from directory DIR[0..dl): sibling first, then cxroot.tsv package root
+   (same fallback as cxm_adduse), without touching cxm_cmp. */
+static int cxm_deps_resolve(char *dir, int dl, char *w, int wn, char *out) {
+    char cand[CXM_PATHW], probe[2], cur[CXM_PATHW], file[CXM_PATHW];
+    static char rbuf[CXM_IFMAX];
+    int p = 0, q = 0, cl, depth, r;
+    if (dl + wn + 4 >= CXM_PATHW) return 1;
+    while (p < dl) cand[q++] = dir[p++];
+    p = 0; while (p < wn) { cand[q++] = w[p] == '.' ? '/' : w[p]; p++; }
+    cand[q++] = '.'; cand[q++] = 'c'; cand[q++] = 'x'; cand[q] = 0;
+    if (cxm_norm(cand, out)) return 1;
+    if (cxm_rd(out, probe, 1) >= 0) return 0;
+    cl = dl;
+    p = 0; while (p < cl) { cur[p] = dir[p]; p++; } cur[cl] = 0;
+    depth = 0;
+    while (depth < 64) {
+        if (cl + 11 >= CXM_PATHW) break;
+        p = 0; while (p < cl) { file[p] = cur[p]; p++; }
+        cxm_cpy(file + cl, "cxroot.tsv", CXM_PATHW - cl);
+        r = cxm_rd(file, rbuf, CXM_IFMAX);
+        if (r >= 8 && cxm_eqn(rbuf, 8, "CXROOT1\n")) {
+            int i = 8, bl = -1, bdb = 0, bde = 0;
+            while (i < r) {
+                int ls = i, le, pb, pe, db, k;
+                while (i < r && rbuf[i] != '\n') i++;
+                le = i; if (i < r) i++;
+                if (le - ls < 5 || rbuf[ls] != 'R' || rbuf[ls + 1] != '\t') continue;
+                pb = ls + 2; pe = pb; while (pe < le && rbuf[pe] != '\t') pe++;
+                if (pe >= le) continue;
+                db = pe + 1;
+                if (pe - pb == wn || (pe - pb < wn && w[pe - pb] == '.')) {
+                    k = 0; while (k < pe - pb && w[k] == rbuf[pb + k]) k++;
+                    if (k == pe - pb && k > bl) { bl = k; bdb = db; bde = le; }
+                }
+            }
+            if (bl >= 0 && cl + (bde - bdb) + 1 + (wn - bl) + 4 < CXM_PATHW) {
+                q = 0;
+                for (p = 0; p < cl; p++) cand[q++] = cur[p];
+                for (p = bdb; p < bde; p++) cand[q++] = rbuf[p];
+                for (p = bl; p < wn; p++) cand[q++] = (w[p] == '.') ? '/' : w[p];
+                cand[q++] = '.'; cand[q++] = 'c'; cand[q++] = 'x'; cand[q] = 0;
+                (void)cxm_norm(cand, out);
+            }
+            return 0;
+        }
+        if (cl == 1 && cur[0] == '/') break;
+        if (cur[0] != '/' && (cl == 0 || (cl >= 3 && cur[cl - 3] == '.' && cur[cl - 2] == '.' && (cl == 3 || cur[cl - 4] == '/')))) {
+            cur[cl] = '.'; cur[cl + 1] = '.'; cur[cl + 2] = '/'; cl += 3;
+        } else {
+            cl--; while (cl > 0 && cur[cl - 1] != '/') cl--;
+        }
+        cur[cl] = 0; depth++;
+    }
+    return 0;
+}
 /* Two lexical entries of one physical module resolve their `use` names
-   beside their own directories.  Equal resolved targets may merge; any
+   beside their own directories, falling back to cxroot.tsv package root
+   just like cxm_adduse.  Equal resolved targets may merge; any
    differing target keeps the ambiguity and is refused by the caller. */
 int cxm_deps_same(char *a, char *b) {
-    char da[CXM_PATHW], db[CXM_PATHW], cand[CXM_PATHW], norm[CXM_PATHW];
-    int n, k, la, lb, p, q;
+    char da[CXM_PATHW], db[CXM_PATHW], na[CXM_PATHW], nb[CXM_PATHW], mname[CXM_NAMEW];
+    int n, k, la, lb, mn;
     n = cxm_rd(a, cxm_cmp, CXM_IFMAX);
     if (n < 0) return 0;
     la = cxm_len(a); while (la > 0 && a[la - 1] != '/') la = la - 1;
@@ -774,21 +830,21 @@ int cxm_deps_same(char *a, char *b) {
         if (at + 6 > end || cxm_cmp[at] != 'p' || cxm_cmp[at + 1] != 'r' || cxm_cmp[at + 2] != 'a' ||
             cxm_cmp[at + 3] != 'g' || cxm_cmp[at + 4] != 'm' || cxm_cmp[at + 5] != 'a') continue;
         at = at + 6; while (at < end && (cxm_cmp[at] == ' ' || cxm_cmp[at] == '\t')) at = at + 1;
-        if (at + 5 > end || cxm_cmp[at] != 'u' || cxm_cmp[at + 1] != 'n' || cxm_cmp[at + 2] != 'i' ||
-            cxm_cmp[at + 3] != 's' || cxm_cmp[at + 4] != 'a') continue;
-        at = at + 5; while (at < end && (cxm_cmp[at] == ' ' || cxm_cmp[at] == '\t')) at = at + 1;
+        if (at + 5 <= end && cxm_cmp[at] == 'u' && cxm_cmp[at + 1] == 'n' && cxm_cmp[at + 2] == 'i' &&
+            cxm_cmp[at + 3] == 's' && cxm_cmp[at + 4] == 'a') at = at + 5;
+        else if (at + 2 <= end && cxm_cmp[at] == 'c' && cxm_cmp[at + 1] == 'x') at = at + 2;
+        else continue;
+        while (at < end && (cxm_cmp[at] == ' ' || cxm_cmp[at] == '\t')) at = at + 1;
         if (at + 3 > end || cxm_cmp[at] != 'u' || cxm_cmp[at + 1] != 's' || cxm_cmp[at + 2] != 'e') continue;
         at = at + 3; while (at < end && (cxm_cmp[at] == ' ' || cxm_cmp[at] == '\t')) at = at + 1;
-        { int mb = at; while (at < end && (cxm_cmp[at] == '.' || cxm_idch(cxm_cmp[at] & 255))) at = at + 1;
-          if (at == mb) return 0;
-          p = 0; q = 0; while (p < la) cand[q++] = da[p++];
-          p = mb; while (p < at) { cand[q++] = cxm_cmp[p] == '.' ? '/' : cxm_cmp[p]; p++; }
-          cand[q++] = '.'; cand[q++] = 'c'; cand[q++] = 'x'; cand[q] = 0;
-          if (cxm_norm(cand, norm)) return 0;
-          p = 0; q = 0; while (p < lb) cand[q++] = db[p++];
-          p = mb; while (p < at) { cand[q++] = cxm_cmp[p] == '.' ? '/' : cxm_cmp[p]; p++; }
-          cand[q++] = '.'; cand[q++] = 'c'; cand[q++] = 'x'; cand[q] = 0;
-          if (!cxm_samefile(norm, cand)) return 0;
+        { int mb = at, p; while (at < end && (cxm_cmp[at] == '.' || cxm_idch(cxm_cmp[at] & 255))) at = at + 1;
+          mn = at - mb;
+          if (mn <= 0 || mn >= CXM_NAMEW) return 0;
+          for (p = 0; p < mn; p++) mname[p] = cxm_cmp[mb + p];
+          mname[mn] = 0;
+          if (cxm_deps_resolve(da, la, mname, mn, na)) return 0;
+          if (cxm_deps_resolve(db, lb, mname, mn, nb)) return 0;
+          if (!cxm_samefile(na, nb)) return 0;
         }
     }
     return 1;
