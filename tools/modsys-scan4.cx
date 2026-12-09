@@ -1,0 +1,227 @@
+/* tools/modsys-scan4.cx -- fast single-process dry-run scanner across all 4 repos
+ * (unisacc, moltbaby, cx-pkgs, cx) with per-repo exclusions (archive/, apps/csih/, ujs/).
+ * Loads build/modsys-rename.tsv once into an open-address hash table; scans ~4600 .cx in < 5s.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.heap
+
+#define HT_SIZE 16384
+#define HT_MASK 16383
+static char g_ht_key[HT_SIZE][64];
+static int g_ht_used[HT_SIZE];
+
+static unsigned int h32(const char *s, long n) {
+    unsigned int h = 2166136261U;
+    for (long i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 16777619U; }
+    return h;
+}
+
+static void ht_put(const char *s, long n) {
+    if (n <= 0 || n >= 63) return;
+    unsigned int idx = h32(s, n) & HT_MASK;
+    while (g_ht_used[idx]) {
+        if (tx_same(g_ht_key[idx], tx_len(g_ht_key[idx], 64), s, n)) return;
+        idx = (idx + 1) & HT_MASK;
+    }
+    tx_copy(g_ht_key[idx], 64, s, n);
+    g_ht_used[idx] = 1;
+}
+
+static int ht_has(const char *s, long n) {
+    if (n <= 0 || n >= 63) return 0;
+    unsigned int idx = h32(s, n) & HT_MASK;
+    while (g_ht_used[idx]) {
+        if (tx_same(g_ht_key[idx], tx_len(g_ht_key[idx], 64), s, n)) return 1;
+        idx = (idx + 1) & HT_MASK;
+    }
+    return 0;
+}
+
+static int load_table(const char *path) {
+    int64_t n = 0;
+    char *b = cx_read(path, &n);
+    if (!b || n <= 0) return -1;
+    long p = 0;
+    while (p < (long)n) {
+        long ls = p; while (p < (long)n && b[p] != '\n') p++;
+        long le = p; if (p < (long)n && b[p] == '\n') p++;
+        if (le <= ls || b[ls] == '#') continue;
+        long e0 = ls; while (e0 < le && b[e0] != '\t') e0++;
+        ht_put(b + ls, e0 - ls);
+    }
+    mm_free(b);
+    return 0;
+}
+
+static int is_id(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static int has_old_prefix(const char *s, long n) {
+    if (n < 4) return 0;
+    const char *pfxs[10] = {"sy_", "mm_", "tx_", "cx_", "np_", "ts_", "df_", "rc_", "gk_", "cf_"};
+    for (int i = 0; i < 10; i++) if (tx_prefix(s, n, pfxs[i], 3)) return 1;
+    return 0;
+}
+
+static int excluded_path(const char *p, long n) {
+    if (tx_prefix(p, n, "archive/", 8) || tx_find(p, n, "/archive/", 9) >= 0 ||
+        tx_prefix(p, n, "archived/", 9) || tx_find(p, n, "/archived/", 10) >= 0) return 1;
+    if (tx_prefix(p, n, "apps/csih/", 10)) return 1;
+    if (tx_prefix(p, n, "ujs/", 4)) return 1;
+    return 0;
+}
+
+static void scan_repo(const char *name, const char *root) {
+    long long t0 = sy_now_ms();
+    char cmd[512];
+    cx_fmt(cmd, sizeof cmd, "git -C '%s' ls-files '*.cx' 2>/dev/null | sort", root);
+    char *av[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    char *flist = 0; size_t fn_sz = 0;
+    if (cx_runv_timeout(av, 60, &flist, &fn_sz) != 0 || !flist) {
+        sy_printf("REPO_SCAN\trepo=%s\tREFUSE\n", name);
+        if (flist) mm_free(flist);
+        return;
+    }
+
+    long nfiles = 0, nexcl = 0;
+    long tot_call = 0, tot_fp = 0, tot_other = 0, tot_macro = 0, tot_str = 0;
+    long tot_miss_static = 0, tot_miss_nonmod = 0, tot_miss_typedef = 0, tot_miss_other = 0;
+    char top_f[5][256]; long top_r[5] = {0,0,0,0,0};
+    char samp_mo[10][64]; int ns_mo = 0;
+
+    long fn = tx_len(flist, 524288), fp = 0;
+    while (fp < fn) {
+        long ls = fp; while (fp < fn && flist[fp] != '\n') fp++;
+        long le = fp; if (fp < fn && flist[fp] == '\n') fp++;
+        if (le <= ls) continue;
+        if (excluded_path(flist + ls, le - ls)) { nexcl++; continue; }
+        char rel[256], full[512];
+        tx_copy(rel, sizeof rel, flist + ls, le - ls);
+        cx_fmt(full, sizeof full, "%s/%s", root, rel);
+        int64_t sn = 0;
+        char *src = cx_read(full, &sn);
+        if (!src || sn <= 0) { if (src) mm_free(src); continue; }
+        nfiles++;
+        int is_mod = (tx_find(src, (long)sn, "#pragma cx module ", 18) >= 0 || tx_find(src, (long)sn, "#pragma unisa module ", 21) >= 0);
+
+        long fm = 0, fs = 0;
+        int in_macro = 0;
+        long i = 0;
+        while (i < (long)sn) {
+            char c = src[i];
+            if (i == 0 || src[i - 1] == '\n') {
+                if (tx_prefix(src + i, (long)sn - i, "#define ", 8)) in_macro = 1;
+                else if (in_macro && !(i >= 2 && src[i - 2] == '\\')) in_macro = 0;
+            }
+            if (c == '/' && i + 1 < (long)sn && src[i + 1] == '/') { while (i < (long)sn && src[i] != '\n') i++; continue; }
+            if (c == '/' && i + 1 < (long)sn && src[i + 1] == '*') { i += 2; while (i + 1 < (long)sn && !(src[i] == '*' && src[i + 1] == '/')) i++; if (i + 1 < (long)sn) i += 2; continue; }
+            if (c == '"' || c == '\'') {
+                char q = c; i++;
+                while (i < (long)sn && src[i] != q) {
+                    if (src[i] == '\\' && i + 1 < (long)sn) { i += 2; continue; }
+                    if (q == '"' && is_id(src[i]) && (i == 0 || !is_id(src[i - 1]))) {
+                        long s0 = i; while (i < (long)sn && is_id(src[i])) i++;
+                        if (i < (long)sn && src[i] == '(' && ht_has(src + s0, i - s0)) fs++;
+                        continue;
+                    }
+                    i++;
+                }
+                if (i < (long)sn) i++;
+                continue;
+            }
+            if (is_id(c) && !(c >= '0' && c <= '9')) {
+                long s0 = i; while (i < (long)sn && is_id(src[i])) i++;
+                long tl = i - s0;
+                int is_mem = (s0 > 0 && src[s0 - 1] == '.') || (s0 >= 2 && src[s0 - 2] == '-' && src[s0 - 1] == '>');
+                if (!is_mem) {
+                    if (ht_has(src + s0, tl)) {
+                        if (in_macro) fm++;
+                        else {
+                            long q = i; while (q < (long)sn && (src[q] == ' ' || src[q] == '\t')) q++;
+                            if (q < (long)sn && src[q] == '(') tot_call++;
+                            else if (s0 > 0 && src[s0 - 1] == '&') tot_fp++;
+                            else tot_other++;
+                        }
+                    } else if (!in_macro && has_old_prefix(src + s0, tl)) {
+                        if (tl > 2 && src[s0 + tl - 2] == '_' && src[s0 + tl - 1] == 't') {
+                            tot_miss_typedef++;
+                        } else if (!is_mod && tx_prefix(src + s0, tl, "cx_", 3)) {
+                            tot_miss_nonmod++;
+                        } else {
+                            /* Check if declared static in same file */
+                            char pat[80];
+                            cx_fmt(pat, sizeof pat, " %.*s", (int)(tl < 63 ? tl : 63), src + s0);
+                            int is_st = 0;
+                            long sp = 0;
+                            while (sp < (long)sn) {
+                                long sl0 = sp; while (sp < (long)sn && src[sp] != '\n') sp++;
+                                long sl1 = sp; if (sp < (long)sn && src[sp] == '\n') sp++;
+                                if (tx_prefix(src + sl0, sl1 - sl0, "static ", 7) && tx_find(src + sl0, sl1 - sl0, pat, tx_len(pat, 80)) >= 0) {
+                                    is_st = 1; break;
+                                }
+                            }
+                            if (is_st) tot_miss_static++;
+                            else {
+                                tot_miss_other++;
+                                if (ns_mo < 10) {
+                                    int dup = 0;
+                                    for (int d = 0; d < ns_mo; d++) if (tx_same(samp_mo[d], tx_len(samp_mo[d], 64), src + s0, tl)) dup = 1;
+                                    if (!dup) tx_copy(samp_mo[ns_mo++], 64, src + s0, tl < 63 ? tl : 63);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            i++;
+        }
+        tot_macro += fm; tot_str += fs;
+        long res = fm + fs;
+        if (res > 0) {
+            int min_k = 0;
+            for (int k = 1; k < 5; k++) if (top_r[k] < top_r[min_k]) min_k = k;
+            if (res > top_r[min_k]) {
+                top_r[min_k] = res;
+                tx_copy(top_f[min_k], 256, rel, tx_len(rel, 255));
+            }
+        }
+        mm_free(src);
+    }
+    mm_free(flist);
+    long long ms = sy_now_ms() - t0;
+    long tot_miss = tot_miss_static + tot_miss_nonmod + tot_miss_typedef + tot_miss_other;
+    long total = tot_call + tot_fp + tot_other + tot_macro + tot_str + tot_miss;
+    sy_printf("REPO_SCAN\trepo=%s\tfiles=%ld\texcluded=%ld\ttotal=%ld\tcall=%ld\tstatic=%ld\tnonmod=%ld\ttypedef=%ld\tother_miss=%ld\tunmap_macro=%ld\tunmap_str=%ld\telapsed_ms=%lld\n",
+              name, nfiles, nexcl, total, tot_call, tot_miss_static, tot_miss_nonmod, tot_miss_typedef, tot_miss_other, tot_macro, tot_str, ms);
+    if (ns_mo > 0) {
+        sy_printf("OTHER_MISS_SAMPLE\trepo=%s\t", name);
+        for (int d = 0; d < ns_mo; d++) sy_printf("%s ", samp_mo[d]);
+        sy_printf("\n");
+    }
+    for (int k = 0; k < 5; k++) {
+        if (top_r[k] > 0) sy_printf("TOP_RESIDUE\trepo=%s\tresidue=%ld\tfile=%s\n", name, top_r[k], top_f[k]);
+    }
+}
+
+int main(void) {
+    if (load_table("build/modsys-rename.tsv") != 0) { sy_eprintf("REFUSE\tmissing-table\n"); return 2; }
+    const char *rbase = getenv("UNISACC_REPOS_DIR");
+    char p1[256], p2[256], p3[256], p4[256];
+    if (!rbase || !rbase[0]) rbase = "..";
+    cx_fmt(p1, sizeof p1, "%s/unisacc", rbase);
+    cx_fmt(p2, sizeof p2, "%s/moltbaby", rbase);
+    cx_fmt(p3, sizeof p3, "%s/cx-pkgs", rbase);
+    cx_fmt(p4, sizeof p4, "%s/cx", rbase);
+    scan_repo("unisacc", p1);
+    scan_repo("moltbaby", p2);
+    scan_repo("cx-pkgs", p3);
+    scan_repo("cx", p4);
+    return 0;
+}

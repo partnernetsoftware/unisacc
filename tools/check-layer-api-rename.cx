@@ -1,0 +1,69 @@
+/* check-layer-api-rename.cx: 3-case verification for tools/layer-api.cx --rename-map
+ *   c1: removal 100% explained by rename-map -> allowed & bumps
+ *   c2: removal missing from rename-map -> REFUSE unexplained-breaking-change rc 2
+ *   c3: mapped new_name absent from new API -> REFUSE unexplained-breaking-change rc 2
+ */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use mem.heap
+#pragma cx use text.text
+
+static int run_sh(const char *cmd, char *out, long cap) {
+    char *av[] = {(char *)"/bin/sh", (char *)"-c", (char *)cmd, 0};
+    char *rb = 0; size_t rn = 0;
+    int rc = cx_runv_timeout(av, 60, &rb, &rn);
+    if (rb) { tx_copy(out, cap, rb, (long)rn < cap - 1 ? (long)rn : cap - 1); mm_free(rb); }
+    else if (cap > 0) out[0] = 0;
+    return rc;
+}
+
+int main(void) {
+    char tmp[128], cmd[2048], out[4096];
+    cx_fmt(tmp, sizeof tmp, "/tmp/check-la-rm-%d", sy_pid());
+    int pass = 0, fail = 0;
+
+    /* Setup minimal fixture package pkg.a with old symbol foo_old -> new symbol foo_new */
+    cx_fmt(cmd, sizeof cmd,
+           "rm -rf '%s' && mkdir -p '%s/pkg' '%s/build/layer-api' && "
+           "printf 'pkg.a\\t1.0.0\\t0000000000000000000000000000000000000000000000000000000000000000\\tpkg\\t-\\t-\\ttest\\t-\\t1111111111111111111111111111111111111111111111111111111111111111\\n' > '%s/build/tlib-packages.tsv' && "
+           "printf 'foo_old\\tint foo_old(void);\\t0000000000000000\\tpkg/a.cx\\n' > '%s/build/layer-api/pkg.a.tsv' && "
+           "printf '#pragma cx module a\\nint foo_new(void) { return 1; }\\n' > '%s/pkg/a.cx' && "
+           "printf '# old_name\\tmod\\tpfx\\tnew_name\\tst\\trepo\\tmir\\tgf\\nfoo_old\\ta\\tfoo\\tfoo_new\\tok\\tunisacc\\t-\\t-\\n' > '%s/map_ok.tsv' && "
+           "printf '# old_name\\tmod\\tpfx\\tnew_name\\tst\\trepo\\tmir\\tgf\\nother_old\\ta\\tfoo\\tother_new\\tok\\tunisacc\\t-\\t-\\n' > '%s/map_miss.tsv' && "
+           "printf '# old_name\\tmod\\tpfx\\tnew_name\\tst\\trepo\\tmir\\tgf\\nfoo_old\\ta\\tfoo\\tfoo_absent\\tok\\tunisacc\\t-\\t-\\n' > '%s/map_absent.tsv'",
+           tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp);
+    if (run_sh(cmd, out, sizeof out) != 0) { sy_eprintf("setup failed: %s\n", out); return 2; }
+
+    /* c2 (red-first): removal missing from rename-map -> REFUSE unexplained-breaking-change rc 2 */
+    cx_fmt(cmd, sizeof cmd,
+           "sh ./unisacc.com tools/layer-api.cx -- --bump pkg.a --root '%s' --product ./unisacc.com --rename-map '%s/map_miss.tsv' 2>&1",
+           tmp, tmp);
+    int rc2 = run_sh(cmd, out, sizeof out);
+    if (rc2 == 2 && tx_find(out, tx_len(out, sizeof out), "unexplained-breaking-change", 27) >= 0) {
+        sy_printf("PASS\tc2_missing_map_refused\n"); pass++;
+    } else { sy_printf("FAIL\tc2_missing_map_refused\trc=%d\t%s\n", rc2, out); fail++; }
+
+    /* c3 (red-first): mapped new_name absent from new API -> REFUSE unexplained-breaking-change rc 2 */
+    cx_fmt(cmd, sizeof cmd,
+           "sh ./unisacc.com tools/layer-api.cx -- --bump pkg.a --root '%s' --product ./unisacc.com --rename-map '%s/map_absent.tsv' 2>&1",
+           tmp, tmp);
+    int rc3 = run_sh(cmd, out, sizeof out);
+    if (rc3 == 2 && tx_find(out, tx_len(out, sizeof out), "unexplained-breaking-change", 27) >= 0) {
+        sy_printf("PASS\tc3_absent_new_name_refused\n"); pass++;
+    } else { sy_printf("FAIL\tc3_absent_new_name_refused\trc=%d\t%s\n", rc3, out); fail++; }
+
+    /* c1: removal 100% explained by rename-map -> passes and bumps */
+    cx_fmt(cmd, sizeof cmd,
+           "sh ./unisacc.com tools/layer-api.cx -- --bump pkg.a --root '%s' --product ./unisacc.com --rename-map '%s/map_ok.tsv' 2>&1",
+           tmp, tmp);
+    int rc1 = run_sh(cmd, out, sizeof out);
+    if (rc1 == 0 && tx_find(out, tx_len(out, sizeof out), "BUMP\tpkg.a\tmajor", 16) >= 0) {
+        sy_printf("PASS\tc1_explained_rename_bumps\n"); pass++;
+    } else { sy_printf("FAIL\tc1_explained_rename_bumps\trc=%d\t%s\n", rc1, out); fail++; }
+
+    cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", tmp);
+    run_sh(cmd, out, sizeof out);
+    sy_printf("CHECK_LAYER_API_RENAME\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}

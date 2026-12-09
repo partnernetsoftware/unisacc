@@ -1,0 +1,60 @@
+/* tools/stage0-seed-adapt.cx -- adapt an external stage0 seed (cx.com g2 or native cx-gcc ELF)
+ * for candidate-chain / chain-run by verifying provenance and emitting:
+ *   - <out-dir>/unisacc.com (thin sh-invocable launcher)
+ *   - <out-dir>/unisacc.com.build.json (sidecar with verified seed sha256 + provenance)
+ * Refuses any seed lacking matching provenance.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.sha
+#pragma cx use text.text
+#pragma cx use mem.heap
+
+int main(int argc, char **argv) {
+    int a = 1;
+    if (a < argc && tx_eqz(argv[a], "--")) a++;
+    const char *seed = 0, *prov = 0, *out_dir = 0;
+    for (; a < argc; a++) {
+        if (tx_eqz(argv[a], "--seed") && a + 1 < argc) seed = argv[++a];
+        else if (tx_eqz(argv[a], "--prov") && a + 1 < argc) prov = argv[++a];
+        else if (tx_eqz(argv[a], "--out-dir") && a + 1 < argc) out_dir = argv[++a];
+    }
+    if (!seed || !prov || !out_dir) {
+        sy_eprintf("usage: stage0-seed-adapt -- --seed BIN --prov PROV_TSV --out-dir DIR\n");
+        return 2;
+    }
+    int64_t sn = 0;
+    char *sb = cx_read(seed, &sn);
+    if (!sb || sn <= 0) { sy_printf("REFUSE\tseed-unreadable\t%s\n", seed); return 1; }
+    char ssha[65];
+    if (sy_sha256_hex(sb, (long)sn, ssha)) { mm_free(sb); return 2; }
+    mm_free(sb);
+
+    int64_t pn = 0;
+    char *pb = cx_read(prov, &pn);
+    if (!pb || pn <= 0) { sy_printf("REFUSE\tseed-missing-provenance\tprov=%s\n", prov); return 1; }
+    int matched = (tx_find(pb, (long)pn, ssha, 64) >= 0);
+    mm_free(pb);
+    if (!matched) {
+        sy_printf("REFUSE\tseed-missing-provenance\tsha256=%s\n", ssha);
+        return 1;
+    }
+
+    char abs_seed[1024];
+    if (sy_realpath(seed, abs_seed, sizeof abs_seed) < 0) tx_copy(abs_seed, sizeof abs_seed, seed, tx_len(seed, sizeof abs_seed));
+
+    char launcher_path[512], bjson_path[512], launcher[1200], bjson[1024];
+    cx_fmt(launcher_path, sizeof launcher_path, "%s/unisacc.com", out_dir);
+    cx_fmt(bjson_path, sizeof bjson_path, "%s/unisacc.com.build.json", out_dir);
+    cx_fmt(launcher, sizeof launcher, "#!/bin/sh\nexec '%s' \"$@\"\n", abs_seed);
+    cx_fmt(bjson, sizeof bjson,
+           "{\"kind\":\"external-stage0\",\"seed_sha256\":\"%s\",\"provenance\":\"%s\",\"rev\":\"external-seed\"}\n",
+           ssha, prov);
+    if (sy_write_atomic(launcher_path, launcher, tx_len(launcher, sizeof launcher), 0755) != 0 ||
+        sy_write_atomic(bjson_path, bjson, tx_len(bjson, sizeof bjson), 0644) != 0) {
+        sy_eprintf("REFUSE\twrite-failed\n");
+        return 2;
+    }
+    sy_printf("STAGE0_SEED_ADAPT\tOK\tseed_sha256=%s\tout=%s\n", ssha, out_dir);
+    return 0;
+}

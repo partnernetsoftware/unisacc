@@ -1,0 +1,180 @@
+/* tools/check-modsys-rewrite.cx -- 5-case self-check for build/modsys-rename.tsv and tools/modsys-rewrite.cx. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use mem.heap
+
+int main(void) {
+    int pass = 0, fail = 0, cut = 0;
+    char out[2048], cmd[1024];
+
+    /* c1: rename table generator --check SAME (bounded timeout 30) */
+    char *av1[] = {(char *)"/bin/sh", (char *)"-c", (char *)"timeout 30 sh ./unisacc.com tools/modsys-rename-gen.cx -- --check", 0};
+    if (sy_run(av1, out, sizeof out, &cut) == 0 && tx_find(out, tx_len(out, sizeof out), "MODSYS_RENAME_GEN\tSAME", 22) >= 0) {
+        sy_printf("PASS\tc1_rename_gen_same\n"); pass++;
+    } else { sy_printf("FAIL\tc1_rename_gen_same\t%s\n", out); fail++; }
+
+    /* c2: idempotence & macro-body ref flagged */
+    char tmp[128];
+    cx_fmt(tmp, sizeof tmp, "/tmp/check-modsys-rw-%d.cx", sy_pid());
+    const char *sample = "#pragma unisa use archname\n#define M() arc_count()\nint f(void) { const char *s = \"arc_count()\"; return arc_count(); }\n";
+    sy_write_atomic(tmp, sample, tx_len(sample, 256), 0644);
+    cx_fmt(cmd, sizeof cmd, "timeout 30 sh -c \"sh ./unisacc.com tools/modsys-rewrite.cx -- --write '%s' && sh ./unisacc.com tools/modsys-rewrite.cx -- --check '%s'\"", tmp, tmp);
+    char *av2[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av2, out, sizeof out, &cut) == 0 &&
+        tx_find(out, tx_len(out, sizeof out), "unmap_macro=0", 13) >= 0 &&
+        tx_find(out, tx_len(out, sizeof out), "MODSYS_REWRITE\tSAME", 19) >= 0) {
+        sy_printf("PASS\tc2_rewrite_idempotent_and_macro_rewritten\n"); pass++;
+    } else { sy_printf("FAIL\tc2_rewrite_idempotent_and_macro_rewritten\t%s\n", out); fail++; }
+
+    /* c3: string literal containing old name MUST remain untouched */
+    cx_fmt(cmd, sizeof cmd, "timeout 30 sh -c \"grep -q '\\\"arc_count()\\\"' '%s' && grep -q 'return archname_count();' '%s'\"", tmp, tmp);
+    char *av3c[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av3c, out, sizeof out, &cut) == 0) {
+        sy_printf("PASS\tc3_string_literal_untouched\n"); pass++;
+    } else { sy_printf("FAIL\tc3_string_literal_untouched\n"); fail++; }
+
+    /* c4: zero ambiguous rows and zero old/new overlaps (--verify-table OK) */
+    char *av4[] = {(char *)"/bin/sh", (char *)"-c", (char *)"timeout 30 sh ./unisacc.com tools/modsys-rewrite.cx -- --verify-table", 0};
+    if (sy_run(av4, out, sizeof out, &cut) == 0 && tx_find(out, tx_len(out, sizeof out), "overlaps=0\tstatus=OK", 20) >= 0) {
+        sy_printf("PASS\tc4_table_disjoint_and_zero_ambiguous\n"); pass++;
+    } else { sy_printf("FAIL\tc4_table_disjoint_and_zero_ambiguous\t%s\n", out); fail++; }
+
+    /* c5: mutation — drop a row from table -> rewriter misses that symbol (timeout 30) */
+    cx_fmt(cmd, sizeof cmd,
+           "timeout 30 sh -c \"cp build/modsys-rename.tsv '%s.bak' && grep -v '^arc_count\t' '%s.bak' > build/modsys-rename.tsv && "
+           "echo 'int g(void){return arc_count();}' > '%s.m' && "
+           "sh ./unisacc.com tools/modsys-rewrite.cx -- --write '%s.m' && "
+           "mv '%s.bak' build/modsys-rename.tsv && grep -q 'arc_count()' '%s.m'\"",
+           tmp, tmp, tmp, tmp, tmp, tmp);
+    char *av5[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av5, out, sizeof out, &cut) == 0) {
+        sy_printf("PASS\tc5_drop_table_row_mutant_caught\n"); pass++;
+    } else { sy_printf("FAIL\tc5_drop_table_row_mutant_caught\t%s\n", out); fail++; }
+
+    /* c6: local variable shadowed with same name as table entry MUST remain untouched */
+    const char *sh_src = "int h(void) { int arc_count = 7; return arc_count; }\n";
+    cx_fmt(cmd, sizeof cmd, "%s.sh", tmp);
+    sy_write_atomic(cmd, sh_src, tx_len(sh_src, 128), 0644);
+    cx_fmt(cmd, sizeof cmd, "timeout 30 sh -c \"sh ./unisacc.com tools/modsys-rewrite.cx -- --write '%s.sh' && grep -q 'int arc_count = 7; return arc_count;' '%s.sh'\"", tmp, tmp);
+    char *av6c[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av6c, out, sizeof out, &cut) == 0 && tx_find(out, tx_len(out, sizeof out), "shadow_skipped=2", 16) >= 0) {
+        sy_printf("PASS\tc6_local_shadow_untouched\n"); pass++;
+    } else { sy_printf("FAIL\tc6_local_shadow_untouched\t%s\n", out); fail++; }
+
+    /* c7: ownership pragma migration (#pragma unisa|cx owns -> #pragma cx gives) + idempotence */
+    const char *own_src = "#pragma unisa owns foo\n#pragma cx owns bar\n#pragma unisa safe\n#pragma unisa unsafe baz\n";
+    cx_fmt(cmd, sizeof cmd, "%s.own", tmp);
+    sy_write_atomic(cmd, own_src, tx_len(own_src, 256), 0644);
+    cx_fmt(cmd, sizeof cmd,
+           "timeout 30 sh -c \"sh ./unisacc.com tools/modsys-rewrite.cx -- --write '%s.own' && "
+           "sh ./unisacc.com tools/modsys-rewrite.cx -- --check '%s.own' && "
+           "grep -q '^#pragma cx gives foo$' '%s.own' && grep -q '^#pragma cx gives bar$' '%s.own' && "
+           "grep -q '^#pragma cx safe$' '%s.own' && grep -q '^#pragma cx unsafe baz$' '%s.own'\"",
+           tmp, tmp, tmp, tmp, tmp, tmp);
+    char *av7c[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av7c, out, sizeof out, &cut) == 0) {
+        sy_printf("PASS\tc7_owns_to_gives_mapping\n"); pass++;
+    } else { sy_printf("FAIL\tc7_owns_to_gives_mapping\t%s\n", out); fail++; }
+
+    /* c8: every prefix in build/modsys-rename.tsv is derivable from canonical_module + rule (mutation: corrupt prefix -> DIFF) */
+    cx_fmt(cmd, sizeof cmd,
+           "timeout 30 sh -c \"! grep -q 'rtstreampalse' build/modsys-rename.tsv && grep -q 'rtstreamparse' build/modsys-rename.tsv && "
+           "cp build/modsys-rename.tsv '%s.bak' && sed 's/rtstreamparse/rtstreampalse/' '%s.bak' > build/modsys-rename.tsv && "
+           "(! sh ./unisacc.com tools/modsys-rename-gen.cx -- --check >/dev/null 2>&1); rc=$?; mv '%s.bak' build/modsys-rename.tsv; exit $rc\"",
+           tmp, tmp, tmp);
+    char *av8c[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av8c, out, sizeof out, &cut) == 0) {
+        sy_printf("PASS\tc8_prefix_rule_derivable\n"); pass++;
+    } else { sy_printf("FAIL\tc8_prefix_rule_derivable\t%s\n", out); fail++; }
+
+    /* c9: C99/POSIX libc names (free, memcpy, snprintf) must never be mapped by table or rewriter */
+    const char *libc_src = "void f(void *p, void *q, char *b) { memcpy(p, q, 4); snprintf(b, 8, \"%d\", 1); free(p); }\n";
+    cx_fmt(cmd, sizeof cmd, "%s.lc", tmp);
+    sy_write_atomic(cmd, libc_src, tx_len(libc_src, 256), 0644);
+    cx_fmt(cmd, sizeof cmd,
+           "timeout 30 sh -c \"sh ./unisacc.com tools/modsys-rewrite.cx -- --write '%s.lc' && "
+           "grep -q 'memcpy(p, q, 4); snprintf(b, 8, \\\"%%d\\\", 1); free(p);' '%s.lc'\"",
+           tmp, tmp);
+    char *av9c[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av9c, out, sizeof out, &cut) == 0) {
+        sy_printf("PASS\tc9_libc_names_not_mapped\n"); pass++;
+    } else { sy_printf("FAIL\tc9_libc_names_not_mapped\t%s\n", out); fail++; }
+
+    /* c10: implicit runtime rename (cx_runv_timeout -> proc_runv_timeout) auto-inserts #pragma cx use sys.proc and is idempotent */
+    const char *imp_src = "int g(void) { return cx_runv_timeout(0, 5, 0, 0); }\n";
+    cx_fmt(cmd, sizeof cmd, "%s.imp", tmp);
+    sy_write_atomic(cmd, imp_src, tx_len(imp_src, 256), 0644);
+    cx_fmt(cmd, sizeof cmd,
+           "timeout 30 sh -c \"sh ./unisacc.com tools/modsys-rewrite.cx -- --write '%s.imp' && "
+           "sh ./unisacc.com tools/modsys-rewrite.cx -- --check '%s.imp' && "
+           "grep -q '^#pragma cx use sys.proc$' '%s.imp' && grep -q 'proc_runv_timeout(' '%s.imp'\"",
+           tmp, tmp, tmp, tmp);
+    char *av10c[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av10c, out, sizeof out, &cut) == 0) {
+        sy_printf("PASS\tc10_implicit_runtime_auto_use\n"); pass++;
+    } else { sy_printf("FAIL\tc10_implicit_runtime_auto_use\t%s\n", out); fail++; }
+
+    /* c11: Guard 2 invariant — unit calling renamed moved callee without use -> red (unresolved_call_sites=1); with use -> green (0) */
+    const char *u_red = "int k(void) { return proc_runv_timeout(0, 5, 0, 0); }\n";
+    const char *u_grn = "#pragma cx use sys.proc\nint k(void) { return proc_runv_timeout(0, 5, 0, 0); }\n";
+    cx_fmt(cmd, sizeof cmd, "%s.ur", tmp); sy_write_atomic(cmd, u_red, tx_len(u_red, 256), 0644);
+    cx_fmt(cmd, sizeof cmd, "%s.ug", tmp); sy_write_atomic(cmd, u_grn, tx_len(u_grn, 256), 0644);
+    cx_fmt(cmd, sizeof cmd,
+           "timeout 30 sh -c \"(! sh ./unisacc.com tools/modsys-rewrite.cx -- --check-uses '%s.ur' | grep -q 'unresolved_call_sites=0') && "
+           "sh ./unisacc.com tools/modsys-rewrite.cx -- --check-uses '%s.ug' | grep -q 'unresolved_call_sites=0'\"",
+           tmp, tmp);
+    char *av11c[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av11c, out, sizeof out, &cut) == 0) {
+        sy_printf("PASS\tc11_unresolved_moved_callee_caught\n"); pass++;
+    } else { sy_printf("FAIL\tc11_unresolved_moved_callee_caught\t%s\n", out); fail++; }
+
+    /* c12: --write MUST refuse symlinks and leave target untouched (red-first guard against shared-cache writes) */
+    const char *sl_src = "int f(void) { return arc_count(); }\n";
+    cx_fmt(cmd, sizeof cmd, "%s.tgt", tmp); sy_write_atomic(cmd, sl_src, tx_len(sl_src, 128), 0644);
+    cx_fmt(cmd, sizeof cmd,
+           "timeout 30 sh -c \"ln -sfn '%s.tgt' '%s.lnk' && "
+           "(! sh ./unisacc.com tools/modsys-rewrite.cx -- --write '%s.lnk' >/dev/null 2>&1) && "
+           "grep -q 'return arc_count();' '%s.tgt'\"",
+           tmp, tmp, tmp, tmp);
+    char *av12c[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av12c, out, sizeof out, &cut) == 0) {
+        sy_printf("PASS\tc12_refuse_symlink_write\n"); pass++;
+    } else { sy_printf("FAIL\tc12_refuse_symlink_write\t%s\n", out); fail++; }
+
+    /* c13: short use '#pragma cx use archname' canonicalized to '#pragma cx use compiler.archname' */
+    const char *su_src = "#pragma unisa use archname\nint f(void) { return arc_count(); }\n";
+    cx_fmt(cmd, sizeof cmd, "%s.su", tmp); sy_write_atomic(cmd, su_src, tx_len(su_src, 128), 0644);
+    cx_fmt(cmd, sizeof cmd,
+           "timeout 30 sh -c \"sh ./unisacc.com tools/modsys-rewrite.cx -- --write '%s.su' && "
+           "sh ./unisacc.com tools/modsys-rewrite.cx -- --check '%s.su' && "
+           "grep -q '^#pragma cx use compiler\\.archname$' '%s.su' && "
+           "sh ./unisacc.com tools/modsys-rewrite.cx -- --check-uses '%s.su' | grep -q 'unresolved_call_sites=0'\"",
+           tmp, tmp, tmp, tmp);
+    char *av13c[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av13c, out, sizeof out, &cut) == 0) {
+        sy_printf("PASS\tc13_canonicalize_short_use\n"); pass++;
+    } else { sy_printf("FAIL\tc13_canonicalize_short_use\t%s\n", out); fail++; }
+
+    /* c14: transitive call (sy_poll without use sys.poll) auto-inserts '#pragma cx use sys.poll' and reaches unresolved=0 */
+    const char *tr_src = "#pragma cx use sys.proc\nint f(void) { return sy_poll(0, 0, 0); }\n";
+    cx_fmt(cmd, sizeof cmd, "%s.tr", tmp); sy_write_atomic(cmd, tr_src, tx_len(tr_src, 128), 0644);
+    cx_fmt(cmd, sizeof cmd,
+           "timeout 30 sh -c \"sh ./unisacc.com tools/modsys-rewrite.cx -- --write '%s.tr' && "
+           "sh ./unisacc.com tools/modsys-rewrite.cx -- --check '%s.tr' && "
+           "grep -q '^#pragma cx use sys\\.poll$' '%s.tr' && "
+           "sh ./unisacc.com tools/modsys-rewrite.cx -- --check-uses '%s.tr' | grep -q 'unresolved_call_sites=0'\"",
+           tmp, tmp, tmp, tmp);
+    char *av14c[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av14c, out, sizeof out, &cut) == 0) {
+        sy_printf("PASS\tc14_auto_insert_direct_use_for_transitive\n"); pass++;
+    } else { sy_printf("FAIL\tc14_auto_insert_direct_use_for_transitive\t%s\n", out); fail++; }
+
+    cx_fmt(cmd, sizeof cmd, "timeout 10 rm -f '%s' '%s.m' '%s.bak' '%s.sh' '%s.own' '%s.lc' '%s.imp' '%s.ur' '%s.ug' '%s.tgt' '%s.lnk' '%s.su' '%s.tr'", tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp);
+    char *av6[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    sy_run(av6, out, sizeof out, &cut);
+
+    sy_printf("CHECK_MODSYS_REWRITE\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}

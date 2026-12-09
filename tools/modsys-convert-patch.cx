@@ -1,0 +1,90 @@
+/* tools/modsys-convert-patch.cx -- pure-function patch converter:
+ *   new_patch = diff(T(base), T(base + old_patch))
+ * Also verifies fixpoint T(T(x)) == T(x) on every touched .cx file and prints seal metadata
+ * (old_sha, table_sha, rewriter_sha, new_sha).
+ * Usage:
+ *   cx tools/modsys-convert-patch.cx -- --base REV --patch OLD_PATCH --out NEW_PATCH
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.sha
+#pragma cx use sys.proc
+#pragma cx use mem.heap
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.heap
+
+static int file_sha(const char *path, char sha[65]) {
+    int64_t n = 0;
+    char *b = cx_read(path, &n);
+    if (!b) return -1;
+    int rc = sy_sha256_hex(b, (long)n, sha);
+    mm_free(b);
+    return rc;
+}
+
+static int run_sh(const char *cmd, char *out, int cap) {
+    char *av[] = {(char *)"/bin/sh", (char *)"-c", (char *)cmd, 0};
+    char *rb = 0; size_t rn = 0;
+    int rc = cx_runv_timeout(av, 60, &rb, &rn);
+    if (rb) { tx_copy(out, cap, rb, (long)rn < cap - 1 ? (long)rn : cap - 1); mm_free(rb); }
+    else if (cap > 0) out[0] = 0;
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    int a = 1;
+    if (a < argc && tx_eqz(argv[a], "--")) a++;
+    const char *base = 0, *old_patch = 0, *out_patch = 0;
+    for (; a < argc; a++) {
+        if (tx_eqz(argv[a], "--base") && a + 1 < argc) base = argv[++a];
+        else if (tx_eqz(argv[a], "--patch") && a + 1 < argc) old_patch = argv[++a];
+        else if (tx_eqz(argv[a], "--out") && a + 1 < argc) out_patch = argv[++a];
+    }
+    if (!base || !old_patch || !out_patch) {
+        sy_eprintf("usage: modsys-convert-patch -- --base REV --patch OLD_PATCH --out NEW_PATCH\n");
+        return 2;
+    }
+    char old_sha[65], tab_sha[65], rw_sha[65], new_sha[65];
+    if (file_sha(old_patch, old_sha) || file_sha("build/modsys-rename.tsv", tab_sha) || file_sha("tools/modsys-rewrite.cx", rw_sha)) {
+        sy_eprintf("REFUSE\tmissing-input-or-table\n");
+        return 2;
+    }
+
+    long long t0 = sy_now_ms();
+    char work[128], cmd[2048], out[2048];
+    cx_fmt(work, sizeof work, "/tmp/modsys-conv-%d", sy_pid());
+
+    /* Extract only touched files from base into work/a and work/b, apply old_patch to work/b */
+    cx_fmt(cmd, sizeof cmd,
+           "rm -rf '%s' && mkdir -p '%s/a' '%s/b' && "
+           "for f in $(grep '^+++ b/' '%s' | sed 's|^+++ b/||'); do "
+           "  mkdir -p '%s/a/'$(dirname \"$f\") '%s/b/'$(dirname \"$f\"); "
+           "  git show '%s':\"$f\" > '%s/a/'\"$f\" 2>/dev/null || rm -f '%s/a/'\"$f\"; "
+           "  git show '%s':\"$f\" > '%s/b/'\"$f\" 2>/dev/null || rm -f '%s/b/'\"$f\"; "
+           "done && "
+           "(cd '%s/b' && git apply '%s') && "
+           "for f in $(grep '^+++ b/' '%s' | sed 's|^+++ b/||'); do "
+           "  case \"$f\" in *.cx) "
+           "    if [ -s '%s/a/'\"$f\" ]; then sh ./unisacc.com tools/modsys-rewrite.cx -- --write '%s/a/'\"$f\" >/dev/null && sh ./unisacc.com tools/modsys-rewrite.cx -- --check '%s/a/'\"$f\" >/dev/null; fi; "
+           "    if [ -s '%s/b/'\"$f\" ]; then sh ./unisacc.com tools/modsys-rewrite.cx -- --write '%s/b/'\"$f\" >/dev/null && sh ./unisacc.com tools/modsys-rewrite.cx -- --check '%s/b/'\"$f\" >/dev/null; fi; "
+           "  ;; esac; "
+           "done && "
+           "(cd '%s' && git diff --no-index --src-prefix= --dst-prefix= a b > '%s' || true)",
+           work, work, work, old_patch,
+           work, work, base, work, work, base, work, work,
+           work, old_patch, old_patch,
+           work, work, work, work, work, work,
+           work, out_patch);
+    if (run_sh(cmd, out, sizeof out) != 0) {
+        sy_eprintf("REFUSE\tconvert-patch-failed\t%s\n", out);
+        cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", work); run_sh(cmd, out, sizeof out);
+        return 1;
+    }
+    cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", work); run_sh(cmd, out, sizeof out);
+    if (file_sha(out_patch, new_sha)) { sy_eprintf("REFUSE\tno-output-patch\n"); return 2; }
+    long long ms = sy_now_ms() - t0;
+    sy_printf("MODSYS_CONVERT_PATCH\tOK\tfixpoint=T(T(x))==T(x)\told_sha=%.16s\ttable_sha=%.16s\trewriter_sha=%.16s\tnew_sha=%.16s\telapsed_ms=%lld\n",
+              old_sha, tab_sha, rw_sha, new_sha, ms);
+    return 0;
+}

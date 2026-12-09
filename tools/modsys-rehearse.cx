@@ -1,0 +1,59 @@
+/* tools/modsys-rehearse.cx -- four-repo cutover rehearsal skeleton (no build; waits for R1).
+ * Archives each repo (HEAD) into /tmp/modsys-rehearse-<PID>/<repo>, runs K1 residue & fixpoint check,
+ * reports per-repo K1 counts and timing, then cleans up scratch dir.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use mem.heap
+#pragma cx use sys.time
+#pragma cx use text.text
+
+static int run_sh(const char *cmd, char *out, int cap) {
+    char *av[] = {(char *)"/bin/sh", (char *)"-c", (char *)cmd, 0};
+    char *rb = 0; size_t rn = 0;
+    int rc = cx_runv_timeout(av, 60, &rb, &rn);
+    if (rb) { tx_copy(out, cap, rb, (long)rn < cap - 1 ? (long)rn : cap - 1); mm_free(rb); }
+    else if (cap > 0) out[0] = 0;
+    return rc;
+}
+
+int main(void) {
+    long long t0 = sy_now_ms();
+    char work[128], cmd[1024], out[4096];
+    cx_fmt(work, sizeof work, "/tmp/modsys-rehearse-%d", sy_pid());
+    const char *names[4] = {"unisacc", "moltbaby", "cx-pkgs", "cx"};
+    const char *rbase = getenv("UNISACC_REPOS_DIR");
+    char p1[256], p2[256], p3[256], p4[256];
+    if (!rbase || !rbase[0]) rbase = "..";
+    cx_fmt(p1, sizeof p1, "%s/unisacc", rbase);
+    cx_fmt(p2, sizeof p2, "%s/moltbaby", rbase);
+    cx_fmt(p3, sizeof p3, "%s/cx-pkgs", rbase);
+    cx_fmt(p4, sizeof p4, "%s/cx", rbase);
+    const char *roots[4] = {p1, p2, p3, p4};
+
+    for (int i = 0; i < 4; i++) {
+        long long rt0 = sy_now_ms();
+        cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/%s' && git -C '%s' archive HEAD | tar -x -C '%s/%s'", work, names[i], roots[i], work, names[i]);
+        if (run_sh(cmd, out, sizeof out) != 0) {
+            sy_eprintf("MODSYS_REHEARSE\tREFUSE\tarchive-failed\trepo=%s\n", names[i]);
+            cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", work); run_sh(cmd, out, sizeof out);
+            return 2;
+        }
+        long long ams = sy_now_ms() - rt0;
+        sy_printf("MODSYS_REHEARSE\tARCHIVE\trepo=%s\tarchive_ms=%lld\n", names[i], ams);
+    }
+
+    /* Run K1 residue & fixpoint check across all 4 repos */
+    if (run_sh("sh ./unisacc.com tools/modsys-fixpoint4.cx --", out, sizeof out) != 0) {
+        sy_eprintf("MODSYS_REHEARSE\tREFUSE\tfixpoint-failed\n");
+        cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", work); run_sh(cmd, out, sizeof out);
+        return 1;
+    }
+    sy_printf("%s", out);
+    cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", work); run_sh(cmd, out, sizeof out);
+    long long tot_ms = sy_now_ms() - t0;
+    sy_printf("MODSYS_REHEARSE\tOK\trepos=4\tbuild=SKIPPED(needs-R1)\ttotal_ms=%lld\n", tot_ms);
+    return 0;
+}

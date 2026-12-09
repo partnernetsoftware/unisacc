@@ -1,0 +1,53 @@
+/* tools/check-stage0-seed-adapt.cx -- red-first check for tools/stage0-seed-adapt.cx. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.sha
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use mem.heap
+
+int main(void) {
+    int pass = 0, fail = 0, cut = 0;
+    char root[128], cmd[1024], out[1024];
+    cx_fmt(root, sizeof root, "/tmp/check-seed-adapt-%d", sy_pid());
+    cx_fmt(cmd, sizeof cmd, "timeout 10 mkdir -p '%s/out'", root);
+    char *av0[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    sy_run(av0, out, sizeof out, &cut);
+
+    char seed[256], prov[256], badprov[256];
+    cx_fmt(seed, sizeof seed, "%s/fake-cx-gcc", root);
+    cx_fmt(prov, sizeof prov, "%s/prov.tsv", root);
+    cx_fmt(badprov, sizeof badprov, "%s/bad-prov.tsv", root);
+    const char *sbody = "#!/bin/sh\necho EXTERNAL_SEED_OK \"$@\"\n";
+    sy_write_atomic(seed, sbody, tx_len(sbody, 128), 0755);
+    char ssha[65];
+    sy_sha256_hex(sbody, tx_len(sbody, 128), ssha);
+    char pbody[256];
+    cx_fmt(pbody, sizeof pbody, "# tool\tsha256\ncx-gcc\t%s\n", ssha);
+    sy_write_atomic(prov, pbody, tx_len(pbody, sizeof pbody), 0644);
+    sy_write_atomic(badprov, "# tool\tsha256\ncx-gcc\t0000000000000000000000000000000000000000000000000000000000000000\n", 80, 0644);
+
+    /* Case 1: seed without matching provenance MUST refuse (timeout 30) */
+    cx_fmt(cmd, sizeof cmd, "timeout 30 sh ./unisacc.com tools/stage0-seed-adapt.cx -- --seed '%s' --prov '%s' --out-dir '%s/out'", seed, badprov, root);
+    char *av1[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av1, out, sizeof out, &cut) != 0 && tx_find(out, tx_len(out, sizeof out), "REFUSE\tseed-missing-provenance", 30) >= 0) {
+        sy_printf("PASS\tc1_missing_provenance_refused\n"); pass++;
+    } else { sy_printf("FAIL\tc1_missing_provenance_refused\t%s\n", out); fail++; }
+
+    /* Case 2: valid provenance produces sh-invocable launcher + build.json sidecar (timeout 30) */
+    cx_fmt(cmd, sizeof cmd,
+           "timeout 30 sh -c \"sh ./unisacc.com tools/stage0-seed-adapt.cx -- --seed '%s' --prov '%s' --out-dir '%s/out' && "
+           "sh '%s/out/unisacc.com' --version && grep -q '%s' '%s/out/unisacc.com.build.json'\"",
+           seed, prov, root, root, ssha, root);
+    char *av2[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    if (sy_run(av2, out, sizeof out, &cut) == 0 &&
+        tx_find(out, tx_len(out, sizeof out), "EXTERNAL_SEED_OK --version", 26) >= 0) {
+        sy_printf("PASS\tc2_valid_provenance_launcher_and_sidecar\n"); pass++;
+    } else { sy_printf("FAIL\tc2_valid_provenance_launcher_and_sidecar\t%s\n", out); fail++; }
+
+    cx_fmt(cmd, sizeof cmd, "timeout 10 rm -rf '%s'", root);
+    char *av3[] = {(char *)"/bin/sh", (char *)"-c", cmd, 0};
+    sy_run(av3, out, sizeof out, &cut);
+    sy_printf("CHECK_STAGE0_SEED_ADAPT\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}

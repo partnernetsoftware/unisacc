@@ -1,0 +1,450 @@
+/* tools/modsys-rename-gen.cx -- G0-normalized 4-repo rename table generator.
+ * Output: build/modsys-rename.tsv
+ * Columns: old_name\tcanonical_module\tprefix\tnew_name\tstatus\towner_repo\tmirror_of
+ * Also consumes build/cx-src-modmap.tsv for cx/src/cx_*.cx modules.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use mem.heap
+
+#define MAX_SEEN 8192
+static char g_seen_new[MAX_SEEN][96];
+static char g_seen_mod[MAX_SEEN][96];
+static char g_seen_repo[MAX_SEEN][24];
+static int g_nseen;
+
+static int is_id(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+
+static void canonical_mod_from_path(const char *repo, const char *path, char *out, long cap) {
+    /* Strip repo prefix <repos_dir>/<repo>/ if present */
+    const char *p = path;
+    long pl = tx_len(p, 512);
+    int rpos = tx_find(p, pl, "/repos/", 7);
+    if (rpos >= 0) {
+        p += rpos + 7;
+        while (*p && *p != '/') p++;
+        if (*p == '/') p++;
+    }
+    /* Strip leading cx/, std/, pkgs/, ext/, tools/, src/ */
+    if (tx_prefix(p, tx_len(p, 256), "cx/", 3)) p += 3;
+    else if (tx_prefix(p, tx_len(p, 256), "std/", 4)) p += 4;
+    else if (tx_prefix(p, tx_len(p, 256), "pkgs/", 5)) p += 5;
+    else if (tx_prefix(p, tx_len(p, 256), "ext/", 4)) p += 4;
+    else if (tx_prefix(p, tx_len(p, 256), "tools/", 6)) p += 6;
+    else if (tx_prefix(p, tx_len(p, 256), "src/", 4)) p += 4;
+
+    /* Copy and replace '/' with '.', strip trailing ".cx" */
+    long n = tx_len(p, 256);
+    if (n > 3 && p[n - 3] == '.' && p[n - 2] == 'c' && p[n - 1] == 'x') n -= 3;
+    long at = 0;
+    if (tx_eqz(repo, "moltbaby")) {
+        const char *mp = "molt.";
+        for (int k = 0; k < 5 && at + 1 < cap; k++) out[at++] = mp[k];
+    }
+    for (long i = 0; i < n && at + 1 < cap; i++) out[at++] = (p[i] == '/') ? '.' : p[i];
+    out[at] = 0;
+}
+
+static void last_seg(const char *mod, char *out, long cap) {
+    const char *s = mod;
+    for (const char *p = mod; *p; p++) if (*p == '.') s = p + 1;
+    tx_copy(out, cap, s, tx_len(s, cap - 1));
+}
+
+static void compute_new_name(const char *old_name, const char *pfx, char *new_name, long cap) {
+    long pl = tx_len(pfx, 64), ol = tx_len(old_name, 128);
+    if (ol > pl + 1 && tx_same(old_name, pl, pfx, pl) && old_name[pl] == '_') {
+        tx_copy(new_name, cap, old_name, ol);
+        return;
+    }
+    if (tx_eqz(old_name, "rs_reset") || tx_eqz(old_name, "rs_take") || tx_eqz(old_name, "rs_ok") || tx_eqz(old_name, "bd_touch")) {
+        cx_fmt(new_name, cap, "%s_%s", pfx, old_name);
+        return;
+    }
+    const char *stem = old_name;
+    int us = tx_chr(old_name, ol, '_');
+    if (us >= 2 && us <= 4 && us + 1 < ol) stem = old_name + us + 1;
+    long sl = tx_len(stem, 128);
+    if (sl > pl + 1 && tx_same(stem, pl, pfx, pl) && stem[pl] == '_') {
+        tx_copy(new_name, cap, stem, sl);
+        return;
+    }
+    cx_fmt(new_name, cap, "%s_%s", pfx, stem);
+}
+
+static char g_umod[1024][128];
+static char g_upfx[1024][64];
+static int g_uprio[1024];
+static int g_numod = 0;
+
+static char g_libc[4096][64];
+static int g_nlibc = 0;
+
+static void add_libc_name(const char *s, long n) {
+    if (n <= 0 || n >= 64 || g_nlibc >= 4096) return;
+    for (int i = 0; i < g_nlibc; i++) {
+        if (tx_same(g_libc[i], tx_len(g_libc[i], 63), s, n)) return;
+    }
+    tx_copy(g_libc[g_nlibc++], 64, s, n);
+}
+
+static void load_libc_tables(void) {
+    int64_t sz = 0;
+    char *b = cx_read("exec/facts/libc99posix.tsv", &sz);
+    if (b && sz > 0) {
+        long p = 0;
+        while (p < (long)sz) {
+            long l0 = p; while (p < (long)sz && b[p] != '\n') p++;
+            long l1 = p; if (p < (long)sz && b[p] == '\n') p++;
+            if (l1 <= l0 || b[l0] == '#') continue;
+            long t = l0; while (t < l1 && b[t] != '\t') t++;
+            add_libc_name(b + l0, t - l0);
+        }
+        mm_free(b);
+    }
+    sz = 0;
+    b = cx_read("build/libc-decls.tsv", &sz);
+    if (b && sz > 0) {
+        long p = 0;
+        while (p < (long)sz) {
+            long l0 = p; while (p < (long)sz && b[p] != '\n') p++;
+            long l1 = p; if (p < (long)sz && b[p] == '\n') p++;
+            if (l1 <= l0 || b[l0] == '#') continue;
+            long t1 = l0; while (t1 < l1 && b[t1] != '\t') t1++;
+            if (t1 >= l1) continue;
+            long s0 = t1 + 1; long t2 = s0; while (t2 < l1 && b[t2] != '\t') t2++;
+            add_libc_name(b + s0, t2 - s0);
+        }
+        mm_free(b);
+    }
+}
+
+static int is_libc_reserved(const char *name) {
+    long nl = tx_len(name, 63);
+    for (int i = 0; i < g_nlibc; i++) {
+        if (tx_same(g_libc[i], tx_len(g_libc[i], 63), name, nl)) return 1;
+    }
+    return 0;
+}
+
+static int mod_priority(const char *repo, const char *cmod) {
+    if (tx_eqz(repo, "cx-pkgs")) {
+        if (tx_prefix(cmod, tx_len(cmod, 127), "sys.", 4) ||
+            tx_prefix(cmod, tx_len(cmod, 127), "mem.", 4) ||
+            tx_prefix(cmod, tx_len(cmod, 127), "text.", 5) ||
+            tx_prefix(cmod, tx_len(cmod, 127), "core.", 5)) return 0;
+        return 1;
+    }
+    if (tx_eqz(repo, "unisacc")) return 2;
+    return 3;
+}
+
+static void register_mod_pfx(const char *repo, const char *cmod, const char *base) {
+    int pr = mod_priority(repo, cmod);
+    for (int i = 0; i < g_numod; i++) {
+        if (tx_eqz(g_umod[i], cmod)) {
+            if (pr < g_uprio[i]) g_uprio[i] = pr;
+            return;
+        }
+    }
+    if (g_numod < 1024) {
+        tx_copy(g_umod[g_numod], 128, cmod, tx_len(cmod, 127));
+        tx_copy(g_upfx[g_numod], 64, base, tx_len(base, 63));
+        g_uprio[g_numod] = pr;
+        g_numod++;
+    }
+}
+
+static int has_umod(const char *cmod) {
+    for (int i = 0; i < g_numod; i++) {
+        if (tx_eqz(g_umod[i], cmod)) return 1;
+    }
+    return 0;
+}
+
+static int resolve_prefix(const char *cmod, char *out, long cap, char *gen_from, long gfcap) {
+    tx_copy(gen_from, gfcap, "-", 1);
+    char base[64];
+    last_seg(cmod, base, sizeof base);
+    /* Check if runtime.<rest> is a generated copy of compiler.<rest> */
+    if (tx_prefix(cmod, tx_len(cmod, 127), "runtime.", 8)) {
+        char comp[128];
+        cx_fmt(comp, sizeof comp, "compiler.%s", cmod + 8);
+        if (has_umod(comp)) {
+            tx_copy(gen_from, gfcap, comp, tx_len(comp, gfcap - 1));
+            if (tx_prefix(cmod, tx_len(cmod, 127), "runtime.stream.", 15) &&
+                (tx_eqz(base, "lex") || tx_eqz(base, "parse"))) {
+                cx_fmt(out, cap, "rtstream%s", base);
+            } else {
+                cx_fmt(out, cap, "rt%s", base);
+            }
+            return 2; /* generated runtime copy */
+        }
+    }
+    int best_i = -1;
+    for (int i = 0; i < g_numod; i++) {
+        if (!tx_eqz(g_upfx[i], base)) continue;
+        if (best_i < 0 || g_uprio[i] < g_uprio[best_i]) best_i = i;
+    }
+    if (best_i < 0 || tx_eqz(g_umod[best_i], cmod)) {
+        tx_copy(out, cap, base, tx_len(base, 63));
+        return 0; /* kept short */
+    }
+    long cl = tx_len(cmod, 127);
+    long j = 0;
+    for (long i = 0; i < cl && j + 1 < cap; i++) {
+        char ch = cmod[i];
+        out[j++] = (ch == '.' || ch == '-') ? '_' : ch;
+    }
+    out[j] = 0;
+    return 1; /* upgraded to long */
+}
+
+static int find_seen_new(const char *nw) {
+    long nl = tx_len(nw, 96);
+    for (int i = 0; i < g_nseen; i++) {
+        if (tx_same(g_seen_new[i], tx_len(g_seen_new[i], 96), nw, nl)) return i;
+    }
+    return -1;
+}
+
+static void emit_row(char *out, long *olen, char *mout, long *molen, const char *old_name, const char *cmod, const char *pfx, const char *new_name, const char *repo, const char *gen_from, int *nrows, int *nmirrors, int *nmlocal) {
+    char final_new[128];
+    tx_copy(final_new, sizeof final_new, new_name, tx_len(new_name, 127));
+    const char *mirror_of = "-";
+    int si = find_seen_new(final_new);
+    if (si >= 0) {
+        if (tx_eqz(g_seen_mod[si], cmod)) {
+            if (tx_eqz(g_seen_repo[si], repo)) return; /* exact duplicate in same repo+mod */
+            mirror_of = g_seen_repo[si];
+            (*nmirrors)++;
+        } else {
+            /* Different canonical module: disambiguate with canonical module prefix */
+            char mp[128];
+            long cl = tx_len(cmod, 127), j = 0;
+            for (long i = 0; i < cl && j + 1 < 128; i++) mp[j++] = (cmod[i] == '.' || cmod[i] == '-') ? '_' : cmod[i];
+            mp[j] = 0;
+            cx_fmt(final_new, sizeof final_new, "%s_%s", mp, old_name);
+        }
+    }
+    if ((si < 0 || !tx_eqz(g_seen_mod[si], cmod)) && g_nseen < MAX_SEEN) {
+        tx_copy(g_seen_new[g_nseen], 96, final_new, tx_len(final_new, 95));
+        tx_copy(g_seen_mod[g_nseen], 96, cmod, tx_len(cmod, 95));
+        tx_copy(g_seen_repo[g_nseen], 24, repo, tx_len(repo, 23));
+        g_nseen++;
+    }
+    char row[460];
+    cx_fmt(row, sizeof row, "%s\t%s\t%s\t%s\tok\t%s\t%s\t%s\n", old_name, cmod, pfx, final_new, repo, mirror_of, gen_from);
+    long rl = tx_len(row, sizeof row);
+    if (tx_eqz(repo, "moltbaby") && tx_eqz(mirror_of, "-")) {
+        if (*molen + rl < 524288) { for (long k = 0; k < rl; k++) mout[(*molen)++] = row[k]; }
+        (*nmlocal)++;
+        return;
+    }
+    if (*olen + rl < 2097152) { for (long k = 0; k < rl; k++) out[(*olen)++] = row[k]; }
+    (*nrows)++;
+}
+
+int main(int argc, char **argv) {
+    int a = 1;
+    if (a < argc && tx_eqz(argv[a], "--")) a++;
+    int docheck = (a < argc && tx_eqz(argv[a], "--check"));
+    int dowrite = (a < argc && tx_eqz(argv[a], "--write"));
+    int dorep = (a < argc && tx_eqz(argv[a], "--report-upgrades"));
+    if (!docheck && !dowrite && !dorep) { sy_eprintf("usage: modsys-rename-gen -- --write|--check|--report-upgrades\n"); return 2; }
+    load_libc_tables();
+
+    /* Order: cx-pkgs first (canonical owner of std/*), then unisacc, moltbaby; -type f skips symlinks (e.g. runtime/compiler/bindstage.cx) */
+    char *av[] = {(char *)"/bin/sh", (char *)"-c",
+        (char *)"R=\"${UNISACC_REPOS_DIR:-$HOME/repos}\"; "
+                "(for p in $(find \"$R/cx-pkgs/std\" \"$R/cx-pkgs/pkgs\" -type f -name '*.cx' 2>/dev/null | sort); do echo \"cx-pkgs\t$p\"; done; "
+                "for p in $(find cx src ext tools/cxlib -type f -name '*.cx' 2>/dev/null | sort); do echo \"unisacc\t$p\"; done; "
+                "for p in $(find \"$R/moltbaby/bin\" \"$R/moltbaby/scripts\" \"$R/moltbaby/products\" -type f -name '*.cx' 2>/dev/null | grep -v '/archive' | sort); do echo \"moltbaby\t$p\"; done)", 0};
+    char *flist = (char *)mm_alloc(524288);
+    int cut = 0;
+    if (!flist || sy_run(av, flist, 524288, &cut) != 0) return 2;
+
+    char *out = (char *)mm_alloc(2097152);
+    char *mout = (char *)mm_alloc(524288);
+    if (!out || !mout) return 2;
+    long olen = 0, molen = 0;
+    const char *hdr = "# old_name\tcanonical_module\tprefix\tnew_name\tstatus\towner_repo\tmirror_of\tgenerated_from\n";
+    long hl = tx_len(hdr, 128);
+    for (long k = 0; k < hl; k++) { out[olen++] = hdr[k]; mout[molen++] = hdr[k]; }
+
+    int nmods = 0, nrows = 0, nmirrors = 0, ncx = 0, nmlocal = 0;
+    long fn = tx_len(flist, 524288), fp = 0;
+    /* Pass 1: collect all unique (canonical_module, last_seg) to detect prefix clashes */
+    while (fp < fn) {
+        long ls = fp; while (fp < fn && flist[fp] != '\n') fp++;
+        long le = fp; if (fp < fn && flist[fp] == '\n') fp++;
+        if (le <= ls) continue;
+        long t1 = ls; while (t1 < le && flist[t1] != '\t') t1++;
+        if (t1 >= le) continue;
+        char repo[32], path[512];
+        tx_copy(repo, sizeof repo, flist + ls, t1 - ls);
+        tx_copy(path, sizeof path, flist + t1 + 1, le - (t1 + 1));
+        int64_t sn = 0;
+        char *src = cx_read(path, &sn);
+        if (!src || sn <= 0) continue;
+        int has_mod = (tx_find(src, (long)sn, "#pragma cx module ", 18) >= 0 || tx_find(src, (long)sn, "#pragma unisa module ", 21) >= 0);
+        mm_free(src);
+        if (!has_mod) continue;
+        char cmod[128], base[64];
+        canonical_mod_from_path(repo, path, cmod, sizeof cmod);
+        last_seg(cmod, base, sizeof base);
+        register_mod_pfx(repo, cmod, base);
+    }
+    if (dorep) {
+        int npairs = 0, ngen = 0;
+        for (int i = 0; i < g_numod; i++) {
+            char pfx[64], gf[128];
+            int r = resolve_prefix(g_umod[i], pfx, sizeof pfx, gf, sizeof gf);
+            if (r == 2) {
+                sy_printf("GEN_COPY\tmod=%s\tgenerated_from=%s\tprefix=%s\n", g_umod[i], gf, pfx);
+                ngen++;
+            } else if (r == 1) {
+                int best_i = -1;
+                for (int k = 0; k < g_numod; k++) {
+                    if (!tx_eqz(g_upfx[k], g_upfx[i])) continue;
+                    if (best_i < 0 || g_uprio[k] < g_uprio[best_i]) best_i = k;
+                }
+                sy_printf("UPGRADE\tbase=%s\tkept=%s\tupgraded=%s->%s\n",
+                          g_upfx[i], best_i >= 0 ? g_umod[best_i] : "?", g_umod[i], pfx);
+                npairs++;
+            }
+        }
+        sy_printf("UPGRADE_PAIRS=%d\tGEN_COPIES=%d\n", npairs, ngen);
+        mm_free(flist); mm_free(out); mm_free(mout);
+        return 0;
+    }
+
+    fp = 0;
+    while (fp < fn) {
+        long ls = fp; while (fp < fn && flist[fp] != '\n') fp++;
+        long le = fp; if (fp < fn && flist[fp] == '\n') fp++;
+        if (le <= ls) continue;
+        long t1 = ls; while (t1 < le && flist[t1] != '\t') t1++;
+        if (t1 >= le) continue;
+        char repo[32], path[512];
+        tx_copy(repo, sizeof repo, flist + ls, t1 - ls);
+        tx_copy(path, sizeof path, flist + t1 + 1, le - (t1 + 1));
+        int64_t sn = 0;
+        char *src = cx_read(path, &sn);
+        if (!src || sn <= 0) continue;
+
+        int has_mod = (tx_find(src, (long)sn, "#pragma cx module ", 18) >= 0 || tx_find(src, (long)sn, "#pragma unisa module ", 21) >= 0);
+        if (!has_mod) { mm_free(src); continue; }
+        nmods++;
+        char cmod[128], pfx[64], gf[128];
+        canonical_mod_from_path(repo, path, cmod, sizeof cmod);
+        resolve_prefix(cmod, pfx, sizeof pfx, gf, sizeof gf);
+
+        long p = 0;
+        while (p < (long)sn) {
+            long l0 = p; while (p < (long)sn && src[p] != '\n') p++;
+            long l1 = p; if (p < (long)sn && src[p] == '\n') p++;
+            long ll = l1 - l0;
+            if (ll < 6 || src[l0] == ' ' || src[l0] == '\t' || src[l0] == '#' || src[l0] == '/' || src[l0] == '*' || src[l0] == '{') continue;
+            if (tx_prefix(src + l0, ll, "typedef ", 8) || (src[l0] == '}' && tx_chr(src + l0, ll, ';') > 2)) {
+                int sc = tx_chr(src + l0, ll, ';');
+                if (sc > 2) {
+                    int e = sc; while (e > 0 && (src[l0 + e - 1] == ' ' || src[l0 + e - 1] == '\t')) e--;
+                    int s = e; while (s > 0 && is_id(src[l0 + s - 1])) s--;
+                    int nl = e - s;
+                    if (nl >= 4 && nl < 64 && tx_chr(src + l0 + s, nl, '_') >= 0) {
+                        char old_name[64], new_name[128];
+                        tx_copy(old_name, sizeof old_name, src + l0 + s, nl);
+                        compute_new_name(old_name, pfx, new_name, sizeof new_name);
+                        emit_row(out, &olen, mout, &molen, old_name, cmod, pfx, new_name, repo, gf, &nrows, &nmirrors, &nmlocal);
+                    }
+                }
+                continue;
+            }
+            if (src[l0] == '}' || tx_prefix(src + l0, ll, "static ", 7) || tx_prefix(src + l0, ll, "enum ", 5) || tx_prefix(src + l0, ll, "struct ", 7) || tx_prefix(src + l0, ll, "extern ", 7)) continue;
+            int lp = tx_chr(src + l0, ll, '(');
+            if (lp <= 0 || (lp + 1 < ll && src[l0 + lp + 1] == '*')) continue;
+            int e = lp; while (e > 0 && (src[l0 + e - 1] == ' ' || src[l0 + e - 1] == '\t')) e--;
+            int s = e; while (s > 0 && is_id(src[l0 + s - 1])) s--;
+            int nl = e - s;
+            if (nl < 4 || nl >= 64) continue;
+            char old_name[64], new_name[128];
+            tx_copy(old_name, sizeof old_name, src + l0 + s, nl);
+            if (tx_eqz(old_name, "main") || tx_eqz(old_name, "while") || tx_eqz(old_name, "return") || tx_eqz(old_name, "sizeof") || tx_eqz(old_name, "char") || tx_eqz(old_name, "void") || tx_eqz(old_name, "long") || tx_eqz(old_name, "short") || tx_eqz(old_name, "unsigned") || tx_eqz(old_name, "const") || tx_eqz(old_name, "double") || tx_eqz(old_name, "float") || is_libc_reserved(old_name)) continue;
+            compute_new_name(old_name, pfx, new_name, sizeof new_name);
+            emit_row(out, &olen, mout, &molen, old_name, cmod, pfx, new_name, repo, gf, &nrows, &nmirrors, &nmlocal);
+        }
+        mm_free(src);
+    }
+    mm_free(flist);
+
+    /* Ingest cx repo module map from build/cx-src-modmap.tsv (agy1's 15 cx/src/*.cx modules) */
+    int64_t mn = 0;
+    char *mb = cx_read("build/cx-src-modmap.tsv", &mn);
+    if (mb && mn > 0) {
+        long p = 0;
+        while (p < (long)mn) {
+            long l0 = p; while (p < (long)mn && mb[p] != '\n') p++;
+            long l1 = p; if (p < (long)mn && mb[p] == '\n') p++;
+            if (l1 <= l0 || mb[l0] == '#') continue;
+            long f[5], e[5]; int nf = 0; long q = l0;
+            while (nf < 5 && q <= l1) {
+                f[nf] = q; while (q < l1 && mb[q] != '\t') q++; e[nf] = q; nf++;
+                if (q < l1 && mb[q] == '\t') q++; else break;
+            }
+            if (nf < 4) continue;
+            char cmod[128], pfx[64];
+            tx_copy(cmod, sizeof cmod, mb + f[1], e[1] - f[1]);
+            tx_copy(pfx, sizeof pfx, mb + f[2], e[2] - f[2]);
+            /* Split comma-separated pub_exports in f[3]..e[3] */
+            if (!(e[3] - f[3] == 1 && mb[f[3]] == '-')) {
+                long k = f[3];
+                while (k < e[3]) {
+                    long s0 = k; while (k < e[3] && mb[k] != ',') k++;
+                    if (k > s0) {
+                        char ex[64];
+                        tx_copy(ex, sizeof ex, mb + s0, k - s0);
+                        emit_row(out, &olen, mout, &molen, ex, cmod, pfx, ex, "cx", "-", &nrows, &nmirrors, &nmlocal);
+                        ncx++;
+                    }
+                    if (k < e[3] && mb[k] == ',') k++;
+                }
+            }
+        }
+        mm_free(mb);
+    }
+
+    /* Implicit runtime prelude/explicit-use rows */
+    char ipfx[64], inew[128], igf[128];
+    resolve_prefix("text.fmt", ipfx, sizeof ipfx, igf, sizeof igf); cx_fmt(inew, sizeof inew, "%s_fmt", ipfx);
+    emit_row(out, &olen, mout, &molen, "cx_fmt", "text.fmt", ipfx, inew, "cx-pkgs", "-", &nrows, &nmirrors, &nmlocal);
+    resolve_prefix("sys.fs", ipfx, sizeof ipfx, igf, sizeof igf); cx_fmt(inew, sizeof inew, "%s_read_alloc", ipfx);
+    emit_row(out, &olen, mout, &molen, "cx_read", "sys.fs", ipfx, inew, "cx-pkgs", "-", &nrows, &nmirrors, &nmlocal);
+    cx_fmt(inew, sizeof inew, "%s_write_atomic_bytes", ipfx);
+    emit_row(out, &olen, mout, &molen, "cx_write", "sys.fs", ipfx, inew, "cx-pkgs", "-", &nrows, &nmirrors, &nmlocal);
+    resolve_prefix("sys.sha", ipfx, sizeof ipfx, igf, sizeof igf); cx_fmt(inew, sizeof inew, "%s_hex", ipfx);
+    emit_row(out, &olen, mout, &molen, "cx_sha256_hex", "sys.sha", ipfx, inew, "cx-pkgs", "-", &nrows, &nmirrors, &nmlocal);
+    resolve_prefix("sys.proc", ipfx, sizeof ipfx, igf, sizeof igf); cx_fmt(inew, sizeof inew, "%s_runv_timeout", ipfx);
+    emit_row(out, &olen, mout, &molen, "cx_runv_timeout", "sys.proc", ipfx, inew, "cx-pkgs", "-", &nrows, &nmirrors, &nmlocal);
+
+    if (docheck) {
+        int64_t en = 0, men = 0;
+        char *eb = cx_read("build/modsys-rename.tsv", &en);
+        char *meb = cx_read("build/modsys-rename-moltbaby.tsv", &men);
+        int same = (eb && (long)en == olen && tx_same(eb, olen, out, olen) &&
+                    meb && (long)men == molen && tx_same(meb, molen, mout, molen));
+        if (eb) mm_free(eb); if (meb) mm_free(meb); mm_free(out); mm_free(mout);
+        if (!same) { sy_eprintf("MODSYS_RENAME_GEN\tDIFF\n"); return 1; }
+        sy_printf("MODSYS_RENAME_GEN\tSAME\tmodules=%d\trows=%d\tmirrors=%d\tcx_rows=%d\tmoltbaby_local=%d\n", nmods, nrows, nmirrors, ncx, nmlocal);
+        return 0;
+    }
+    if (sy_write_atomic("build/modsys-rename.tsv", out, olen, 0644) != 0 ||
+        sy_write_atomic("build/modsys-rename-moltbaby.tsv", mout, molen, 0644) != 0) {
+        mm_free(out); mm_free(mout); return 2;
+    }
+    mm_free(out); mm_free(mout);
+    sy_printf("MODSYS_RENAME_GEN\tWROTE\tmodules=%d\trows=%d\tmirrors=%d\tcx_rows=%d\tmoltbaby_local=%d\n", nmods, nrows, nmirrors, ncx, nmlocal);
+    return 0;
+}
