@@ -1673,7 +1673,7 @@ static void cc_ensure_p3_tape(const char *root, const char *snap, const char *ru
     sy_printf("P3_TAPE_BUILD\tdir=%s\tso_bytes=%ld\tm53_sha=%s\tm53_bytes=%ld\n", tdir, so_len, m53_sha, m53_len);
 }
 static void cc_verify_pkg_tape(const char *root, const char *snap, const char *outdir,
-                               const char *pkg_path, const char *where) {
+                               const char *pkg_path, const char *where, int release_models) {
     if (!cc_snap_requires_tape(snap)) return;
     char tdir[4400], want_so_sha[65], want_m53_sha[65], want_mf_sha[65];
     long want_so_len = 0, want_m53_len = 0, want_mf_len = 0;
@@ -1830,7 +1830,21 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
         }
         want_len[nkeys] = fsize(path);
         if (want_len[nkeys] <= 0) { free(b); die("REFUSE P3 tape executor receipt missing", path); }
-        step_hash(path, want_sha[nkeys]);
+        if (release_models && ei == 1) {
+            /* release-models adds the e3 image and promotes only the identity header. */
+            static const char v1[] = "# tape-executor-v1 abi=sysv-tape-vm-v1\n";
+            size_t identity_n = 0;
+            char *identity = want_len[nkeys] <= 16384 ? cx_read(path, &identity_n) : 0;
+            if (!identity || identity_n != (size_t)want_len[nkeys] ||
+                identity_n < sizeof v1 - 1 || memcmp(identity, v1, sizeof v1 - 1)) {
+                free(identity); free(b);
+                die("REFUSE P3 tape executor identity is not v1", path);
+            }
+            identity[sizeof "# tape-executor-v" - 1] = '2';
+            int hash_rc = sy_sha256_hex(identity, (long)identity_n, want_sha[nkeys]);
+            free(identity);
+            if (hash_rc) { free(b); die("REFUSE P3 tape executor identity hash", path); }
+        } else step_hash(path, want_sha[nkeys]);
         nkeys++;
     }
     for (int k = 0; k < CC_TAPE_MAX; k++) hits[k] = 0;
@@ -1944,9 +1958,9 @@ static void cc_verify_final_pack(const char *root, const char *snap, const char 
         cx_fmt(c1, sizeof c1, "%s/ape-final/.post-pack-e3.c", outdir) ||
         cx_fmt(e2_out, sizeof e2_out, "%s/ape-final/.post-pack-e2.out", outdir) ||
         cx_fmt(e1_out, sizeof e1_out, "%s/ape-final/.post-pack-e1.out", outdir)) die("path", "post-pack-verify");
-    cc_verify_pkg_tape(root, snap, outdir, release_pkg, "pack-release-models");
-    cc_verify_pkg_tape(root, snap, outdir, pbody, "pack-body");
-    cc_verify_pkg_tape(root, snap, outdir, final_ape, "pack-final-ape");
+    cc_verify_pkg_tape(root, snap, outdir, release_pkg, "pack-release-models", 1);
+    cc_verify_pkg_tape(root, snap, outdir, pbody, "pack-body", 1);
+    cc_verify_pkg_tape(root, snap, outdir, final_ape, "pack-final-ape", 1);
     if (cx_write(c1, "int main(void){return 0;}\n", 26)) die("post-pack e3 write", c1);
     int bad = 0, bad_rc = 2;
     if (cx_fmt(cmd, sizeof cmd, "'%s' stream e2 --level 2 --source '%s' --no-external-nn < '%s' > '%s'",
@@ -4349,9 +4363,10 @@ int main(int argc, char **argv) {
         cc_verify_final_pack(argv[2], argv[3], argv[4]);
         return 0;
     }
-    if (argc == 6 && tx_eqz(argv[1], "--pkg-tape-verify-fixture")) {
+    if ((argc == 6 || (argc == 7 && tx_eqz(argv[6], "--release-models"))) &&
+        tx_eqz(argv[1], "--pkg-tape-verify-fixture")) {
         if (!cc_snap_requires_tape(argv[3])) die("REFUSE pkg-tape-verify-fixture snapshot lacks tape tools", argv[3]);
-        cc_verify_pkg_tape(argv[2], argv[3], argv[4], argv[5], "p3-fixture");
+        cc_verify_pkg_tape(argv[2], argv[3], argv[4], argv[5], "pkg-tape-fixture", argc == 7);
         sy_printf("PKG_TAPE_VERIFY\tpkg=%s\tstatus=OK\n", argv[5]);
         return 0;
     }
@@ -5147,7 +5162,7 @@ int main(int argc, char **argv) {
             size_t pn = 0; char *pb = cx_read(phaseout, &pn);
             if (!pb || !pn || cx_write(pkg, pb, pn)) { free(pb); die("p3 publish", pkg); }
             free(pb);
-            cc_verify_pkg_tape(root, snap, outdir, pkg, "p3");
+            cc_verify_pkg_tape(root, snap, outdir, pkg, "p3", 0);
         }
         mark(outdir, "p3", 0);
     } else sy_printf("RESUME\tp3\n");
@@ -5343,7 +5358,7 @@ int main(int argc, char **argv) {
         char *model_args[] = {model_tool, "--", "release-models", pkg, release_pkg,
                               !pack_step_fixture && cc_snap_requires_tape(snap) ? "--require-e3-image" : 0, 0};
         { int rc = bound_sh(root, model_args); if (rc) die_rc(rc, "release models", release_pkg); }
-        if (!pack_step_fixture) cc_verify_pkg_tape(root, snap, outdir, release_pkg, "pack-release-models");
+        if (!pack_step_fixture) cc_verify_pkg_tape(root, snap, outdir, release_pkg, "pack-release-models", 1);
         pack_inputs(outdir, pin, 1);
         if (fsize(win64) < 0 || fsize(lnx64) < 0 || fsize(osx64) < 0) die("pack missing slice", win64);
         sy_mkdir(packed, 0755);
