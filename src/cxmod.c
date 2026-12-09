@@ -2007,6 +2007,14 @@ int cxm_scan(int u, int mode) {
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; bol = 1; depth = 0; cond = 0; seen = 0;
     ib = 0 - 1; iline = 0; icond = 0; body = 0 - 1; eq = 0; last = 0;
     cxm_nitem = 0; cxm_macreset(); cxm_nexp = 0; cxm_modseen = 0; cxm_nown = 0; cxm_safe = 0; cxm_nuns = 0; cxf_nrel = 0;
+    { int ek0 = 0; while (ek0 < CXM_MAXEXP) { cxm_exp_is_pub[ek0] = 0; ek0 = ek0 + 1; } }
+    if (cxm_flen[u] == 0 && n > 0) {
+        unsigned long long fh0 = 1469598103934665603ULL;
+        int bi0 = 0;
+        while (bi0 < n) { fh0 = (fh0 ^ (unsigned long long)(unsigned char)s[bi0]) * 1099511628211ULL; bi0 = bi0 + 1; }
+        cxm_fhash[u] = fh0;
+        cxm_flen[u] = n;
+    }
     if (mode == 0) {
         int line_pos = 0;
         int p_hs = -1, p_sl = -1, p_dq = -1, p_sq = -1;
@@ -2054,7 +2062,7 @@ int cxm_scan(int u, int mode) {
                     int elen = cxm_len(enm);
                     int found_ok = 0;
                     int found_static = 0;
-                    int p = i;
+                    int p = 0;
                     while (p + elen <= n) {
                         if (s[p] == enm[0] && (p == 0 || !cxm_idch(s[p - 1] & 255)) &&
                             (p + elen == n || !cxm_idch(s[p + elen] & 255)) && cxm_eqn(s + p, elen, enm)) {
