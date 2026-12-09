@@ -1,0 +1,202 @@
+/* Real linked driver classifier, native entrybind, and forwarding cleanup.
+ * --prepare DIR builds immutable fixture carriers; --carrier DIR reuses them for mutation testing. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use text.text
+#pragma cx use mem.heap
+#pragma cx use sysx.process
+
+static int run(char **args) {
+    np_result r = {0};
+    char why[256] = {0};
+    int bad = np_run(args, 0, 0, 28, &r, why, sizeof why) || r.rc;
+    if (bad) sy_eprintf("driveutil-refusal: %s: %s\n%s%s", args[0], why,
+                         r.out ? r.out : "", r.err ? r.err : "");
+    np_free(&r);
+    return bad;
+}
+
+static int slice(char *source, char *assembly, char *output) {
+    char *emit[] = {"sh", "./unisacc.com", "-S", source, "-o", assembly, 0};
+    char *pack[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--", assembly, "-o", output, 0};
+    return run(emit) || run(pack);
+}
+
+static int prepare(char *dir) {
+    char normal[512], invalid[512], assembly[512], guest[512], m53[512];
+    char seed[512], so[512], good[512], bad[512], source[512];
+    if (cx_path_join(normal, sizeof normal, dir, "normal.tapeslice") ||
+        cx_path_join(invalid, sizeof invalid, dir, "invalid.tapeslice") ||
+        cx_path_join(assembly, sizeof assembly, dir, "guest.s") ||
+        cx_path_join(guest, sizeof guest, dir, "invalid.cx") ||
+        cx_path_join(m53, sizeof m53, dir, "m53.tapeslice") ||
+        cx_path_join(seed, sizeof seed, dir, "seed.p4") ||
+        cx_path_join(so, sizeof so, dir, "tapemode.so") ||
+        cx_path_join(good, sizeof good, dir, "good.p4") ||
+        cx_path_join(bad, sizeof bad, dir, "bad-kind.p4") ||
+        cx_path_join(source, sizeof source, dir, "m53.cx")) return 1;
+    static const char invalid_guest[] =
+        "int main(int argc, char **argv) {\n"
+        "    const char *abi = \"DRIVEUTILABI1\";\n"
+        "    return argc >= 2 && abi[0] == 'D' ? 2 : 0;\n"
+        "}\n";
+    static const char p4[] = "P 4 1 1 1\nD r s in out 0\nM 1 1 1 0\nAF 4 4 4 0 3615426196\nkeepgood";
+    char *clean = "exec/tape/guests/driveutil_guest.cx";
+    if (cx_write(guest, invalid_guest, sizeof invalid_guest - 1) ||
+        cx_write(seed, p4, sizeof p4 - 1)) return 1;
+    char *sidecar[] = {"sh", "./unisacc.com", "tools/tape-sidecar-build.cx", "--", "--target", "lnx/x86_64", ".", dir, 0};
+    char *m53gen[] = {"sh", "./unisacc.com", "tools/candidate-chain.cx", "--", "--emit-m53-guest", ".", source, 0};
+    char *pack[] = {"sh", "./unisacc.com", "tools/p4-embed.cx", "--", seed, so, m53, good, "--extra", "driveutil.tapeslice", normal, 0};
+    if (run(sidecar) || run(m53gen) || slice(source, assembly, m53) ||
+        slice(clean, assembly, normal) || slice(guest, assembly, invalid) || run(pack)) return 1;
+    pack[7] = bad;
+    pack[10] = invalid;
+    return run(pack);
+}
+
+static const char probe[] =
+    "int dv_cx(const char *);\n"
+    "int bx_more_src(const char *, int);\n"
+    "int dv_word(const char *, int);\n"
+    "int dv_fwd_publish(const void *, long);\n"
+    "const char *dv_fwd_file(void);\n"
+    "int main(int argc, char **argv) {\n"
+    "    if (argc != 3) return 64;\n"
+    "    if (argv[1][0] == 'e') {\n"
+    "        int more = bx_more_src(argv[2], 0), word = dv_word(argv[2], 0);\n"
+    "        printf(\"ENTRYBIND more=%d kind=%d\\n\", more, word);\n"
+    "        return 0;\n"
+    "    }\n"
+    "    if (argv[1][0] == 'f') {\n"
+    "        static const char stub[] = \"int f(void) { return 1; }\\n\";\n"
+    "        if (dv_fwd_publish(stub, sizeof stub - 1) || !dv_fwd_file()) return 65;\n"
+    "        fprintf(stderr, \"STUB %s\\n\", dv_fwd_file());\n"
+    "    }\n"
+    "    printf(\"CLASSIFIER raw=%d\\n\", dv_cx(argv[2]));\n"
+    "    return 0;\n"
+    "}\n";
+
+static int clean_stub(const char *err, const char *dir) {
+    if (!err || strncmp(err, "STUB ", 5)) return 0;
+    const char *line = err + 5;
+    const char *nl = strchr(line, '\n');
+    const char *slash = nl;
+    char path[512];
+    while (slash && slash > line && *slash != '/') slash--;
+    size_t n = strlen(dir);
+    if (!slash || slash - line <= (long)n + 1 || slash - line >= (long)sizeof path ||
+        memcmp(line, dir, n) || line[n] != '/' ||
+        !tx_prefix(line + n + 1, slash - line - (long)n - 1, "unisacc-fwd-", 12)) return 0;
+    return !tx_copy(path, sizeof path, line, slash - line) && sy_exists(path) == 0;
+}
+
+static int one(char *bin, char *dir, char *carrier, char *mode, char *input,
+               const char *label, const char *want, int stub, int tape_failed) {
+    static const char named[] = "unisacc: model driver: REFUSE driveutil-tape-refused\n";
+    char env[540], tmp[540], why[256];
+    if (cx_fmt(env, sizeof env, "UNISACC_CONTAINER=%s", carrier) ||
+        cx_fmt(tmp, sizeof tmp, "TMPDIR=%s", dir)) return 1;
+    char *v[] = {"env", "-u", "UNISACC_APE_SELF", "-u", "UNISA_CONTAINER", "-u", "UNISACC_PHASE",
+                 "-u", "UNISACC_M53_S1", "-u", "UNISACC_M53_S1_SO", env, tmp, bin, mode, input, 0};
+    np_result r = {0};
+    int ok = !np_run(v, 0, 0, 5, &r, why, sizeof why);
+    if (want) ok = ok && r.rc == 0 && r.out && !strcmp(r.out, want);
+    else {
+        const char *hit = r.err ? strstr(r.err, named) : 0;
+        int failed = r.err && strstr(r.err, "reason=tape-call-failed") != 0;
+        ok = ok && r.rc == 2 && !r.outn && hit && !strstr(hit + sizeof named - 1, named) &&
+             failed == tape_failed && (!stub || clean_stub(r.err, dir));
+    }
+    sy_printf("%s\tdriveutil-refusal.%s\n", ok ? "PASS" : "FAIL", label);
+    if (!ok) sy_eprintf("driveutil-refusal: %s rc=%d\n%s%s", label, r.rc,
+                        r.out ? r.out : "", r.err ? r.err : "");
+    np_free(&r);
+    return !ok;
+}
+/* A real route limits the VM to 0/1. Replace just the transport to present
+ * a nonnegative invalid result directly to the unmodified wrapper. */
+static int link_root(char *dir) {
+    char cwd[512], from[512], to[512];
+    const char *paths[] = {"cxroot.tsv", "cx", "ext", 0};
+    if (sy_cwd(cwd, sizeof cwd)) return 1;
+    for (int i = 0; paths[i]; i++) {
+        if (cx_path_join(from, sizeof from, cwd, paths[i]) ||
+            cx_path_join(to, sizeof to, dir, paths[i]) || sy_symlink(from, to)) return 1;
+    }
+    return 0;
+}
+
+static int nonboolean(char *dir, char *bin, char *input, char *carrier, char *probe_path) {
+    static const char transport[] =
+        "#pragma cx module stream_s1_m1\n"
+        "typedef struct { int unused; } TapeUnitState;\n"
+        "typedef struct { int unused; } TapeUnitSpec;\n"
+        "int tape_unit_spec_for_self(const char *s, TapeUnitSpec *p) { return 0; }\n"
+        "int tape_unit_refuse(const char *tag, const char *why, int detail) { return -2; }\n"
+        "long tape_unit_call_bytes_inout(TapeUnitState *u, const TapeUnitSpec *sp, unsigned char *buf, long n) { return 2L; }\n"
+        "void tape_unit_stats(TapeUnitState *u, long *a, long *b, long *c, long *d) {}\n";
+    static const char main_src[] =
+        "#pragma cx use sys.io\n"
+        "#pragma cx use driveutil_m1\n"
+        "int main(int argc, char **argv) {\n"
+        "    if (argc != 3) return 64;\n"
+        "    sy_printf(\"CLASSIFIER raw=%d\\n\", dv_cx_m1(0, argv[2]));\n"
+        "    return 0;\n"
+        "}\n";
+    char modules[512], st[512], wrapper[512];
+    if (cx_path_join(modules, sizeof modules, dir, "driver") ||
+        cx_path_join(st, sizeof st, modules, "stream_s1_m1.cx") ||
+        cx_path_join(wrapper, sizeof wrapper, dir, "driveutil_m1.cx") ||
+        link_root(dir) || sy_mkdir(modules, 0700) || cx_write(st, transport, sizeof transport - 1) ||
+        cx_write(probe_path, main_src, sizeof main_src - 1)) return 1;
+    size_t n = 0;
+    char *s = cx_read("cx/driver/driveutil_m1.cx", &n);
+    int bad = !s || cx_write(wrapper, s, n);
+    mm_free(s);
+    char *cmd[] = {"sh", "./unisacc.com", probe_path, "-o", bin, 0};
+    if (bad || run(cmd)) return 1;
+    return one(bin, dir, carrier, "classify", input, "nonboolean", 0, 0, 0);
+}
+
+static int check(char *dir, char *carrier) {
+    char source[512], bin[512], plain[512], cx[512], missing[512], good[512], bad[512];
+    static const char plain_text[] = "int main(void) { return 17; }\n";
+    static const char cx_text[] = "#!/bin/sh ./unisacc.com -run\nint main(void) { return 17; }\n";
+    if (cx_path_join(source, sizeof source, dir, "probe.cx") ||
+        cx_path_join(bin, sizeof bin, dir, "probe") ||
+        cx_path_join(plain, sizeof plain, dir, "plain") ||
+        cx_path_join(cx, sizeof cx, dir, "script") ||
+        cx_path_join(missing, sizeof missing, dir, "missing.p4") ||
+        cx_path_join(good, sizeof good, carrier, "good.p4") ||
+        cx_path_join(bad, sizeof bad, carrier, "bad-kind.p4") ||
+        cx_write(source, probe, sizeof probe - 1) || cx_write(plain, plain_text, sizeof plain_text - 1) ||
+        cx_write(cx, cx_text, sizeof cx_text - 1)) return 1;
+    char *compile[] = {"sh", "./unisacc.com", source, "src/driveargs.cx", "src/driveutil.cx", "src/entrybind.cx",
+                       "cx/driver/fwdreplay.cx", "-o", bin, 0};
+    if (run(compile)) return 1;
+    char longcx[1100];
+    memset(longcx, 'a', sizeof longcx - 4);
+    memcpy(longcx + sizeof longcx - 4, ".cx", 4);
+    int bad_cases = one(bin, dir, good, "entry", plain, "native-c", "ENTRYBIND more=0 kind=0\n", 0, 0);
+    bad_cases += one(bin, dir, good, "entry", cx, "native-cx", "ENTRYBIND more=1 kind=20\n", 0, 0);
+    bad_cases += one(bin, dir, good, "classify", longcx, "heap-cx", "CLASSIFIER raw=1\n", 0, 0);
+    bad_cases += one(bin, dir, missing, "classify", plain, "boundary", 0, 0, 1);
+    bad_cases += one(bin, dir, missing, "entry", plain, "entrybind", 0, 0, 1);
+    bad_cases += one(bin, dir, missing, "forward", plain, "cleanup", 0, 1, 1);
+    bad_cases += one(bin, dir, bad, "classify", longcx, "invalid-guest", 0, 0, 1);
+    bad_cases += nonboolean(dir, bin, longcx, good, source);
+    if (!bad_cases) sy_printf("CHECK_DRIVEUTIL_REFUSAL\tPASS\n");
+    return bad_cases != 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--prepare")) return prepare(argv[2]);
+    if (argc != 1 && !(argc == 3 && !strcmp(argv[1], "--carrier"))) return 2;
+    char dir[512];
+    if (sy_mkdtemp(sy_tmpdir(), "check-driveutil-refusal-", dir, sizeof dir)) return 2;
+    int rc = argc == 1 ? prepare(dir) || check(dir, dir) : check(dir, argv[2]);
+    if (sy_remove_all(dir) != 0) return 2;
+    return rc;
+}
