@@ -758,6 +758,55 @@ int main(int argc, char **argv) {
     rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
     ck(rc == 2 && ckk_has(out, sizeof out, "result prep identity mismatch"), "staged-tampered-res-refused");
 
+    /* S1: flow-table comment header, tools/bound 82, --par over slots refused, bad --out refused */
+    cx_fmt(sc, sizeof sc, "sh ./unisacc.com tools/mutation-gate.cx -- flow-table --out %s/stg --par 1 --nice 2>&1", T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 0 && ckk_has(out, sizeof out, "# id\top\tdeps\targs\n") &&
+       ckk_has(out, sizeof out, "w0\texec\t-\ta0=nice;a1=tools/bound;a2=82;a3=sh;a4=./unisacc.com;a5=tools/mutation-gate.cx;a6=--;a7=worker;") &&
+       ckk_has(out, sizeof out, ";timeout_ms=85000;w=1\n") &&
+       !ckk_has(out, sizeof out, "\nprep\t") && !ckk_has(out, sizeof out, "\nreport\t"),
+       "receipt-flow-table-worker-only-4col");
+    cx_fmt(sc, sizeof sc, "sh ./unisacc.com tools/mutation-gate.cx -- flow-table --out %s/stg --par 9 2>&1", T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "--par exceeds prepared slots"), "receipt-flow-table-par-exceeds-refused");
+    cx_fmt(sc, sizeof sc, "sh ./unisacc.com tools/mutation-gate.cx -- flow-table --out '%s/bad;out=1' 2>&1", T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "bad --out for flow-table"), "receipt-flow-table-bad-out-refused");
+
+    /* S2: verify-receipt requires --expected-checks, STALE rc 2, FRESH_FAIL rc 1, report unlinks old receipt */
+    cx_fmt(sc, sizeof sc,
+           "cp %s/fx2.patch %s/rcp.patch && "
+           "mkdir -p %s/rcp/m && printf '0000000000000000' > %s/rcp/prep.id && "
+           "printf 'repo\\t%s/repo2\\nbase\\tbase\\npar\\t1\\nmin\\t0.60\\ncov\\t1\\ncheck\\techo OK\\n' > %s/rcp/conf.tsv && "
+           "printf 'echo OK\\n' > %s/rcp/exp-ok.lf && printf 'echo OTHER\\n' > %s/rcp/exp-bad.lf && "
+           "printf '0\\tf.c\\t1\\top\\td0\\n1\\tf.c\\t2\\top\\td1\\n2\\tf.c\\t3\\top\\td2\\n3\\tf.c\\t4\\top\\td3\\n4\\tf.c\\t5\\top\\td4\\n' > %s/rcp/mutants.tsv && "
+           "printf '0\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n1\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n2\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n3\\tsurvived\\t0\\t1\\t-\\t0\\t-1\\n4\\tsurvived\\t0\\t1\\t-\\t0\\t-1\\n' > %s/rcp/res-0.tsv && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch 2>&1 && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1",
+           T, T, T, T, T, T, T, T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 0 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tFRESH\t"), "receipt-verify-fresh-with-checks");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch --min-score 0.8 2>&1; "
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1", T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 1 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tFRESH_FAIL"), "receipt-verify-fail-verdict-rc1");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch 2>&1", T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "--expected-checks required"), "receipt-verify-missing-expected-checks-rc2");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-bad.lf 2>&1", T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tSTALE") && ckk_has(out, sizeof out, "check-sha-mismatch"),
+       "receipt-verify-check-sha-mismatch-stale");
+    cx_fmt(sc, sizeof sc,
+           "printf 'x' >> %s/rcp.patch && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1", T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tSTALE") && ckk_has(out, sizeof out, "patch-sha-mismatch"),
+       "receipt-one-byte-patch-change-stale");
+
     ck(quality_fixture(0) == 0, "quality-fixture-ready");
     execution_fixture();
     scope_product_fixture();

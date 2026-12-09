@@ -93,8 +93,8 @@ static int g_quality, g_expect_n;
 static int g_expect_check[64], g_expect_code[64];
 static const char *g_expect_name[64];
 static int g_nchk, g_max = 30, g_par = 0, g_cov, g_mutchecks, g_git, g_slot = -1, g_deadline = 280, g_deadline_set;
-static const char *g_prep_id = 0;
-static int g_mut_lo = -1, g_mut_hi = -1;
+static const char *g_prep_id = 0, *g_exp_checks = 0;
+static int g_mut_lo = -1, g_mut_hi = -1, g_nice = 0;
 static long g_run_end_ms;
 static int g_scope_product, g_prod_touched, g_hunks;
 static const char *g_build_cmd;
@@ -1277,6 +1277,7 @@ static int report(void) {
     FILE *quality_file = 0;
     int qualities[Q_INVALID + 1] = {0}, qa = 0;
     load_conf();
+    { char old_rp[1024]; cx_fmt(old_rp, sizeof old_rp, "%s/mutation-receipt.tsv", g_out); sy_unlink(old_rp); }
     if (g_scope_product && !g_cov) die2("--scope product requires --coverage-check", "");
     if (g_scope_product && (!g_build_cmd || !g_build_cmd[0])) die2("--scope product requires --build", "");
     if (g_scope_product && !has_expect_fail()) die2("--scope product requires --expect-fail", "");
@@ -1432,6 +1433,39 @@ static int report(void) {
     int NA = N - A; double sa = NA > 0 ? (double)K / NA : (N > 0 ? 1.0 : 0.0);
     /* uncovered > 0 fails unless every uncovered function is allowed by the reviewer list */
     verdict = (N > 0 && sa + 1e-9 >= g_min && CS == CW && missing == 0) ? 0 : 1;
+    {   char rp[1024], rbuf[2048], psha[65], csha[65], asha[65], cfile[1024];
+        psha[0] = csha[0] = asha[0] = 0;
+        { char cmd2[1400], hb[128];
+          if (g_patch && g_patch[0]) {
+              cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_patch);
+              if (sh(cmd2, hb, sizeof hb, 5) == 0 && strlen(hb) >= 64) { cp(psha, sizeof psha, hb, 64); psha[64] = 0; }
+          }
+          if (!psha[0]) cx_fmt(psha, sizeof psha, "-");
+          cx_fmt(cfile, sizeof cfile, "%s/checks.lf", g_out);
+          { FILE *cf = fopen(cfile, "w");
+            if (!cf) die2("write", cfile);
+            for (int ci = 0; ci < g_nchk; ci++) {
+                if (strchr(g_chk[ci], '\n')) { fclose(cf); die2("--check command must not contain LF", g_chk[ci]); }
+                fputs(g_chk[ci], cf); fputc('\n', cf);
+            }
+            if (ferror(cf) || fclose(cf)) die2("write", cfile);
+          }
+          cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", cfile);
+          if (sh(cmd2, hb, sizeof hb, 5) == 0 && strlen(hb) >= 64) { cp(csha, sizeof csha, hb, 64); csha[64] = 0; } else cx_fmt(csha, sizeof csha, "-");
+          if (g_adjud) {
+              cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_adjud);
+              if (sh(cmd2, hb, sizeof hb, 5) == 0 && strlen(hb) >= 64) { cp(asha, sizeof asha, hb, 64); asha[64] = 0; } else cx_fmt(asha, sizeof asha, "-");
+          } else cx_fmt(asha, sizeof asha, "-");
+        }
+        int sel_weak = ((N + C) > 0 && C * 4 > (N + C)) ? 1 : 0;
+        cx_fmt(rp, sizeof rp, "%s/mutation-receipt.tsv", g_out);
+        cx_fmt(rbuf, sizeof rbuf,
+               "prep_id\tpatch_sha\tbase\tcheck_sha\tmutants\tkilled\tsurvived\tcompile_fail\tscore_adj\tadj_sha\tclass\tverdict\tmin\tmissing\tselection_weak\n"
+               "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%.9f\t%s\ttool\t%s\t%.9f\t%d\t%d\n",
+               cur_prep[0] ? cur_prep : "-", psha, g_base ? g_base : "-", csha,
+               N, K, S, C, sa, asha, verdict ? "FAIL" : "PASS", g_min, missing, sel_weak);
+        spit(rp, rbuf, strlen(rbuf));
+    }
     if (g_scope_product && (md_K + md_S + md_L != md_N || md_C + md_D != md_F))
         die2("MUTATION_DIFF accounting mismatch", "");
     { char head[16384];
@@ -1632,7 +1666,7 @@ done:
 }
 
 int main(int argc, char **argv) {
-    const char *mode; int i;
+    const char *mode; int i, par_set = 0;
     if (argc < 2) die2("usage", "run|prep|worker|report ...");
     mode = argv[1];
     if (!strcmp(mode, "execution")) return execution_gate(argc, argv);
@@ -1643,6 +1677,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--report")) { g_quality = 1; continue; }
         if (!strcmp(a, "--mutate-checks")) { g_mutchecks = 1; continue; }
         if (!strcmp(a, "--git")) { g_git = 1; continue; }
+        if (!strcmp(a, "--nice")) { g_nice = 1; continue; }
         if (!v) die2("missing value for", a);
         if (!strcmp(a, "--patch")) g_patch = v;
         else if (!strcmp(a, "--base")) g_base = v;
@@ -1652,12 +1687,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--expect-fail")) expect_failure("name", v);
         else if (!strcmp(a, "--expect-rc")) expect_failure("rc", v);
         else if (!strcmp(a, "--max")) { g_max = atoi(v); if (g_max < 1 || g_max > 500) die2("--max outside 1..500", v); }
-        else if (!strcmp(a, "--par")) { g_par = atoi(v); if (g_par < 1 || g_par > 16) die2("--par outside 1..16", v); }
+        else if (!strcmp(a, "--par")) { g_par = atoi(v); par_set = 1; if (g_par < 1 || g_par > 16) die2("--par outside 1..16", v); }
         else if (!strcmp(a, "--min-score")) { g_min = atof(v); g_min_set = 1; if (g_min < 0 || g_min > 1) die2("--min-score outside 0..1", v); }
         else if (!strcmp(a, "--allow-uncovered")) g_allow_unc = v;
         else if (!strcmp(a, "--adjudicated")) g_adjud = v;
         else if (!strcmp(a, "--slot")) g_slot = atoi(v);
         else if (!strcmp(a, "--prep")) g_prep_id = v;
+        else if (!strcmp(a, "--expected-checks")) g_exp_checks = v;
         else if (!strcmp(a, "--mutants")) {
             const char *dots = strstr(v, "..");
             if (!dots) die2("bad --mutants (want i..j)", v);
@@ -1688,6 +1724,79 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "prep")) { prep(); return 0; }
     if (!strcmp(mode, "worker")) { if (g_slot < 0) { if (g_mut_lo >= 0) g_slot = 0; else die2("usage", "--slot"); } worker(); return 0; }
     if (!strcmp(mode, "report")) return report();
+    if (!strcmp(mode, "verify-receipt")) {
+        char rp[1024], cmd2[1200], hb[128], want_psha[65], got_psha[65], want_csha[65], got_csha[65], rverd[32], rmiss[32]; size_t rn2 = 0;
+        if (!g_patch) die2("usage", "--patch required for verify-receipt");
+        if (!g_exp_checks) die2("usage", "--expected-checks required for verify-receipt");
+        cx_fmt(rp, sizeof rp, "%s/mutation-receipt.tsv", g_out);
+        char *rb = slurp(rp, &rn2);
+        if (!rb) { printf("MUTATION_RECEIPT\tMISSING\treason=missing-receipt\n"); return 2; }
+        const char *nl = strchr(rb, '\n');
+        want_psha[0] = want_csha[0] = rverd[0] = rmiss[0] = 0;
+        if (nl) {
+            (void)field(nl + 1, 1, want_psha, sizeof want_psha);
+            (void)field(nl + 1, 3, want_csha, sizeof want_csha);
+            (void)field(nl + 1, 11, rverd, sizeof rverd);
+            (void)field(nl + 1, 13, rmiss, sizeof rmiss);
+        }
+        mm_free(rb);
+        got_psha[0] = 0;
+        cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_patch);
+        if (sh(cmd2, hb, sizeof hb, 5) == 0 && strlen(hb) >= 64) { cp(got_psha, sizeof got_psha, hb, 64); got_psha[64] = 0; }
+        if (!want_psha[0] || !got_psha[0] || strcmp(want_psha, got_psha) != 0) {
+            printf("MUTATION_RECEIPT\tSTALE\treason=patch-sha-mismatch\twant=%s\tgot=%s\n", want_psha[0] ? want_psha : "-", got_psha[0] ? got_psha : "-");
+            return 2;
+        }
+        got_csha[0] = 0;
+        cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_exp_checks);
+        if (sh(cmd2, hb, sizeof hb, 5) == 0 && strlen(hb) >= 64) { cp(got_csha, sizeof got_csha, hb, 64); got_csha[64] = 0; }
+        if (!want_csha[0] || !got_csha[0] || strcmp(want_csha, got_csha) != 0) {
+            printf("MUTATION_RECEIPT\tSTALE\treason=check-sha-mismatch\twant=%s\tgot=%s\n", want_csha[0] ? want_csha : "-", got_csha[0] ? got_csha : "-");
+            return 2;
+        }
+        if (strcmp(rverd, "PASS") != 0 || strcmp(rmiss, "0") != 0) {
+            printf("MUTATION_RECEIPT\tFRESH_FAIL\tverdict=%s\tmissing=%s\n", rverd[0] ? rverd : "-", rmiss[0] ? rmiss : "-");
+            return 1;
+        }
+        printf("MUTATION_RECEIPT\tFRESH\tpatch_sha=%s\tcheck_sha=%s\n", got_psha, want_csha[0] ? want_csha : "-");
+        return 0;
+    }
+    if (!strcmp(mode, "flow-table")) {
+        char mp[1024], cur_prep[32]; size_t mn = 0; int nm = 0;
+        if (strpbrk(g_out, ";=\t\n")) die2("bad --out for flow-table", g_out);
+        int req_par = par_set ? g_par : 0;
+        load_conf();
+        int prep_par = g_par > 0 ? g_par : 1;
+        int par = req_par ? req_par : prep_par;
+        if (par < 1 || par > prep_par) die2("--par exceeds prepared slots", "");
+        int chunk = g_nchk >= 4 ? 1 : g_nchk >= 2 ? 2 : 3;
+        cx_fmt(mp, sizeof mp, "%s/mutants.tsv", g_out);
+        char *mb = slurp(mp, &mn);
+        if (!mb) die2("missing", mp);
+        for (size_t k = 0; k < mn; k++) if (mb[k] == '\n') nm++;
+        mm_free(mb);
+        cur_prep[0] = 0; (void)mg_read_prep_id(g_out, cur_prep);
+        printf("# id\top\tdeps\targs\n");
+        char last_on_slot[16][32];
+        for (int s = 0; s < 16; s++) last_on_slot[s][0] = 0;
+        int w = 0;
+        for (int lo = 0; lo < nm; lo += chunk) {
+            int hi = lo + chunk - 1; if (hi >= nm) hi = nm - 1;
+            int sl = w % par;
+            const char *dep = last_on_slot[sl][0] ? last_on_slot[sl] : "-";
+            const char *pr = cur_prep[0] ? cur_prep : "-";
+            if (g_nice) {
+                printf("w%d\texec\t%s\ta0=nice;a1=tools/bound;a2=82;a3=sh;a4=./unisacc.com;a5=tools/mutation-gate.cx;a6=--;a7=worker;a8=--out;a9=%s;a10=--slot;a11=%d;a12=--prep;a13=%s;a14=--mutants;a15=%d..%d;timeout_ms=85000;w=1\n",
+                       w, dep, g_out, sl, pr, lo, hi);
+            } else {
+                printf("w%d\texec\t%s\ta0=tools/bound;a1=82;a2=sh;a3=./unisacc.com;a4=tools/mutation-gate.cx;a5=--;a6=worker;a7=--out;a8=%s;a9=--slot;a10=%d;a11=--prep;a12=%s;a13=--mutants;a14=%d..%d;timeout_ms=85000;w=1\n",
+                       w, dep, g_out, sl, pr, lo, hi);
+            }
+            cx_fmt(last_on_slot[sl], 32, "w%d", w);
+            w++;
+        }
+        return 0;
+    }
     if (!strcmp(mode, "reclaim")) { drop_slots_mode(); return 0; }
     if (!strcmp(mode, "run")) return run_all("tools/mutation-gate.cx");
     die2("unknown mode", mode);
