@@ -3896,6 +3896,32 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
         }
     }
 
+    /* allz already names every staged output. Collect each unstaged view at
+     * most once; Git refreshes the index even with a one-path pathspec. */
+    const char *live = pc_local_top[0] ? pc_local_top : pc_orig_cwd;
+    char *views[2] = {0, 0};
+    long view_n[2] = {0, 0};
+    int loaded[2] = {0, 0}, diff_bad = 0;
+    char pathbuf[sizeof outs];
+    char *diffv[DERIVE_SEL_MAX * 256 + 12];
+    char *prefix[] = {"git", "--work-tree", (char *)live, "diff", "--name-only", "--no-renames", "--relative", "-z", "--"};
+    int argc = sizeof prefix / sizeof *prefix;
+    for (int i = 0; i < argc; ++i) diffv[i] = prefix[i];
+    long used = 0;
+    for (int i = 0; i < nsel; ++i) {
+        const char *p = outs[i];
+        while (*p) {
+            while (*p == ' ') ++p;
+            const char *start = p;
+            while (*p && *p != ' ') ++p;
+            if (p == start || p[-1] == '/') continue;
+            long len = p - start;
+            (void)tx_copy(pathbuf + used, sizeof pathbuf - used, start, len);
+            diffv[argc++] = pathbuf + used;
+            used += len + 1;
+        }
+    }
+    diffv[argc] = 0;
     for (int i = 0; i < nsel; i++) {
         long nl = tx_len(names[i], 64), da = 0;
         int saw = 0, ok = 0;
@@ -3928,19 +3954,15 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
                 if (oi > os) {
                     if (dg_path_in_z(allz, alln, outs[i] + os, oi - os)) staged_any = 1;
                     if (!staged_any && (pc_local_top[0] || pc_orig_cwd[0]) && outs[i][oi - 1] != '/') {
-                        const char *wt_dir = pc_local_top[0] ? pc_local_top : pc_orig_cwd;
-                        char op[512];
-                        char *uv[] = {"git", "--work-tree", (char *)wt_dir, "diff", "--name-only", "--", op, 0};
-                        long un = 0;
-                        char *uo;
-                        mm_copy(op, sizeof op, outs[i] + os, (size_t)(oi - os));
-                        op[oi - os] = 0;
-                        uo = slurp(uv, &un);
-                        if (uo && un > 0) {
-                            unstaged_wt = 1;
-                            mm_copy(unstaged_op, sizeof unstaged_op, op, (size_t)(oi - os) + 1);
+                        if (!loaded[1]) {
+                            views[1] = slurp_run(diffv, view_n + 1);
+                            loaded[1] = 1;
+                            diff_bad |= !views[1];
                         }
-                        if (uo) mm_free(uo);
+                        if (dg_path_in_z(views[1], view_n[1], outs[i] + os, oi - os)) {
+                            unstaged_wt = 1;
+                            (void)tx_copy(unstaged_op, sizeof unstaged_op, outs[i] + os, oi - os);
+                        }
                     }
                 }
             }
@@ -3980,22 +4002,27 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
                 os = oi;
                 while (oi < ol && outs[i][oi] != ' ') oi++;
                 if (oi > os && outs[i][oi - 1] != '/') {
-                    char op[512];
-                    char *uv[] = {"git", "diff", "--name-only", "--", op, 0};
-                    long un = 0;
-                    char *uo;
-                    mm_copy(op, sizeof op, outs[i] + os, (size_t)(oi - os));
-                    op[oi - os] = 0;
-                    uo = slurp(uv, &un);
-                    if (uo && un > 0) {
-                        sy_eprintf("precommit: BLOCKED derived-table-unstaged name=%s output=%s (recomputed in worktree but not staged in this commit; stage it with this commit)\n",
-                            names[i], op);
+                    if (!loaded[0]) {
+                        diffv[2] = "git";
+                        views[0] = slurp_run(diffv + 2, view_n);
+                        diffv[2] = (char *)live;
+                        loaded[0] = 1;
+                        diff_bad |= !views[0];
+                    }
+                    if (dg_path_in_z(views[0], view_n[0], outs[i] + os, oi - os)) {
+                        sy_eprintf("precommit: BLOCKED derived-table-unstaged name=%s output=%.*s (recomputed in worktree but not staged in this commit; stage it with the commit)\n",
+                                   names[i], (int)(oi - os), outs[i] + os);
                         blocked++;
                     }
-                    if (uo) mm_free(uo);
                 }
             }
         }
+    }
+    mm_free(views[0]);
+    mm_free(views[1]);
+    if (diff_bad) {
+        sy_eprintf("precommit: BLOCKED derive-output-diff-unavailable\n");
+        blocked++;
     }
     mm_free(dout);
     blocked += dg_genall_gate(wt, allz, alln, adz, adn, lane);
