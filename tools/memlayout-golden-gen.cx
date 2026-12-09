@@ -1,8 +1,11 @@
 /* memlayout-golden-gen.cx - Deterministic golden vector generator for memlayout.o.
+ * Usage: memlayout-golden-gen.cx [--check | --write]
  * Emits 64-byte binary request frames covering all 4 operations (mem_field, mem_image,
  * mem_place, mem_span_ok) including boundary values, page rounding, and all refusal codes. */
 #pragma cx use sys.fs
 #pragma cx use text.fmt
+#pragma cx use text.text
+#pragma cx use mem.heap
 
 static void wr32(unsigned char *p, int v) {
     unsigned int u = (unsigned int)v;
@@ -16,30 +19,44 @@ static void wr64(unsigned char *p, long long v) {
     for (i = 0; i < 8; i++) p[i] = (unsigned char)(u >> (8 * i));
 }
 
-static void emit(FILE *f, const unsigned char b[64]) {
-    static const char *hex = "0123456789abcdef";
-    int i;
-    for (i = 0; i < 64; i++) {
-        fputc(hex[(b[i] >> 4) & 15], f);
-        fputc(hex[b[i] & 15], f);
-    }
-    fputc('\n', f);
+static char g_buf[32768];
+static long g_len;
+
+static void emit_str(const char *s) {
+    while (*s && g_len + 1 < (long)sizeof g_buf) g_buf[g_len++] = *s++;
 }
 
-int main(void) {
+static void emit(const unsigned char b[64]) {
+    static const char *hex = "0123456789abcdef";
+    int i;
+    for (i = 0; i < 64 && g_len + 2 < (long)sizeof g_buf; i++) {
+        g_buf[g_len++] = hex[(b[i] >> 4) & 15];
+        g_buf[g_len++] = hex[b[i] & 15];
+    }
+    if (g_len + 1 < (long)sizeof g_buf) g_buf[g_len++] = '\n';
+}
+
+int main(int argc, char **argv) {
     const char *out = "tests/fixtures/slice-golden-memlayout.hex";
-    FILE *f = fopen(out, "wb");
+    int check_only = 0;
     unsigned char b[64];
     int i, count = 0;
-    if (!f) { fprintf(stderr, "memlayout-golden-gen: cannot open %s\n", out); return 2; }
-    fputs("# memlayout.o (runtime.memlayout) 64-byte golden frames for op=0..3 + bad op\n", f);
+    if (argc == 2 && tx_eqz(argv[1], "--check")) check_only = 1;
+    else if (argc == 2 && tx_eqz(argv[1], "--write")) check_only = 0;
+    else if (argc != 1) {
+        fprintf(stderr, "usage: memlayout-golden-gen.cx [--check | --write]\n");
+        return 2;
+    }
+
+    g_len = 0;
+    emit_str("# memlayout.o (runtime.memlayout) 64-byte golden frames for op=0..3 + bad op\n");
 
     /* op=0: mem_field (normal, 0, max int32, overflow) */
     {
         long long vals[8] = {0, 1, 255, 256, 16384, 2147483647LL, 2147483648LL, 9223372036854775807LL};
         for (i = 0; i < 8; i++) {
             memset(b, 0, 64); b[0] = 0; wr64(b + 8, vals[i]);
-            emit(f, b); count++;
+            emit(b); count++;
         }
     }
     /* op=1: mem_image (valid, bad sig, n<40, overflow field, t<=0, ent>=t, s>e, size mismatch) */
@@ -47,20 +64,20 @@ int main(void) {
         int t = 4096, e = 8192, s = 1024, ent = 64, n = 40 + t + s;
         memset(b, 0, 64); b[0] = 1;
         memcpy(b + 8, "UNIMEM1\n", 8);
-        if (i == 1) b[8] = 'X';                 /* bad sig -> rc 1 */
-        else if (i == 2) n = 39;                /* n < 40 -> rc 1 */
-        else if (i == 3) { wr64(b + 16, 2147483648LL); goto put_n; } /* overflow -> rc 3 */
-        else if (i == 4) { t = 0; n = 40 + s; } /* t <= 0 -> rc 2 */
-        else if (i == 5) ent = t;               /* ent >= t -> rc 2 */
-        else if (i == 6) { s = e + 1; n = 40 + t + s; } /* s > e -> rc 2 */
-        else if (i == 7) n += 1;                /* mismatch -> rc 2 */
+        if (i == 1) b[8] = 'X';
+        else if (i == 2) n = 39;
+        else if (i == 3) { wr64(b + 16, 2147483648LL); goto put_n; }
+        else if (i == 4) { t = 0; n = 40 + s; }
+        else if (i == 5) ent = t;
+        else if (i == 6) { s = e + 1; n = 40 + t + s; }
+        else if (i == 7) n += 1;
         else if (i == 8) { t = 16384; e = 16384; s = 16384; ent = 0; n = 40 + t + s; }
         else if (i == 9) { t = 1; e = 0; s = 0; ent = 0; n = 41; }
         wr64(b + 16, (long long)t); wr64(b + 24, (long long)e);
         wr64(b + 32, (long long)s); wr64(b + 40, (long long)ent);
     put_n:
         wr32(b + 4, n);
-        emit(f, b); count++;
+        emit(b); count++;
     }
     /* op=2: mem_place (page boundary sweep around 0, 1, 16383, 16384, 16385, 32768, 1<<20) */
     {
@@ -69,7 +86,7 @@ int main(void) {
         int j;
         for (i = 0; i < 8; i++) for (j = 0; j < 8; j++) {
             memset(b, 0, 64); b[0] = 2; wr32(b + 8, ts[i]); wr32(b + 12, es[j]);
-            emit(f, b); count++;
+            emit(b); count++;
         }
     }
     /* op=3: mem_span_ok (boundaries around 0, 2147483647, 2147483648, max64) */
@@ -77,13 +94,29 @@ int main(void) {
         long long szs[8] = {-1, 0, 1, 16384, 2147483646LL, 2147483647LL, 2147483648LL, 4294967296LL};
         for (i = 0; i < 8; i++) {
             memset(b, 0, 64); b[0] = 3; wr64(b + 8, szs[i]);
-            emit(f, b); count++;
+            emit(b); count++;
         }
     }
     /* op=99: unknown op -> rc 16 */
-    memset(b, 0, 64); b[0] = 99; emit(f, b); count++;
+    memset(b, 0, 64); b[0] = 99; emit(b); count++;
 
-    fclose(f);
+    if (check_only) {
+        size_t en = 0;
+        char *eb = cx_read(out, &en);
+        int match = (eb != 0 && (long)en == g_len && memcmp(eb, g_buf, (size_t)g_len) == 0);
+        if (eb) mm_free(eb);
+        if (!match) {
+            printf("MEMLAYOUT_GOLDEN_GEN\tDRIFT\tcases=%d\tout=%s\n", count, out);
+            return 1;
+        }
+        printf("MEMLAYOUT_GOLDEN_GEN\tPASS\tcases=%d\tout=%s\n", count, out);
+        return 0;
+    }
+
+    if (cx_write(out, g_buf, (size_t)g_len) != 0) {
+        fprintf(stderr, "memlayout-golden-gen: cannot write %s\n", out);
+        return 2;
+    }
     printf("MEMLAYOUT_GOLDEN_GEN\tcases=%d\tout=%s\n", count, out);
     return 0;
 }
