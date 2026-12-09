@@ -19,6 +19,10 @@ on:
         description: Intel-only default -run and smoke cache A/B
         type: boolean
         default: false
+      intel_run_routes:
+        description: Intel-only source, route and public-floor comparison
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,7 +31,7 @@ jobs:
   probe:
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(inputs.intel_run_ab && '{"include":[{"runner":"macos-15-intel","cell":"intel-ab-1","host":"Darwin/x86_64"},{"runner":"macos-15-intel","cell":"intel-ab-2","host":"Darwin/x86_64"},{"runner":"macos-15-intel","cell":"intel-ab-3","host":"Darwin/x86_64"}]}' || '{"include":[{"runner":"macos-15-intel","cell":"osx-x86_64","host":"Darwin/x86_64"},{"runner":"macos-15","cell":"osx-arm64","host":"Darwin/arm64"},{"runner":"ubuntu-24.04-arm","cell":"lnx-arm64","host":"Linux/aarch64"}]}') }}
+      matrix: ${{ fromJSON((inputs.intel_run_ab || inputs.intel_run_routes) && '{"include":[{"runner":"macos-15-intel","cell":"intel-ab-1","host":"Darwin/x86_64"},{"runner":"macos-15-intel","cell":"intel-ab-2","host":"Darwin/x86_64"},{"runner":"macos-15-intel","cell":"intel-ab-3","host":"Darwin/x86_64"}]}' || '{"include":[{"runner":"macos-15-intel","cell":"osx-x86_64","host":"Darwin/x86_64"},{"runner":"macos-15","cell":"osx-arm64","host":"Darwin/arm64"},{"runner":"ubuntu-24.04-arm","cell":"lnx-arm64","host":"Linux/aarch64"}]}') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 5
     # Draft metadata is visible only with contents:write. Bind the token to the
@@ -54,6 +58,17 @@ jobs:
           install -d -m 700 "$RUNNER_TEMP/phase-asset"
           gh release download "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --pattern unisacc.com --dir "$RUNNER_TEMP/phase-asset"
           printf '%s  %s\n' "$APE_SHA" "$RUNNER_TEMP/phase-asset/unisacc.com" | shasum -a 256 -c -
+      - name: Fetch and verify the published floor APE
+        if: inputs.intel_run_routes && matrix.cell == 'intel-ab-3'
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          floor="$RUNNER_TEMP/phase-asset/unisacc-0.2.16.com"
+          curl --fail --silent --show-error --location --max-time 45 \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.2.16/unisacc.com" -o "$floor"
+          printf '%s  %s\n' 1173ad640ca9c6038ae1993bcc061b2c492efd9122702ada7289ca973dd7ae76 "$floor" | shasum -a 256 -c -
+          chmod 0700 "$floor"
       - name: Measure startup, compile and execution
         timeout-minutes: 4
         shell: bash
@@ -63,6 +78,7 @@ jobs:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           APE_SHA: ${{ inputs.ape_sha256 }}
           INTEL_RUN_AB: ${{ inputs.intel_run_ab }}
+          INTEL_RUN_ROUTES: ${{ inputs.intel_run_routes }}
         run: |
           set -euo pipefail
           test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
@@ -94,13 +110,41 @@ jobs:
             printf '%s\t%s\t%s\n' "$phase" "$bound" "$rc" | tee -a "$evidence/status.tsv"
             return "$rc"
           }
-          if [[ "$INTEL_RUN_AB" == true ]]; then
+          if [[ "$INTEL_RUN_AB" == true || "$INTEL_RUN_ROUTES" == true ]]; then
             cd "$GITHUB_WORKSPACE"
             cp "$APE" ./unisacc.com
             install -d -m 700 "$TMPDIR/candidate-qualify-ab"
             rp="$TMPDIR/candidate-qualify-ab/run.cx"
             printf '%s\n' 'int main(void){puts("candidate-run");return 0;}' > "$rp"
             unset UNISACC_JOBS UNISA_JOBS UNISACC_TAPE_EXECUTOR_TRACE UNISACC_RR_TIME
+            if [[ "$INTEL_RUN_ROUTES" == true ]]; then
+              unset UNISACC_RUN_CACHE
+              case "$CELL" in
+                intel-ab-1)
+                  { printf '%s\n' '#include <stdio.h>'; cat "$rp"; } > "${rp%.cx}.c"
+                  if measure cx-file-build 55 sh ./unisacc.com -o "$work/run-native" "$rp"; then
+                    measure cx-file-execute 55 "$work/run-native" || true
+                  else
+                    printf 'cx-file-execute\t55\tNOT_RUN\n' >> "$evidence/status.tsv"
+                  fi
+                  measure c-default-run 55 sh ./unisacc.com "${rp%.cx}.c" || true
+                  ;;
+                intel-ab-2)
+                  measure cx-explicit-run 55 sh ./unisacc.com -run "$rp" || true
+                  measure cx-run-separator 55 sh ./unisacc.com "$rp" -- || true
+                  measure cx-traced-run 55 env UNISACC_RR_TIME=1 UNISACC_PROFILE=1 \
+                    UNISACC_TAPE_EXECUTOR_TRACE=1 sh -x ./unisacc.com "$rp" || true
+                  ;;
+                intel-ab-3)
+                  floor="$RUNNER_TEMP/phase-asset/unisacc-0.2.16.com"
+                  shasum -a 256 "$floor" > "$evidence/floor.sha256"
+                  measure floor-version 15 sh "$floor" --version || true
+                  measure floor-run 55 sh "$floor" "$rp" || true
+                  measure floor-smoke 55 sh "$floor" tests/run.cx -- --smoke || true
+                  ;;
+              esac
+              exit 0
+            fi
             printf 'candidate-run\n' > "$work/run.expected"
             modes=(default off)
             if [[ "$CELL" == intel-ab-2 ]]; then modes=(off default); fi
