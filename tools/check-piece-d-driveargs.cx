@@ -49,25 +49,54 @@ static char g_last_bin_sha[65], g_last_carrier_sha[65];
 #define ck_v ca_ck_v
 #define parse_u64_sep gk_parse_u64_sep
 
+static int cf_tsv_lookup(const char *buf, long n, const char *kind, const char *key, char *out, long cap) {
+    long at = 0, kl = tx_len(kind, 64), kyl = tx_len(key, 128);
+    if (!buf || n <= 0) return 0;
+    while (at < n) {
+        long e = tx_chr(buf + at, n - at, '\n'), l = e < 0 ? n - at : e;
+        const char *s = buf + at;
+        if (l > kl + 1 + kyl + 1 && tx_prefix(s, l, kind, kl) && s[kl] == '\t' &&
+            tx_prefix(s + kl + 1, l - kl - 1, key, kyl) && s[kl + 1 + kyl] == '\t') {
+            const char *val = s + kl + 1 + kyl + 1;
+            long rem = l - (kl + 1 + kyl + 1);
+            long t3 = tx_chr(val, rem, '\t');
+            long vl = t3 < 0 ? rem : t3;
+            if (vl > 0 && vl < cap) { tx_copy(out, cap, val, vl); return 1; }
+        }
+        at += l + 1;
+    }
+    return 0;
+}
+
 static void check_product_routing(void) {
-    static const char *const other4[4] = {"osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+    static const char *const targets[6] = {
+        "lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
+    };
     int da_idx = -1;
     char miss[512];
+    size_t cfn = 0;
+    char *cfb = cx_read("build/chain-facts.tsv", &cfn);
     for (int i = 0; i < cf_root_count(); i++) {
         if (tx_eqz(cf_root_key(i), "driveargs.o")) { da_idx = i; break; }
     }
-    int ok = (da_idx >= 0 &&
-              tx_eqz(cf_root_source_for(da_idx, "lnx/x86_64"), "src/driveargs_m1.cx") &&
-              tx_eqz(cf_root_source_for(da_idx, "lnx/arm64"), "src/driveargs_m1.cx") &&
-              cf_tu_for("lnx/x86_64", "driveargs.o") != 0 &&
-              tx_eqz(cf_tu_for("lnx/x86_64", "driveargs.o"), "driveargs") &&
-              cf_tu_for("lnx/arm64", "driveargs.o") != 0 &&
-              tx_eqz(cf_tu_for("lnx/arm64", "driveargs.o"), "driveargs") &&
-              cf_check_routed_guests(".", miss, sizeof miss) >= 2);
-    for (int t = 0; ok && t < 4; t++) {
-        if (!tx_eqz(cf_root_source_for(da_idx, other4[t]), "src/driveargs.cx")) ok = 0;
-        if (cf_tu_for(other4[t], "driveargs.o") != 0) ok = 0;
+    int ok = (da_idx >= 0 && cfb != 0 && cf_check_routed_guests(".", miss, sizeof miss) >= 2);
+    for (int t = 0; ok && t < 6; t++) {
+        char kbuf[128], want_src[256], want_tu[128];
+        const char *got_src = cf_root_source_for(da_idx, targets[t]);
+        const char *got_tu = cf_tu_for(targets[t], "driveargs.o");
+        cx_fmt(kbuf, sizeof kbuf, "%s:driveargs.o", targets[t]);
+        if (cf_tsv_lookup(cfb, (long)cfn, "root_target", kbuf, want_src, sizeof want_src)) {
+            if (!got_src || !tx_eqz(got_src, want_src)) ok = 0;
+        } else {
+            if (!got_src || !tx_eqz(got_src, "src/driveargs.cx")) ok = 0;
+        }
+        if (cf_tsv_lookup(cfb, (long)cfn, "tape_unit", kbuf, want_tu, sizeof want_tu)) {
+            if (!got_tu || !tx_eqz(got_tu, want_tu)) ok = 0;
+        } else {
+            if (got_tu != 0) ok = 0;
+        }
     }
+    if (cfb) mm_free(cfb);
     ck(ok, "product-routing-and-tape-unit-authority");
 }
 
@@ -212,7 +241,7 @@ static const char *const DRIVE_HARNESS_SRC =
     "int cxt_text(const char *a,int b,int c,int d,int e,char *f,long g,char *h,long i){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;return 0;}\n"
     "int dv_bind_args(void){return 0;} int dv_cx_flags(int a,const char **b,unsigned char *c,long d){(void)a;(void)b;(void)c;(void)d;return -1;}\n"
     "int dv_expand(int *a,const char **b,int c){(void)a;(void)b;(void)c;return 0;}\n"
-    "int dv_fwd_cache_ok(void){return 0;} void dv_fwd_cleanup(void){} const char *dv_fwd_file(void){return 0;} void dv_fwd_keep(void){}\n"
+    "int dv_fwd_cache_ok(void){return 0;} void dv_fwd_cleanup(void){} const char *dv_fwd_file(void){return 0;} const char *dv_fwd_text(void){return 0;} void dv_fwd_keep(void){} void rspl_set_fwd_text(const char *s){(void)s;} int rspl_why_gate(void){return 0;} void core_host_panic(const char *m){(void)m; for(;;){}} int core_host_fetch(const char *k,const unsigned char **b,long *n){(void)k;(void)b;(void)n;return -1;}\n"
     "int dv_fwd_phase_error(void){return 0;} int dv_fwd_phase_result(void){return 0;} int dv_fwd_phase_single(void){return 0;}\n"
     "int dv_fwd_replay(void){return 0;} void dv_fwd_restore(void){} int dv_fwd_splice(void){return 0;}\n"
     "int dv_link_more(void){return 0;} int dv_link_objects(int a,char **b,unsigned char **c,long *d){(void)a;(void)b;(void)c;(void)d;return 0;}\n"
@@ -525,16 +554,37 @@ static int run_all_checks(void) {
     {
         char p5_cmd[4096], p6_cmd[2048]; /* the lane TMPDIR is about 64 characters and the temp path appears 4+ times */
         cx_fmt(p5_cmd, sizeof p5_cmd,
-               "(mkdir -p '%s/drv_objs' && "
-               "for s in src/drive.cx '%s' src/driveargs_m1.cx src/driveutil.cx src/entrybind.cx "
-               "cx/driver/driveargs_m1_impl.cx cx/driver/stream_s1_m1.cx cx/driver/tape_soload.cx cx/driver/executor_selection_table.cx cx/driver/tape_unit_table.cx "
-               "cx/runtime/packagefooter.cx cx/runtime/package_decode.cx cx/runtime/package_lifetime.cx cx/runtime/tape_exec.cx "
-               "cx/sys/fs.cx cx/sys/env.cx cx/sys/io.cx cx/sys/hostid.cx cx/sys/time.cx cx/sys/mem.cx cx/sys/sha.cx cx/driver/unitplain.cx "
-               "cx/mem/heap.cx cx/mem/bytes.cx cx/text/text.cx; do "
+               "(mkdir -p '%s/drv_objs' '%s/cl_objs' '%s/cl' && "
+               "CL=$(sh ./unisacc.com tools/entry-build.cx -- . ./unisacc.com '%s/cl' --target lnx/x86_64 --closure-list 2>/dev/null | "
+               "awk -F'\\t' '{print $2}' | xargs -r realpath | sort -u) && "
+               "test -n \"$CL\" && "
+               "for s in src/drive.cx '%s' src/driveargs_m1.cx src/driveutil.cx src/entrybind.cx; do "
                "b=$(printf '%%s' \"$s\" | tr '/.' '__'); "
-               "sh ./unisacc.com -c -funit \"$s\" -o \"%s/drv_objs/$b.o\" & done; wait && "
-               "sh ./unisacc.com '%s/drv_objs'/*.o -o '%s')",
-               tmp, drv_h_cx, tmp, tmp, drv_bin);
+               "sh ./unisacc.com -c -funit \"$s\" -o \"%s/drv_objs/$b.o\" 2>/dev/null & done; "
+               "for s in $CL; do "
+               "b=$(printf '%%s' \"$s\" | tr '/.' '__'); "
+               "sh ./unisacc.com -c -funit \"$s\" -o \"%s/cl_objs/$b.o\" 2>/dev/null & done; wait && "
+               "nm -g --defined-only '%s/drv_objs'/*.o 2>/dev/null | awk 'NF==3 && $2==\"T\" && $3 !~ /^__/{print $3}' | sort -u > '%s/defined.syms' && "
+               "nm -u '%s/drv_objs'/*.o 2>/dev/null | awk 'NF==2{print $2}' | sort -u > '%s/need.syms' && "
+               "LINK_OBJS=\"\" && "
+               "CHANGED=1 && "
+               "while [ $CHANGED -eq 1 ]; do "
+               "  CHANGED=0; "
+               "  for o in '%s/cl_objs'/*.o; do "
+               "    case \" $LINK_OBJS \" in *\" $o \"*) continue;; esac; "
+               "    nm -g --defined-only \"$o\" 2>/dev/null | awk 'NF==3 && $2==\"T\" && $3 !~ /^__/{print $3}' > '%s/o.def'; "
+               "    if grep -Fxf '%s/defined.syms' '%s/o.def' >/dev/null; then continue; fi; "
+               "    if grep -Fxf '%s/need.syms' '%s/o.def' >/dev/null; then "
+               "      LINK_OBJS=\"$LINK_OBJS $o\"; "
+               "      cat '%s/o.def' >> '%s/defined.syms'; "
+               "      nm -u \"$o\" 2>/dev/null | awk 'NF==2{print $2}' >> '%s/need.syms'; "
+               "      sort -u -o '%s/need.syms' '%s/need.syms'; "
+               "      CHANGED=1; "
+               "    fi; "
+               "  done; "
+               "done && "
+               "sh ./unisacc.com '%s/drv_objs'/*.o $LINK_OBJS -o '%s')",
+               tmp, tmp, tmp, tmp, drv_h_cx, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, tmp, drv_bin);
         cx_fmt(p6_cmd, sizeof p6_cmd,
                "(sh ./unisacc.com tools/candidate-chain.cx -- --emit-m53-guest . '%s' && "
                "sh ./unisacc.com -S '%s' -o '%s.s')",
