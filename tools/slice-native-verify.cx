@@ -13,6 +13,7 @@
 #pragma cx use driver.tape_unit_table
 #pragma cx use compiler.rtsharedname
 #pragma cx use runtime.stream_attributes
+#pragma cx use runtime.memlayout
 #pragma cx use cxlib.chainfacts
 /* slice-native-verify -- compare generated VM requests against native oracle functions.
    --check-cases accepts local P4 fixtures and never emits qualifying receipts.
@@ -106,21 +107,94 @@ static const TapeUnitRoute *find_route(const char *key, int n) {
     return r && tx_eqz(r->stage, "S3") && tx_eqz(root_key, r->root_key) ? r : 0;
 }
 
+static int snv_rd32(const unsigned char *p) {
+    return (int)(((unsigned int)p[0]) | ((unsigned int)p[1] << 8) | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24));
+}
+static void snv_wr32(unsigned char *p, int v) {
+    unsigned int u = (unsigned int)v;
+    p[0] = (unsigned char)u; p[1] = (unsigned char)(u >> 8);
+    p[2] = (unsigned char)(u >> 16); p[3] = (unsigned char)(u >> 24);
+}
+static long long snv_rd64(const unsigned char *p) {
+    unsigned long long u = 0; int i;
+    for (i = 7; i >= 0; i--) u = (u << 8) | (unsigned long long)p[i];
+    return (long long)u;
+}
+static void snv_wr64(unsigned char *p, long long v) {
+    unsigned long long u = (unsigned long long)v; int i;
+    for (i = 0; i < 8; i++) p[i] = (unsigned char)(u >> (8 * i));
+}
+
+static long memlayout_oracle_frame(unsigned char *frame, int len) {
+    int op;
+    if (len < 64) return 16;
+    op = (int)frame[0];
+    if (op == 0) {
+        int v = 0, rc = mem_field(frame + 8, &v);
+        if (rc == 0) snv_wr32(frame + 16, v);
+        return (long)rc;
+    }
+    if (op == 1) {
+        int n = snv_rd32(frame + 4), t = 0, e = 0, s = 0, ent = 0;
+        int rc = mem_image(frame + 8, n, &t, &e, &s, &ent);
+        if (rc == 0) {
+            snv_wr32(frame + 48, t); snv_wr32(frame + 52, e);
+            snv_wr32(frame + 56, s); snv_wr32(frame + 60, ent);
+        }
+        return (long)rc;
+    }
+    if (op == 2) {
+        long long doff = 0, sz = 0;
+        mem_place(snv_rd32(frame + 8), snv_rd32(frame + 12), &doff, &sz);
+        snv_wr64(frame + 16, doff); snv_wr64(frame + 24, sz);
+        return 0;
+    }
+    if (op == 3) {
+        return (long)mem_span_ok(snv_rd64(frame + 8));
+    }
+    return 16;
+}
+
+typedef long (*InoutOracle)(unsigned char *frame, int len);
+
+typedef struct {
+    const char *unit;
+    const char *domain_kind;
+    const char *oracle_entry;
+    const char *guest_sym;
+    const char *source;
+    Oracle fun;
+    InoutOracle inout_fun;
+} OracleSpec;
+
+static const OracleSpec ORACLE_TABLE[3] = {
+    {"m25",       "enum",     "compiler.rtsharedname",     "main",       "cx/compiler/rtsharedname.cx",     m25_oracle, 0},
+    {"m53",       "pairdiff", "runtime.stream_attributes", "cxsa_valid", "cx/runtime/stream_attributes.cx", m53_oracle, 0},
+    {"memlayout", "pairdiff", "runtime.memlayout",         "main",       "cx/runtime/memlayout.cx",         0,          memlayout_oracle_frame}
+};
+
 static Unit *load_unit(const char **f, const int *w) {
     const TapeUnitRoute *route = find_route(f[0], w[0]);
     if (!route) return 0;
     Oracle fun = 0;
+    InoutOracle io_fun = 0;
     const char *source = 0;
-    if (tx_eqz(route->unit, "m25") && tx_same(f[1], w[1], "enum", 4) &&
-        tx_same(f[2], w[2], "compiler.rtsharedname", 21) && tx_eqz(route->guest_sym, "main")) {
-        fun = m25_oracle;
-        source = "cx/compiler/rtsharedname.cx";
-    } else if (tx_eqz(route->unit, "m53") && tx_same(f[1], w[1], "pairdiff", 8) &&
-               tx_same(f[2], w[2], "runtime.stream_attributes", 25) && tx_eqz(route->guest_sym, "cxsa_valid")) {
-        fun = m53_oracle;
-        source = "cx/runtime/stream_attributes.cx";
+    for (int i = 0; i < 3; i++) {
+        const OracleSpec *os = &ORACLE_TABLE[i];
+        if (tx_eqz(route->unit, os->unit) &&
+            tx_same(f[1], w[1], os->domain_kind, (int)strlen(os->domain_kind)) &&
+            tx_same(f[2], w[2], os->oracle_entry, (int)strlen(os->oracle_entry)) &&
+            tx_eqz(route->guest_sym, os->guest_sym)) {
+            fun = os->fun;
+            io_fun = os->inout_fun;
+            source = os->source;
+            break;
+        }
     }
-    if (!fun) return 0;
+    if (!fun && !io_fun) {
+        sy_eprintf("SLICE_NATIVE_VERIFY\tREFUSE\tunknown-oracle-entry\t%.*s\n", w[2], f[2]);
+        return 0;
+    }
     for (int i = 0; i < count; i++) if (units[i].route == route) return units[i].oracle == fun ? &units[i] : 0;
     if (count == UNITS_MAX) return 0;
     Unit *u = &units[count];
@@ -149,14 +223,35 @@ static int run_block(char *b, long n) {
             if (!u || len != w[3] / 2) return refuse("request-oracle-or-route");
             u->cases++;
             if (!expected_only) {
-                long want = u->oracle(req, len);
-                if (flip && u->cases == 1 && tx_eqz(flip, u->route->root_key)) want ^= 1;
-                long got = tape_unit_call_bytes(&u->state, &u->spec, req, len);
-                if (want < 0 || got != want) {
-                    sy_eprintf("SLICE_NATIVE_VERIFY\tMISMATCH\tunit=%s\tcase=%d\twant=%ld\tgot=%ld\n", u->route->root_key, u->cases, want, got);
-                    return 1;
+                if (tx_eqz(u->route->unit, "memlayout")) {
+                    unsigned char want_frame[64];
+                    if (len != 64) return refuse("memlayout-frame-len");
+                    for (int k = 0; k < 64; k++) want_frame[k] = req[k];
+                    long want = memlayout_oracle_frame(want_frame, len);
+                    if (flip && u->cases == 1 && tx_eqz(flip, u->route->root_key)) want ^= 1;
+                    long got = tape_unit_call_bytes_inout(&u->state, &u->spec, req, len);
+                    if (want < 0 || got != want) {
+                        sy_eprintf("SLICE_NATIVE_VERIFY\tMISMATCH\tunit=%s\tcase=%d\treason=rc-diff\twant=%ld\tgot=%ld\n", u->route->root_key, u->cases, want, got);
+                        return 1;
+                    }
+                    if (!tx_same((const char *)req, 64, (const char *)want_frame, 64)) {
+                        int dpos = -1;
+                        for (int k = 0; k < 64; k++) if (req[k] != want_frame[k]) { dpos = k; break; }
+                        sy_eprintf("SLICE_NATIVE_VERIFY\tMISMATCH\tunit=%s\tcase=%d\treason=frame-diff\tdiff_byte=%d\twant_b=%u\tgot_b=%u\n",
+                                   u->route->root_key, u->cases, dpos, (unsigned)want_frame[dpos], (unsigned)req[dpos]);
+                        return 1;
+                    }
+                    u->pass++;
+                } else {
+                    long want = u->oracle(req, len);
+                    if (flip && u->cases == 1 && tx_eqz(flip, u->route->root_key)) want ^= 1;
+                    long got = tape_unit_call_bytes(&u->state, &u->spec, req, len);
+                    if (want < 0 || got != want) {
+                        sy_eprintf("SLICE_NATIVE_VERIFY\tMISMATCH\tunit=%s\tcase=%d\twant=%ld\tgot=%ld\n", u->route->root_key, u->cases, want, got);
+                        return 1;
+                    }
+                    u->pass++;
                 }
-                u->pass++;
             }
         }
         at += end + 1;

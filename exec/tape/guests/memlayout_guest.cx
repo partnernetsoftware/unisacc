@@ -1,0 +1,104 @@
+/* Zero-syscall pure integer tape guest for memlayout.o (cx/runtime/memlayout.cx).
+ * ABI tag in DATA: "MLAY1".
+ * Binary argument block at argv[1]: [buf_ptr, total_len] (total_len >= 64).
+ * Layout of 64-byte in-out frame:
+ *   buf[0]       : op (0=mem_field, 1=mem_image, 2=mem_place, 3=mem_span_ok)
+ *   op=0: in buf[8..15] (8 bytes) -> out int at buf[16..19]; returns 0 or 1.
+ *   op=1: in int n at buf[4..7], 40-byte header at buf[8..47]
+ *         -> out ints (text, extent, stored, entry) at buf[48..63]; returns 0/1/2/3.
+ *   op=2: in ints (text, extent) at buf[8..15]
+ *         -> out long longs (dataoff, size) at buf[16..31]; returns 0.
+ *   op=3: in long long size at buf[8..15] -> returns (size <= 2147483647LL) ? 1 : 0.
+ *   bad request (argc < 2, null buf, len < 64, unknown op) -> returns 16. */
+
+static int ml_rd32(const unsigned char *p) {
+    unsigned int u = ((unsigned int)p[0]) | ((unsigned int)p[1] << 8) |
+                     ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+    return (int)u;
+}
+
+static void ml_wr32(unsigned char *p, int v) {
+    unsigned int u = (unsigned int)v;
+    p[0] = (unsigned char)(u & 255u);
+    p[1] = (unsigned char)((u >> 8) & 255u);
+    p[2] = (unsigned char)((u >> 16) & 255u);
+    p[3] = (unsigned char)((u >> 24) & 255u);
+}
+
+static long long ml_rd64(const unsigned char *p) {
+    unsigned long long u = 0;
+    int i;
+    for (i = 7; i >= 0; i--) u = (u << 8) | (unsigned long long)p[i];
+    return (long long)u;
+}
+
+static void ml_wr64(unsigned char *p, long long v) {
+    unsigned long long u = (unsigned long long)v;
+    int i;
+    for (i = 0; i < 8; i++) p[i] = (unsigned char)((u >> (8 * i)) & 255ULL);
+}
+
+static int ml_sig(const unsigned char *b) {
+    return b[0] == 'U' && b[1] == 'N' && b[2] == 'I' && b[3] == 'M' &&
+           b[4] == 'E' && b[5] == 'M' && b[6] == '1' && b[7] == '\n';
+}
+
+static int ml_field(const unsigned char *p, int *out) {
+    long long n = 0;
+    int j;
+    for (j = 7; j >= 0; j = j - 1) {
+        if (n > (2147483647LL - p[j]) / 256) return 1;
+        n = n * 256 + p[j];
+    }
+    *out = (int)n;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *abi = "MLAY1";
+    const unsigned long long *ba;
+    unsigned char *buf;
+    long total;
+    int op;
+
+    if (abi[0] != 'M' || argc < 2) return 16;
+    ba = (const unsigned long long *)argv[1];
+    buf = (unsigned char *)ba[0];
+    total = (long)ba[1];
+    if (!buf || total < 64L) return 16;
+    op = (int)buf[0];
+
+    if (op == 0) {
+        int v = 0;
+        int rc = ml_field(buf + 8, &v);
+        if (rc == 0) ml_wr32(buf + 16, v);
+        return rc;
+    }
+    if (op == 1) {
+        int n = ml_rd32(buf + 4);
+        int t = 0, e = 0, s = 0, ent = 0;
+        if (n < 40 || !ml_sig(buf + 8)) return 1;
+        if (ml_field(buf + 16, &t) || ml_field(buf + 24, &e) ||
+            ml_field(buf + 32, &s) || ml_field(buf + 40, &ent)) return 3;
+        if (t <= 0 || ent >= t || s > e || (long long)t + s + 40 != n) return 2;
+        ml_wr32(buf + 48, t);
+        ml_wr32(buf + 52, e);
+        ml_wr32(buf + 56, s);
+        ml_wr32(buf + 60, ent);
+        return 0;
+    }
+    if (op == 2) {
+        long long t = (long long)ml_rd32(buf + 8);
+        long long e = (long long)ml_rd32(buf + 12);
+        long long off = (t + 16383) & -16384;
+        long long sz = off + ((e + 16383) & -16384);
+        ml_wr64(buf + 16, off);
+        ml_wr64(buf + 24, sz);
+        return 0;
+    }
+    if (op == 3) {
+        long long sz = ml_rd64(buf + 8);
+        return sz <= 2147483647LL ? 1 : 0;
+    }
+    return 16;
+}
