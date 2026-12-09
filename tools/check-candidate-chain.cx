@@ -327,7 +327,7 @@ static int ms_compare(char full[][80], int nf, char pack[][80], int np, int *com
     for (int pass = 0; pass < 2; pass++) {
         char (*seq)[80] = pass ? pack : full; int n = pass ? np : nf;
         for (int k = 0; k < n; k++) {
-            int on_pack = !strcmp(seq[k], "cache-manager") || !strcmp(seq[k], "pack");
+            int on_pack = !strcmp(seq[k], "cache-manager") || !strcmp(seq[k], "pack-build") || !strcmp(seq[k], "pack");
             int i = ms_index(seq[k], strlen(seq[k]));
             if (i < 0) { sy_printf("NOTE\tmain step %s is not a phase table row\n", seq[k]); return 1; }
             if (on_pack != pass || strcmp(ms_lane[i], "-")) continue;
@@ -1567,12 +1567,11 @@ int main(int argc, char **argv) {
     {   /* in-chain osx cache-manager: phase table order and the explicit-override / in-chain-default wiring */
         size_t pn = 0, cn = 0;
         char *pt = cx_read("build/chain-phases.tsv", &pn), *cc = cx_read("tools/candidate-chain.cx", &cn);
-        /* 0.0.67: g3 and compare left the pack path. The two labels are kept; the order they assert
-           is now cache-manager after g2-lnx-x86_64 (still listed after compare, still 90 s) and pack
-           after cache-manager plus the six g2 targets and kernels-g2. */
+        /* Build keeps the old prerequisites; verification depends only on the sealed build. */
         ck(pt && has(pt, "\tcache-manager\touter\t90\tg2-lnx-x86_64\t") && strstr(pt, "\tcompare\touter\t") && strstr(pt, "\tcache-manager\touter\t") && strstr(pt, "\tcompare\touter\t") < strstr(pt, "\tcache-manager\touter\t"), "cm-phase-after-compare-timeout-90");
-        ck(pt && has(pt, "\tpack\touter\t90\tcache-manager,g2-lnx-x86_64,g2-lnx-arm64,g2-osx-x86_64,g2-osx-arm64,g2-win-x86_64,g2-win-arm64,kernels-g2\t"), "cm-pack-depends-on-cache-manager");
-        ck(pt && !has(pt, "\tcache-manager\touter\t90\tcompare\t") && !has(pt, "\tpack\touter\t90\tcache-manager\t"), "cm-and-pack-no-longer-wait-for-compare");
+        ck(pt && has(pt, "\tpack-build\touter\t90\tcache-manager,g2-lnx-x86_64,g2-lnx-arm64,g2-osx-x86_64,g2-osx-arm64,g2-win-x86_64,g2-win-arm64,kernels-g2\t") &&
+           has(pt, "\tpack\touter\t90\tpack-build\t"), "cm-pack-depends-on-cache-manager");
+        ck(pt && !has(pt, "\tcache-manager\touter\t90\tcompare\t") && !has(pt, "\tpack-build\touter\t90\tcache-manager\t"), "cm-and-pack-no-longer-wait-for-compare");
         ck(pt && has(pt, "\tcompare\touter\t90\tgen1-lnx-x86_64,") && has(pt, ",kernels-g2,kernels-g3,") && has(pt, ",g3-win-x86_64,g3-win-arm64\t"), "compare-still-depends-on-g2-g3-and-both-kernels");
         ck(cc && !has(cc, "QQ"), "zz-large-haystack-absent-needle-no-crash");
         ck(cc && has(cc, "if (cm64 && cmarm) {\n            explicit_managers(outdir, cm64, cmarm, resume);"), "cm-explicit-args-take-priority");
@@ -1610,6 +1609,12 @@ int main(int argc, char **argv) {
         for (int i = 0, at = 0; ok && i < np; i++) { while (at < nf && strcmp(fullq[at], packq[i])) at++; if (at++ >= nf) ok = 0; }
         for (int i = 0; ok && i < np; i++) if (!strncmp(packq[i], "g3-", 3) || !strcmp(packq[i], "kernels-g3") || !strcmp(packq[i], "compare")) ok = 0;
         ck(ok, "main-steps-until-is-prefix-and-pack-path-skips-g3-compare");
+        if (cx_fmt(mc, sizeof mc, "'%s' --main-steps --until pack-build 2>&1", native_tool)) return 2;
+        int br = sh(mc, o4, sizeof o4), bn = ms_seq(o4, badq, 64);
+        int build_prefix = br == 0 && bn > 0 && bn == np - 1 &&
+                           !strcmp(badq[bn - 1], "pack-build") && has(o4, "\tuntil=pack-build\tstop=step\n");
+        for (int i = 0; build_prefix && i < bn; i++) if (strcmp(badq[i], packq[i])) build_prefix = 0;
+        ck(build_prefix, "main-steps-pack-build-stops-before-verification");
         ok = pt && sd && nf > 0 && np > 0 && !ms_load(pt, sd) && !ms_compare(fullq, nf, packq, np, &compared);
         sy_printf("NOTE\tmain-steps full=%d pack=%d outer_compared=%d\n", nf, np, compared);
         ck(ok && compared >= 20, "main-steps-match-fallthrough-sidecar");
@@ -1697,7 +1702,7 @@ int main(int argc, char **argv) {
           const char *bad_rev = "1111111111111111111111111111111111111111";
           const char *fake_com_sh = "#!/bin/sh\nif [ \"$2\" = \"-o\" ]; then cp \"$1\" \"$3\" && chmod +x \"$3\"; exit 0; fi\nexec \"$@\"\n";
           const char *fake_rb_sh = "#!/bin/sh\nprintf 'P 4 1 1 0\\n' > \"$3\"\nexit 0\n";
-          const char *fake_ra_sh = "#!/bin/sh\nexit 0\n";
+          const char *fake_ra_sh = "#!/bin/sh\nexit \"${PACK_FIXTURE_FAIL:-0}\"\n";
           if (cx_fmt(rdir, sizeof rdir, "%s/core-v3-rcpt", base_td) ||
               cx_fmt(afdir, sizeof afdir, "%s/ape-final", rdir) ||
               cx_fmt(fape, sizeof fape, "%s/unisacc-next.com", afdir) ||
@@ -1756,6 +1761,88 @@ int main(int argc, char **argv) {
               cx_fmt(ck_good, sizeof ck_good, "DONE\tsnap\twall_ms=1\tsha=-\nDONE\tpack\twall_ms=10\tsha=%s\n", ape_sha) ||
               cx_fmt(ck_bad, sizeof ck_bad, "DONE\tsnap\twall_ms=1\tsha=-\nDONE\tpack\twall_ms=10\tsha=-\n") ||
               cx_write(ckp, ck_pre, strlen(ck_pre))) { ck(0, "v3-rcpt-files"); return 1; }
+          char built[4800], saved[4800], release[4800], body[4800], bootstrap[4800], verify[14000];
+          const char *body_bytes = "synthetic-packed-body\n";
+          const char *release_bytes = "P 4 1 1 0\n";
+          if (cx_fmt(built, sizeof built, "%s/pack-build.receipt", rdir) ||
+              cx_fmt(saved, sizeof saved, "%s/pack-build.saved", rdir) ||
+              cx_fmt(release, sizeof release, "%s/compiler.p4.pkg", rdir) ||
+              cx_fmt(body, sizeof body, "%s/p3-package.body", afdir) ||
+              cx_fmt(bootstrap, sizeof bootstrap, "%s/compiler.bootstrap.pkg", rdir) ||
+              cx_write(bootstrap, release_bytes, strlen(release_bytes)) ||
+              cx_write(body, body_bytes, strlen(body_bytes)) ||
+              cx_fmt(verify, sizeof verify, "UNISACC_PIN_FIXTURE=1 UNISACC_CHAIN_RCPT_TS=1764266000 '%s' --pack-step-fixture '%s' '%s' --rev %s --out '%s' --cache-manager-osx '%s' '%s' --resume --until pack 2>&1",
+                     native_tool, froot, fsnap, rev, rdir, fcm64, fcmarm)) { ck(0, "pack-split-setup"); return 1; }
+          ck(sh(verify, out, sizeof out) == 2 && has(out, "REFUSE pack-verify missing pack-build receipt") && sy_exists(v3p) == 0,
+             "pack-verify-requires-sealed-build");
+          if (cx_fmt(rcmd, sizeof rcmd, "UNISACC_PIN_FIXTURE=1 '%s' --pack-step-fixture '%s' '%s' --rev %s --out '%s' --cache-manager-osx '%s' '%s' --until pack-build 2>&1",
+                    native_tool, froot, fsnap, rev, rdir, fcm64, fcmarm)) { ck(0, "fmt"); return 1; }
+          if (sy_setenv("PACK_FIXTURE_FAIL", "17", 1)) return 2;
+          int packer_rc = sh(rcmd, out, sizeof out);
+          size_t pre_n = 0; char *pre = cx_read(ckp, &pre_n);
+          ck(packer_rc == 2 && has(out, "candidate-chain: pack-build:") &&
+             sy_exists(built) == 0 && sy_exists(v3p) == 0 && pre && !has(pre, "DONE\tpack-build\t"),
+             "pack-build-propagates-packer-failure-before-seal");
+          free(pre);
+          if (sy_unsetenv("PACK_FIXTURE_FAIL") || (sy_exists(built) == 1 && sy_unlink(built)) ||
+              cx_write(ckp, ck_pre, strlen(ck_pre))) return 2;
+          int brc = sh(rcmd, out, sizeof out);
+          ck(brc == 0 && sy_exists(built) == 1 && sy_exists(v3p) == 0 && has(out, "status=UNTIL\tphase=pack-build"), "pack-build-seals-without-release-receipt");
+          if (brc == 0 && sy_exists(built) == 1) {
+              char slice[4900];
+              if (cx_fmt(slice, sizeof slice, "%s/fixedpoint/g2/win-x86_64/slice-win-x86_64", rdir)) return 2;
+              const char *files[] = {release, body, fape, bootstrap, fcm64, fcmarm, slice, pinp};
+              const char *bytes[] = {release_bytes, body_bytes, ape_bytes, release_bytes, "cm64", "cmarm", "slice-bytes-win-x86_64\n", pin_txt};
+              const char *labels[] = {"pack-verify-refuses-modified-p4", "pack-verify-refuses-modified-body", "pack-verify-refuses-modified-ape",
+                                     "pack-verify-refuses-modified-p3", "pack-verify-refuses-modified-manager-x64",
+                                     "pack-verify-refuses-modified-manager-arm64", "pack-verify-refuses-modified-slice",
+                                     "pack-verify-refuses-modified-pack-inputs"};
+              for (int i = 0; i < 8; i++) {
+                  if (cx_write(files[i], "changed\n", 8)) return 2;
+                  ck(sh(verify, out, sizeof out) == 2 && has(out, "REFUSE pack-build receipt material or input digest mismatch") && sy_exists(v3p) == 0, labels[i]);
+                  if (cx_write(files[i], bytes[i], strlen(bytes[i]))) return 2;
+              }
+              if (sy_rename(body, saved)) return 2;
+              ck(sh(verify, out, sizeof out) == 2 && has(out, "REFUSE pack-build material unreadable: ape-final/p3-package.body") &&
+                 sy_exists(v3p) == 0, "pack-verify-refuses-unreadable-body");
+              if (sy_rename(saved, body)) return 2;
+              if (sy_rename(bootstrap, saved)) return 2;
+              ck(sh(verify, out, sizeof out) == 2 && has(out, "REFUSE pack-build input unreadable") &&
+                 sy_exists(v3p) == 0, "pack-verify-refuses-unreadable-p3");
+              if (sy_rename(saved, bootstrap)) return 2;
+              if (sy_rename(ckp, saved) || cx_write(ckp, ck_good, strlen(ck_good))) return 2;
+              ck(sh(verify, out, sizeof out) == 2 && has(out, "REFUSE pack-verify missing pack-build receipt") &&
+                 sy_exists(v3p) == 0, "pack-verify-refuses-legacy-checkpoint");
+              if (sy_rename(saved, ckp)) return 2;
+              if (sy_rename(built, saved)) return 2;
+              ck(sh(verify, out, sizeof out) == 2 && has(out, "REFUSE pack-verify missing pack-build receipt") && sy_exists(v3p) == 0, "pack-verify-refuses-removed-build-receipt");
+              if (sy_rename(saved, built)) return 2;
+              if (cx_fmt(rcmd, sizeof rcmd, "UNISACC_PIN_FIXTURE=1 UNISACC_CHAIN_RCPT_TS=1764266000 '%s' --pack-step-fixture '%s' '%s' --rev %s --out '%s' --cache-manager-osx '%s' '%s' --resume --until pack 2>&1",
+                         native_tool, froot, fsnap, bad_rev, rdir, fcm64, fcmarm)) return 2;
+              ck(sh(rcmd, out, sizeof out) == 2 && has(out, "REFUSE pack-build receipt material or input digest mismatch") && sy_exists(v3p) == 0,
+                 "pack-verify-refuses-modified-rev");
+              /* An actual native verifier refusal must precede release receipt publication. */
+              char fexec[4700], ffacts[4800], stamp[4900];
+              if (cx_fmt(fexec, sizeof fexec, "%s/exec", froot) ||
+                  cx_fmt(ffacts, sizeof ffacts, "%s/facts", fexec) ||
+                  cx_fmt(stamp, sizeof stamp, "%s/native-nets.tsv", ffacts) ||
+                  sy_mkdir(fexec, 0755) || sy_mkdir(ffacts, 0755) || cx_write(stamp, "native-stamp\n", 13)) return 2;
+              size_t saved_n = 0; char *saved_ck = cx_read(ckp, &saved_n);
+              if (!saved_ck) return 2;
+              int native_rc = sh(verify, out, sizeof out);
+              size_t nn = 0; char *nc = cx_read(ckp, &nn);
+              ck(native_rc == 2 && has(out, "REFUSE native-nets.tsv without tools/native-inc.cx") &&
+                 sy_exists(v3p) == 0 && nc && !has(nc, "DONE\tpack\t"),
+                 "pack-final-native-refusal-does-not-publish-release");
+              free(nc);
+              int restore = cx_write(ckp, saved_ck, saved_n);
+              free(saved_ck);
+              if (restore || (sy_exists(v3p) == 1 && sy_unlink(v3p)) || sy_unlink(stamp)) return 2;
+              if (cx_fmt(rcmd, sizeof rcmd, "'%s' --pack-verify-fixture '%s' '%s' '%s' 2>&1",
+                         native_tool, froot, fsnap, rdir)) return 2;
+              ck(sh(rcmd, out, sizeof out) == 2 && has(out, "REFUSE snapshot chain-facts tape_unit mismatch") &&
+                 sy_exists(v3p) == 0, "pack-final-requires-tape-facts-outside-step-fixture");
+          }
           /* (0) --pack-step-fixture without UNISACC_PIN_FIXTURE=1 MUST refuse (rc 2) */
           if (cx_fmt(rcmd, sizeof rcmd, "UNISACC_CHAIN_RCPT_TS=1764266000 '%s' --pack-step-fixture '%s' '%s' --rev %s --out '%s' --cache-manager-osx '%s' '%s' --until pack 2>&1",
                      native_tool, froot, fsnap, rev, rdir, fcm64, fcmarm)) { ck(0, "fmt"); return 1; }
@@ -1764,18 +1851,16 @@ int main(int argc, char **argv) {
           /* (1) Real MS_PACK entry with v3 receipt write forced to fail (v3p is a directory):
              must refuse BEFORE writing DONE\tpack\t to checkpoint.tsv */
           (void)sy_mkdir(v3p, 0755);
-          if (cx_fmt(rcmd, sizeof rcmd, "UNISACC_PIN_FIXTURE=1 UNISACC_CHAIN_RCPT_TS=1764266000 '%s' --pack-step-fixture '%s' '%s' --rev %s --out '%s' --cache-manager-osx '%s' '%s' --until pack 2>&1",
-                     native_tool, froot, fsnap, rev, rdir, fcm64, fcmarm)) { ck(0, "fmt"); return 1; }
-          int fail_pack_rc = sh(rcmd, out, sizeof out);
+          int fail_pack_rc = sh(verify, out, sizeof out);
           size_t ckn = 0; char *ckt = cx_read(ckp, &ckn);
           ck(fail_pack_rc == 2 && has(out, "REFUSE write candidate-chain.rcpt failed") && ckt && !has(ckt, "DONE\tpack\t"),
              "pack-v3-write-fail-does-not-publish-done-pack");
           free(ckt);
           (void)sy_rmdir(v3p);
           /* (2) Real MS_PACK entry with writable v3p: writes & verifies v3 receipt first, then publishes DONE\tpack\t */
-          int ok_pack_rc = sh(rcmd, out, sizeof out);
+          int ok_pack_rc = sh(verify, out, sizeof out);
           ckt = cx_read(ckp, &ckn);
-          ck(ok_pack_rc == 0 && has(out, "CANDIDATE_CHAIN_RCPT\tmode=WRITE\t") && ckt && has(ckt, "DONE\tpack\t") && has(ckt, ape_sha),
+          ck(ok_pack_rc == 0 && has(out, "RESUME\tpack-build\n") && has(out, "CANDIDATE_CHAIN_RCPT\tmode=WRITE\t") && ckt && has(ckt, "DONE\tpack\t") && has(ckt, ape_sha),
              "pack-v3-write-ok-publishes-done-pack-after-receipt");
           free(ckt);
           /* (3) Missing v3 receipt on resume / verify MUST refuse */
