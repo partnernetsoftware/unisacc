@@ -7,7 +7,8 @@
  *       --git: the private tree becomes a git repo with the patch committed (for checks using git grep/diff).
  *       prep + workers + report in one call (shared --deadline-s for --scope product, default 240 s).
  *       --scope product may exceed 55 s and must run via `devsvc x --bg --par 1 -- sh ./unisacc.com tools/mutation-gate.cx -- run --scope product ...`.
- *   mutation-gate.cx -- prep   (same options)  private tree + mutants + baseline + liveness checks (each step <= 55 s; shares --deadline-s under --scope product)
+ *   mutation-gate.cx -- prep   (same options)  private tree via privtree + mutants + baseline + liveness checks (each step <= 55 s; shares --deadline-s under --scope product)
+ *       --out must be an absolute path under /tmp/ (privtree requires /tmp/ and cp -a --reflink=always; non-reflink filesystems unmeasured).
  *   mutation-gate.cx -- worker --out DIR --slot K [--prep ID] [--mutants i..j]
  *       runs mutants with id % par == K (or i..j; use ~3 mutants per worker under one 88 s bound) in DIR/slot-K
  *   mutation-gate.cx -- report --out DIR [--prep ID] [--min-score F] [--allow-uncovered FILE] [--adjudicated FILE]
@@ -196,13 +197,48 @@ static void drop_slots(void) {
     /* reclaim 不带 conf 里的 par(它没跑 prep),所以按挂盘实际存在的槽扫,而不是按 g_par。 */
     for (i = 0; i < 64; i++) {
         cx_fmt(p, sizeof p, "%s/slot-%d", g_out, i);
-        if (sy_exists(p) != 1) continue;
+        if (sy_exists(p) != 1 && sy_lstat(p, &(sy_stat_t){0}) != 0) continue;
         shq(qs, sizeof qs, p);
         if (k + (int)strlen(qs) + 2 >= (int)sizeof cmd) break;
         k += snprintf(cmd + k, sizeof cmd - k, " %s", qs);
         any = 1;
     }
+    {   const char *extra[2] = {"pt-0", "slots"};
+        for (int e = 0; e < 2; e++) {
+            cx_fmt(p, sizeof p, "%s/%s", g_out, extra[e]);
+            if (sy_exists(p) != 1) continue;
+            shq(qs, sizeof qs, p);
+            if (k + (int)strlen(qs) + 2 >= (int)sizeof cmd) break;
+            k += snprintf(cmd + k, sizeof cmd - k, " %s", qs);
+            any = 1;
+        }
+    }
     if (!any) return;
+    /* Unregister pt-0 and slots/slot-* from source repo privtree-alt-users.tsv before deleting */
+    {   char pm[1024], ucmd[4096];
+        cx_fmt(pm, sizeof pm, "%s/pt-0/.privtree-meta.tsv", g_out);
+        if (sy_exists(pm) == 1) {
+            size_t mn = 0; char *mb = slurp(pm, &mn);
+            if (mb) {
+                const char *rp = strstr(mb, "\nrepo=");
+                if (rp) {
+                    rp += 6; const char *re = strchr(rp, '\n');
+                    char rdir[1024]; size_t rl = re ? (size_t)(re - rp) : strlen(rp);
+                    if (rl > 0 && rl < sizeof rdir) {
+                        mm_copy(rdir, (long)sizeof rdir, rp, (long)rl); rdir[rl] = 0;
+                        cx_fmt(ucmd, sizeof ucmd,
+                               "CD=$(git -C '%s' rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true); "
+                               "if [ -n \"$CD\" ] && [ -f \"$CD/privtree-alt-users.tsv\" ]; then "
+                               "flock -x \"$CD/privtree-alt-users.lock\" sh -c "
+                               "'grep -F -v \"%s/\" \"$1\" > \"$1.tmp\" 2>/dev/null || true; mv \"$1.tmp\" \"$1\"' _ \"$CD/privtree-alt-users.tsv\"; fi",
+                               rdir, g_out);
+                        (void)sh(ucmd, 0, 0, 15);
+                    }
+                }
+                mm_free(mb);
+            }
+        }
+    }
     if (sh(cmd, 0, 0, 55)) { fprintf(stderr, "mutation-gate: WARN slot reclaim failed: %s\n", cmd); return; }
     printf("MG_SLOTS_RECLAIMED cmd=%s\n", cmd);
 }
@@ -755,7 +791,9 @@ static void prep(void) {
             fprintf(stderr, "mutation-gate: delete by hand: rm -rf");
             cx_fmt(p, sizeof p, "%s/conf.tsv", g_out); if (sy_exists(p) == 1) fprintf(stderr, " '%s'", p);
             cx_fmt(p, sizeof p, "%s/session.tsv", g_out); if (sy_exists(p) == 1) fprintf(stderr, " '%s'", p);
-            for (i = 0; i < g_par; i++) { cx_fmt(p, sizeof p, "%s/slot-%d", g_out, i); if (sy_exists(p) == 1) fprintf(stderr, " '%s'", p); }
+            cx_fmt(p, sizeof p, "%s/pt-0", g_out); if (sy_exists(p) == 1) fprintf(stderr, " '%s'", p);
+            cx_fmt(p, sizeof p, "%s/slots", g_out); if (sy_exists(p) == 1) fprintf(stderr, " '%s'", p);
+            for (i = 0; i < 64; i++) { cx_fmt(p, sizeof p, "%s/slot-%d", g_out, i); if (sy_exists(p) == 1 || sy_lstat(p, &(sy_stat_t){0}) == 0) fprintf(stderr, " '%s'", p); }
             fprintf(stderr, "\n");
             exit(2);
         }
@@ -778,26 +816,33 @@ static void prep(void) {
                    "GIT_CEILING_DIRECTORIES=\"$(dirname \"$PWD\")\" git apply --whitespace=nowarn %s 2>&1 || GIT_CEILING_DIRECTORIES=\"$(dirname \"$PWD\")\" git apply --3way %s 2>&1 || exit 3",
                    q3, q3, qr, q2, q3, q3, q3, qp, qp);
         } else {
-            cx_fmt(cmd, sizeof cmd, "set -e; mkdir -p %s/slot-0 %s/m; git -C %s archive %s | tar -x -C %s/slot-0; ln -sfn \"$(pwd)/unisacc.com\" %s/slot-0/unisacc.com 2>/dev/null || true; "
-                   "if [ -L unisacc.com ]; then ln -sfn \"$(readlink -f unisacc.com)\" %s/slot-0/unisacc.com; fi; cd %s/slot-0 || exit 3; "
-                   "GIT_CEILING_DIRECTORIES=\"$(dirname \"$PWD\")\" git apply --whitespace=nowarn %s 2>&1 || GIT_CEILING_DIRECTORIES=\"$(dirname \"$PWD\")\" git apply --3way %s 2>&1 || exit 3",
-                   q3, q3, qr, q2, q3, q3, q3, q3, qp, qp);
+            /* Commit 2 (a): build pt-0 via privtree make (--refs main,base when main exists, else --refs base;
+               ttl_s >= deadline); if --git, commit patch in pt-0/work BEFORE cloning so all slots share HEAD;
+               then clone all par slots via privtree make --clone-from (registered in alt-users). */
+            int ttl_s = g_deadline > 1800 ? g_deadline : 1800;
+            cx_fmt(cmd, sizeof cmd,
+                   "set -e; mkdir -p %s/m; "
+                   "REFS=base; if git -C %s rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git -C %s rev-parse --verify refs/heads/main^{commit} >/dev/null 2>&1; then REFS=main,base; fi; "
+                   "sh ./unisacc.com tools/privtree.cx -- make --repo %s --rev %s --branch main --refs \"$REFS\" --patch %s --ttl-s %d --out %s/pt-0 2>&1",
+                   q3, qr, qr, qr, q2, qp, ttl_s, q3);
+            rc = sh(cmd, out, sizeof out, step_budget(55));
+            if (rc != 0) { fprintf(stderr, "%s", out); die2("archive or git apply failed rc", ""); }
+            if (g_git) {
+                cx_fmt(cmd, sizeof cmd,
+                       "set -e; cd %s/pt-0/work; git -c user.email=mg@local -c user.name=mutation-gate add -A >/dev/null; "
+                       "git -c user.email=mg@local -c user.name=mutation-gate commit --no-verify -q -m mutation-gate-base >/dev/null", q3);
+                rc = sh(cmd, out, sizeof out, step_budget(55));
+                if (rc != 0) { fprintf(stderr, "%s", out); die2("git commit in private tree failed", ""); }
+            }
+            cx_fmt(cmd, sizeof cmd,
+                   "set -e; sh ./unisacc.com tools/privtree.cx -- make --clone-from %s/pt-0 --n %d --out %s/slots 2>&1; "
+                   "ln -sfn %s/slots/slot-0/work %s/slot-0; "
+                   "if [ ! -e %s/slot-0/unisacc.com ]; then ln -sfn \"$(readlink -f unisacc.com)\" %s/slot-0/unisacc.com; fi",
+                   q3, g_par, q3, q3, q3, q3, q3);
         }
     }
     rc = sh(cmd, out, sizeof out, step_budget(55));
     if (rc != 0) { fprintf(stderr, "%s", out); die2("archive or git apply failed rc", ""); }
-    { char qr[1024]; shq(qr, sizeof qr, g_repo);
-      cx_fmt(cmd, sizeof cmd,
-             "if [ -d %s/cx ] && [ ! -e %s/slot-0/cx/sys/fs.cx ]; then rm -rf %s/slot-0/cx && cp -a --reflink=auto %s/cx %s/slot-0/cx; fi; "
-             "if [ -d %s/ext ] && [ ! -e %s/slot-0/ext/sysx/processcore.cx ]; then rm -rf %s/slot-0/ext && cp -a --reflink=auto %s/ext %s/slot-0/ext; fi",
-             qr, q3, q3, qr, q3, qr, q3, q3, qr, q3);
-      (void)sh(cmd, out, sizeof out, 30); }
-    if (g_git) {   /* checks that need a work tree (git grep, git diff) get a private repo with the patch committed */
-        cx_fmt(cmd, sizeof cmd, "set -e; cd %s/slot-0; git init -q; git -c user.email=mg@local -c user.name=mutation-gate add -A >/dev/null; "
-               "git -c user.email=mg@local -c user.name=mutation-gate commit -q -m mutation-gate-base >/dev/null", q3);
-        rc = sh(cmd, out, sizeof out, step_budget(55));
-        if (rc != 0) { fprintf(stderr, "%s", out); die2("git init of private tree failed", ""); }
-    }
     parse_patch(g_patch);
     /* candidates per file: walk every line so the block-comment state carries across lines, and only an added
        line that still holds code after that walk becomes a candidate.  A patch line inside a multi-line comment
@@ -920,8 +965,15 @@ static void prep(void) {
         printf("MG_LIVENESS build_or_check_rejects_broken=%s\n", rc ? "yes" : "no");
         if (rc == 0) die2("liveness selftest failed:", "--build/--check stayed green on broken product file");
     }
-    /* slot copies */
-    for (i = 1; i < g_par; i++) { cx_fmt(cmd, sizeof cmd, "cp -a %s/slot-0 %s/slot-%d", q3, q3, i); if (sh(cmd, out, sizeof out, step_budget(55))) die2("copy slot", ""); }
+    /* slot-1..par-1 already cloned & registered by privtree make --clone-from; link slot-i -> slots/slot-i/work */
+    for (i = 1; i < g_par; i++) {
+        cx_fmt(cmd, sizeof cmd,
+               "set -e; if [ -d %s/slots/slot-%d/work ]; then ln -sfn %s/slots/slot-%d/work %s/slot-%d; "
+               "if [ ! -e %s/slot-%d/unisacc.com ]; then ln -sfn \"$(readlink -f unisacc.com)\" %s/slot-%d/unisacc.com; fi; "
+               "else cp -a %s/slot-0 %s/slot-%d; fi",
+               q3, i, q3, i, q3, i, q3, i, q3, i, q3, q3, i);
+        if (sh(cmd, out, sizeof out, step_budget(55))) die2("copy slot", "");
+    }
     write_session("prepared");
     { char pid[32], pp[1024];
       mg_prep_id_compute(g_out, pid);
