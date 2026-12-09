@@ -146,6 +146,44 @@ static const char *co_tmpdir(void);
 static char co_temp_slotdir[460], co_slot_lock_path[480];
 static int co_slot_lock_fd = -1;
 
+static long long co_proc_starttime(void) {
+    char buf[1024];
+    FILE *f = fopen("/proc/self/stat", "rb");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char *rp = strrchr(buf, ')');
+    if (!rp) return 0;
+    char *p = rp + 1;
+    int field = 2;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        field++;
+        if (field == 22) return atoll(p);
+        while (*p && *p != ' ') p++;
+    }
+    return 0;
+}
+
+static void co_write_lease(const char *dir) {
+    char mpath[512], body[256];
+    long long st = co_proc_starttime();
+    if (st <= 0) {
+        fprintf(stderr, "commit-own: WARN lease starttime=0 for %s\n", dir);
+        return;
+    }
+    if (tx_snprintf(mpath, sizeof mpath, "%s/.cx-scratch", dir) >= (int)sizeof mpath) return;
+    int bl = tx_snprintf(body, sizeof body, "pid=%d\npgid=%d\nstarttime=%lld\nttl_s=300\nowner=commit-own\n",
+                         (int)getpid(), (int)getpgrp(), st);
+    if (bl <= 0 || bl >= (int)sizeof body) return;
+    FILE *f = fopen(mpath, "wb");
+    if (!f || fwrite(body, 1, (size_t)bl, f) != (size_t)bl || fclose(f) != 0) {
+        fprintf(stderr, "commit-own: WARN lease write failed %s\n", mpath);
+    }
+}
+
 /* The shared flock slots keep their existing identity across tool upgrades. */
 static const char *co_slotdir(void) {
     static char dir[460];
@@ -169,21 +207,32 @@ static const char *co_slotdir(void) {
         if (is_tmp_repo && tx_snprintf(co_slot_lock_path, sizeof co_slot_lock_path, "%s.lock", dir) < (int)sizeof co_slot_lock_path) {
             int lfd = sy_open(co_slot_lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
             if (lfd >= 0) {
+                int max_ms = 10000;
+                const char *tms = sy_env("COMMIT_OWN_LOCK_TIMEOUT_MS");
+                if (tms && tms[0]) {
+                    int v = atoi(tms);
+                    if (v > 0 && v <= 60000) max_ms = v;
+                }
+                int max_tries = (max_ms + 9) / 10;
                 int tries = 0;
                 int got = 0;
-                /* LOCK_SH|LOCK_NB (5) retry loop with bounded 10s deadline; O_CLOEXEC prevents child inheritance */
-                while (tries < 1000) {
+                /* LOCK_SH|LOCK_NB (5) retry loop with bounded deadline; O_CLOEXEC prevents child inheritance */
+                while (tries < max_tries) {
                     if (sy_flock(lfd, 5) == 0) { got = 1; break; }
                     sy_sleep_ms(10);
                     tries++;
                 }
                 if (got) co_slot_lock_fd = lfd;
-                else sy_close(lfd);
+                else {
+                    sy_close(lfd);
+                    co_die("slot-lock-timeout", 0);
+                }
             }
         }
         if (sy_mkdir(dir, 0700) == 0 || sy_exists(dir) == 1) {
             if (is_tmp_repo) {
                 mm_copy(co_temp_slotdir, sizeof co_temp_slotdir, dir, strlen(dir) + 1);
+                co_write_lease(dir);
                 (void)co_tmpdir(); /* ensure atexit(co_scratch_clean) is registered */
             }
             return dir;
