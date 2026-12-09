@@ -42,47 +42,13 @@ permissions:
   contents: read
 
 jobs:
-  fetch:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    # A draft release is visible to GITHUB_TOKEN only with contents: write; only this job gets it
-    # and it never runs the candidate. The probe job below reads the pinned bytes as an artifact.
-    permissions:
-      contents: write
-    steps:
-      - name: Fetch unisacc.com from the draft release and pin its bytes
-        timeout-minutes: 3
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ASSET_TAG: ${{ inputs.asset_tag }}
-          APE_SHA: ${{ inputs.ape_sha256 }}
-        run: |
-          set -euo pipefail
-          case "$ASSET_TAG" in
-            probe-*) ;;
-            *) echo "PROBE_INPUT_REFUSE reason=bad-asset-tag val=$ASSET_TAG"; exit 2 ;;
-          esac
-          printf '%s' "$ASSET_TAG" | grep -Eqx '[A-Za-z0-9._-]+' || { echo "PROBE_INPUT_REFUSE reason=bad-asset-tag-chars"; exit 2; }
-          printf '%s' "$APE_SHA" | grep -Eqx '[0-9a-f]{64}' || { echo "PROBE_INPUT_REFUSE reason=bad-ape-sha256"; exit 2; }
-          mkdir -p candidate
-          gh release download "$ASSET_TAG" -p 'unisacc.com' --repo "$GITHUB_REPOSITORY" --dir candidate
-          got=$(sha256sum candidate/unisacc.com | cut -d' ' -f1)
-          if [ "$got" != "$APE_SHA" ]; then echo "PROBE_INPUT_REFUSE reason=ape-sha256-mismatch got=$got want=$APE_SHA"; exit 2; fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: probe-ape-${{ inputs.replica }}
-          path: candidate/unisacc.com
-          retention-days: 1
-          if-no-files-found: error
-
-  # The candidate tree carries no materialized std (cx/sys etc. come from cx-pkgs), so the macOS job
-  # cannot compile the check itself (run 48144099204: silent rc=1). As in candidate-native.yml, a
-  # read-only Linux job materializes std, cross-compiles the check for osx/x86_64 with the candidate
-  # and ships it with a std tar. The candidate never runs in a job that holds a write token.
+  # Linux materializes std and cross-compiles the check. Only the check and std
+  # may cross jobs; neither runner uploads the private draft launcher.
   build:
-    needs: fetch
     runs-on: ubuntu-24.04
     timeout-minutes: 6
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         timeout-minutes: 2
@@ -90,21 +56,26 @@ jobs:
           ref: ${{ inputs.candidate_sha }}
           persist-credentials: false
           fetch-depth: 1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        timeout-minutes: 2
-        with:
-          name: probe-ape-${{ inputs.replica }}
-          path: candidate
-      - name: Place the pinned launcher
-        timeout-minutes: 1
+      - name: Fetch and pin a runner-local draft launcher
+        timeout-minutes: 3
+        shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_TAG: ${{ inputs.asset_tag }}
           APE_SHA: ${{ inputs.ape_sha256 }}
         run: |
           set -euo pipefail
-          got=$(sha256sum candidate/unisacc.com | cut -d' ' -f1)
-          if [ "$got" != "$APE_SHA" ]; then echo "PROBE_INPUT_REFUSE reason=ape-sha256-mismatch got=$got want=$APE_SHA"; exit 2; fi
-          cp candidate/unisacc.com ./unisacc.com
-          chmod +x ./unisacc.com
+          [[ "$ASSET_TAG" =~ ^probe-[a-zA-Z0-9._-]+$ && "$APE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh release view "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          install -d -m 700 "$RUNNER_TEMP/probe-launcher"
+          gh release download "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --pattern unisacc.com --dir "$RUNNER_TEMP/probe-launcher"
+          printf '%s  %s\n' "$APE_SHA" "$RUNNER_TEMP/probe-launcher/unisacc.com" | shasum -a 256 -c -
+      - name: Place the pinned launcher
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
+          install -m 700 "$RUNNER_TEMP/probe-launcher/unisacc.com" ./unisacc.com
       - uses: ./.github/actions/std-materialize
         timeout-minutes: 3
         with:
@@ -114,13 +85,16 @@ jobs:
         timeout-minutes: 3
         run: |
           set -euo pipefail
-          timeout 120 sh ./unisacc.com -b osx/x86_64 -o candidate/check-stream-pipe tests/check-stream-pipe.cx
-          tar -cf candidate/std-materialized.tar cx/core cx/mem cx/stream cx/sys cx/text ext
-          sha256sum candidate/unisacc.com candidate/check-stream-pipe candidate/std-materialized.tar
+          install -d -m 700 "$RUNNER_TEMP/probe-build"
+          timeout 120 sh ./unisacc.com -b osx/x86_64 -o "$RUNNER_TEMP/probe-build/check-stream-pipe" tests/check-stream-pipe.cx
+          tar -cf "$RUNNER_TEMP/probe-build/std-materialized.tar" cx/core cx/mem cx/stream cx/sys cx/text ext
+          sha256sum "$RUNNER_TEMP/probe-build/check-stream-pipe" "$RUNNER_TEMP/probe-build/std-materialized.tar"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: probe-candidate-${{ inputs.replica }}
-          path: candidate/
+          name: probe-build-${{ inputs.replica }}
+          path: |
+            ${{ runner.temp }}/probe-build/check-stream-pipe
+            ${{ runner.temp }}/probe-build/std-materialized.tar
           retention-days: 1
           if-no-files-found: error
 
@@ -128,6 +102,8 @@ jobs:
     needs: build
     runs-on: macos-15-intel
     timeout-minutes: 6
+    permissions:
+      contents: write
     steps:
       - name: Validate dispatch inputs
         timeout-minutes: 1
@@ -173,21 +149,33 @@ jobs:
             exit 2
           fi
 
-      - name: Receive the pinned candidate from the fetch job
+      - name: Receive the check and materialized std
         timeout-minutes: 2
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: probe-candidate-${{ inputs.replica }}
+          name: probe-build-${{ inputs.replica }}
           path: /tmp/mac-probe-assets
 
-      - name: Verify unisacc.com, unpack std, take the prebuilt check-stream-pipe
-        timeout-minutes: 2
+      - name: Fetch and pin a runner-local draft launcher
+        timeout-minutes: 3
+        shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_TAG: ${{ inputs.asset_tag }}
           APE_SHA: ${{ inputs.ape_sha256 }}
         run: |
           set -euo pipefail
-          printf "%s  %s\n" "$APE_SHA" "/tmp/mac-probe-assets/unisacc.com" | shasum -a 256 -c -
-          chmod +x /tmp/mac-probe-assets/unisacc.com
+          [[ "$ASSET_TAG" =~ ^probe-[a-zA-Z0-9._-]+$ && "$APE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh release view "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          install -d -m 700 "$RUNNER_TEMP/probe-launcher"
+          gh release download "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --pattern unisacc.com --dir "$RUNNER_TEMP/probe-launcher"
+          printf '%s  %s\n' "$APE_SHA" "$RUNNER_TEMP/probe-launcher/unisacc.com" | shasum -a 256 -c -
+      - name: Unpack std and verify the prebuilt check location
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          test ! -e /tmp/mac-probe-assets/unisacc.com
+          chmod +x "$RUNNER_TEMP/probe-launcher/unisacc.com"
           tar -xf /tmp/mac-probe-assets/std-materialized.tar
           test -f cx/sys/fs.cx || { echo "PROBE_INPUT_REFUSE reason=std-not-materialized"; exit 2; }
           chmod +x /tmp/mac-probe-assets/check-stream-pipe
@@ -204,11 +192,12 @@ jobs:
           ASSETS: /tmp/mac-probe-assets
         run: |
           set -euo pipefail
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
           CPU=$(sysctl -n machdep.cpu.brand_string 2>/dev/null | tr '\t\n' '  ' || echo "unknown")
           BOUND_MS=12000
           OUT="receipt.tsv"
           printf "candidate_commit\tape_sha256\trun_id\tattempt\tcell\tstage\tms\tbound_ms\tratio_pct\trc\trunner_cpu\titer\texecutor\tcache\trunner_name\n" > "$OUT"
-          export MAC_PROBE_APE="$ASSETS/unisacc.com"
+          export MAC_PROBE_APE="$RUNNER_TEMP/probe-launcher/unisacc.com"
           WRAP="$ASSETS/ape-wrap.sh"
           printf '#!/bin/sh\nexec sh "$MAC_PROBE_APE" "$@" 2>> "$MAC_PROBE_PROD_STDERR"\n' > "$WRAP"
           chmod +x "$WRAP"
