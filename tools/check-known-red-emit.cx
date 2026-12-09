@@ -1,0 +1,221 @@
+/* Exercise known-red --emit in a small Git repository with a real verify privtree. */
+#pragma cx use cxlib.procrun
+#pragma cx use mem.heap
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use text.text
+
+#define PATH_CAP 4096
+#define TABLE "build/known-red.tsv"
+#define INPUT "tests/payload.txt"
+#define RED "emit-red"
+#define GREEN "emit-green"
+#define MUTATE "emit-mutate"
+#define CASE_NAME "fixture-case"
+#define CHANGED "changed during check"
+#define GREEN_WITNESS "emit-green-witness"
+#define OWNER "fixture-owner"
+#define REASON "fixture failure awaiting repair"
+
+static char temp[PATH_CAP], repo[PATH_CAP], tree[PATH_CAP], work[PATH_CAP], scratch[PATH_CAP];
+static char launcher[PATH_CAP], known_red[PATH_CAP];
+static char base[41], expires[32];
+static int failed;
+static const char empty_table[] = "# check case base fingerprint owner expires reason\n";
+static const char original[] = "original fixture input\n";
+static const char changed[] = CHANGED "\n";
+
+static void ck(int ok, const char *name) {
+    sy_printf("%s\tcheck-known-red-emit.%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) failed++;
+}
+static void diagnostic(const pr_result *r) {
+    sy_eprintf("known-red-emit fixture: child rc=%d %s\n", r->rc, r->why);
+    pr_echo(r);
+}
+static int run_ok(const char *label, char **args, const char *cwd, int seconds) {
+    pr_result r;
+    int ok = !pr_run(label, args, cwd, 0, seconds, &r) && !r.rc && !r.residue;
+    if (!ok) diagnostic(&r);
+    pr_free(&r);
+    return ok;
+}
+static int put(const char *root, const char *leaf, const char *value) {
+    char path[PATH_CAP];
+    return cx_path_join(path, sizeof path, root, leaf) || cx_write(path, value, tx_len(value, 4096));
+}
+static int has_bytes(const char *root, const char *leaf, const char *want) {
+    char path[PATH_CAP];
+    size_t n = 0;
+    if (cx_path_join(path, sizeof path, root, leaf)) return 0;
+    char *bytes = cx_read(path, &n);
+    int ok = bytes && tx_same(bytes, n, want, tx_len(want, 4096));
+    mm_free(bytes);
+    return ok;
+}
+static int copy_into_repo(const char *source) {
+    char dst[PATH_CAP], dir[PATH_CAP];
+    long n = tx_len(source, sizeof dir), slash = n;
+    while (slash > 0 && source[slash - 1] != '/') slash--;
+    if (!n || source[0] == '/' || tx_contains(source, n, "../", 3) ||
+        cx_path_join(dst, sizeof dst, repo, source)) return 1;
+    if (slash > 0 && (cx_fmt(dir, sizeof dir, "%s/%.*s", repo, (int)slash - 1, source) ||
+                      sy_mkdir_all(dir, 0700))) return 1;
+    return sy_copy(source, dst, 0600);
+}
+/* Freeze only the real runner's compiler-resolved source closure. Private copies
+ * avoid following compatibility symlinks back to the live tree during the test. */
+static int copy_runner(void) {
+    char *args[] = {"sh", launcher, "-cx-plan", "tests/run-batch.cx", 0};
+    pr_result r;
+    int ok = !pr_run("runner dependency plan", args, 0, 0, 5, &r) && !r.rc && !r.residue && r.outn;
+    if (!ok) diagnostic(&r);
+    for (long at = 0; ok && at < (long)r.outn;) {
+        long n = tx_chr(r.out + at, (long)r.outn - at, '\n'), off, len;
+        char path[PATH_CAP];
+        if (n < 0 || tx_field(r.out + at, n, '\t', 1, &off, &len) ||
+            tx_copy(path, sizeof path, r.out + at + off, len) || copy_into_repo(path)) {
+            sy_eprintf("known-red-emit fixture: runner dependency from plan row at %ld\n", at);
+            ok = 0;
+        } else at += n + 1;
+    }
+    pr_free(&r);
+    return ok && !copy_into_repo("cxroot.tsv");
+}
+
+static int git_commit(const char *message, int all) {
+    char *add[] = {"git", "add", "--", all ? "." : TABLE, 0};
+    char *commit[] = {"git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--no-gpg-sign", "-qm", (char *)message, 0};
+    return run_ok("stage fixture", add, repo, 5) && run_ok("commit fixture", commit, repo, 5);
+}
+static int get_base(void) {
+    char *args[] = {"git", "rev-parse", "HEAD", 0};
+    pr_result r;
+    int ok = !pr_run("fixture revision", args, repo, 0, 5, &r) && !r.rc && !r.residue &&
+             r.outn == 41 && r.out[40] == '\n' && !tx_copy(base, sizeof base, r.out, 40);
+    if (!ok) diagnostic(&r);
+    pr_free(&r);
+    return ok;
+}
+static int setup(void) {
+    char link[PATH_CAP], build[PATH_CAP];
+    if (cx_path_join(repo, sizeof repo, temp, "repo") || cx_path_join(tree, sizeof tree, temp, "verify") ||
+        cx_path_join(work, sizeof work, tree, "work") || cx_path_join(scratch, sizeof scratch, temp, "scratch") ||
+        cx_path_join(link, sizeof link, repo, "unisacc.com") ||  // lint:allow R1-product populate the private test repo with the selected launcher
+        cx_path_join(build, sizeof build, repo, "build") ||
+        sy_mkdir_all(build, 0700) || sy_mkdir(scratch, 0700) || sy_unsetenv("UNISACC_KNOWN_RED_TABLE") ||
+        sy_setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1) || sy_setenv("GIT_CONFIG_NOSYSTEM", "1", 1) ||
+        sy_setenv("GIT_DEFAULT_HASH", "sha1", 1)) return 0;
+    static const char *git_env[] = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", 0};
+    for (int i = 0; git_env[i]; i++) if (sy_unsetenv(git_env[i])) return 0;
+    char *init[] = {"git", "init", "-q", "--template=", "--object-format=sha1", 0};
+    if (!run_ok("init fixture", init, repo, 5) || !copy_runner()) return 0;
+    /* The same source yields normal green, normal red, or red after a tracked
+     * write. The mutation uses a relative path under run-batch's own cwd. */
+    static const char check[] =
+        "int main(int argc, char **argv) {\n"
+        "    if (argc != 2) return 2;\n"
+        "    if (argv[1][0] == 'g') {\n"
+        "        char witness[4096]; const char *tmp = getenv(\"TMPDIR\");\n"
+        "        if (!tmp || cx_path_join(witness, sizeof witness, tmp, \"" GREEN_WITNESS "\") || cx_write(witness, \"ok\\n\", 3)) return 2;\n"
+        "        printf(\"PASS\\t" CASE_NAME "\\nCHECK_EMIT_FIXTURE\\tfailed=0\\n\"); return 0;\n"
+        "    }\n"
+        "    if (argv[1][0] == 'm' && cx_write(\"" INPUT "\", \"" CHANGED "\\n\", sizeof(\"" CHANGED "\\n\") - 1)) return 2;\n"
+        "    printf(\"FAIL\\t" CASE_NAME "\\nCHECK_EMIT_FIXTURE\\tfailed=1\\n\"); return 1;\n"
+        "}\n";
+#define BATCH(id, mode) id "\tIMPLEMENTED\tinterfaces\ttests/probe.cx\tSOURCE\tlnx/x86_64\t10\t-\ttests/probe.cx\t" mode "\t" id "\trc0:CHECK_EMIT_FIXTURE\tproduct\tcommit\n"
+#define COVER(id) id "\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttests/probe.cx\n"
+    if (put(repo, "tests/probe.cx", check) || put(repo, INPUT, original) || put(repo, TABLE, empty_table) ||
+        put(repo, ".gitignore", "/unisacc.com\n") || sy_symlink(launcher, link) ||
+        put(repo, "tests/batches.tsv",
+            "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n"
+            BATCH(RED, "red") BATCH(GREEN, "green") BATCH(MUTATE, "mutate")) ||
+        put(repo, "tests/coverage.tsv", "id\tlayer\timplementation\texpected_or_gap\tsource\n"
+            COVER(RED) COVER(GREEN) COVER(MUTATE)) || !git_commit("fixture inputs", 1) || !get_base()) return 0;
+    char *make[] = {"sh", launcher, "tools/privtree.cx", "--", "make", "--repo", repo, "--rev", base,
+        "--branch", "main", "--kind", "verify", "--out", tree, "--no-materialize-std", 0};
+    if (!run_ok("make verify privtree", make, 0, 15)) return 0;
+    /* The older verify builder leaves launcher installation to its caller. */
+    char actual[PATH_CAP];
+    sy_stat_t st;
+    if (cx_path_join(link, sizeof link, work, "unisacc.com")) return 0;  // lint:allow R1-product private runner needs the selected fixture launcher
+    int rc = sy_lstat(link, &st);
+    if (rc && (rc != -ENOENT || sy_symlink(launcher, link))) return 0;
+    return sy_realpath(link, actual, sizeof actual) >= 0 && tx_eqz(actual, launcher) &&
+           !cx_fmt(expires, sizeof expires, "%ld", sy_wall_s() + 3600);
+}
+
+static int hex64(const char *s) {
+    for (int i = 0; i < 64; i++) {
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0;
+    }
+    return 1;
+}
+static int proposal(const pr_result *r, char row[512]) {
+    char prefix[128], tail[128];
+    if (cx_fmt(prefix, sizeof prefix, RED "\t" CASE_NAME "\t%s\t", base) ||
+        cx_fmt(tail, sizeof tail, "\t" OWNER "\t%s\t" REASON "\n", expires)) return 0;
+    long a = tx_len(prefix, sizeof prefix), b = tx_len(tail, sizeof tail);
+    return r->outn == (size_t)(a + 64 + b) && tx_same(r->out, a, prefix, a) && hex64(r->out + a) &&
+           tx_same(r->out + a + 64, b, tail, b) && !tx_copy(row, 512, r->out, r->outn);
+}
+static int emit(const char *path, const char *id, const char *refusal, char row[512]) {
+    char *args[] = {"sh", launcher, known_red, "--", "--emit", base, (char *)path, (char *)id,
+        OWNER, expires, REASON, 0};
+    char tmp_env[PATH_CAP + 7];
+    if (cx_fmt(tmp_env, sizeof tmp_env, "TMPDIR=%s", scratch)) return 0;
+    char *env[] = {tmp_env, 0};
+    pr_result r;
+    int ok = !pr_run("known-red emit", args, repo, env, 20, &r) && !r.residue;
+    if (ok && refusal) {
+        char line[128];
+        ok = r.rc == 2 && !r.outn && r.err && !cx_fmt(line, sizeof line, "REFUSE\tknown-red\t%s\n", refusal) &&
+             tx_contains(r.err, r.errn, line, tx_len(line, sizeof line));
+    } else if (ok) ok = !r.rc && proposal(&r, row);
+    if (!ok) diagnostic(&r);
+    pr_free(&r);
+    return ok;
+}
+static void cases(void) {
+    char row[512], alias[PATH_CAP];
+    int proposed = emit(tree, RED, 0, row);
+    ck(proposed && has_bytes(repo, TABLE, empty_table), "proposes-one-row-without-writing-table");
+    ck(!cx_path_join(alias, sizeof alias, tree, ".") && emit(alias, RED, "noncanonical-privtree", 0),
+       "noncanonical-tree-refused-without-row");
+    ck(!put(work, INPUT, changed) && emit(tree, RED, "noncanonical-privtree", 0), "dirty-tree-refused-before-executing");
+    if (put(work, INPUT, original)) { ck(0, "restore-private-fixture-input"); return; }
+    ck(emit(tree, GREEN, "no-failure", 0) && has_bytes(scratch, GREEN_WITNESS, "ok\n"), "green-refused-without-row");
+    int installed = proposed && !put(repo, TABLE, row) && git_commit("register proposed row", 0);
+    ck(installed && emit(tree, RED, "no-renewal", 0), "listed-case-refused-without-row");
+    int removed = installed && !put(repo, TABLE, empty_table) && git_commit("remove proposed row", 0);
+    ck(removed && emit(tree, RED, "no-renewal", 0), "historical-case-refused-after-removal");
+    ck(has_bytes(work, INPUT, original) && emit(tree, MUTATE, "emit-unmeasured-or-tree-changed", 0) &&
+       has_bytes(work, INPUT, changed) && has_bytes(repo, INPUT, original),
+       "tracked-input-changed-by-batch-refused-without-row");
+}
+
+static int detach_git_entry(const char *dir, const char *saved) {
+    char dot[PATH_CAP], dst[PATH_CAP];
+    if (cx_path_join(dot, sizeof dot, dir, ".git") || cx_path_join(dst, sizeof dst, temp, saved)) return 1;
+    sy_stat_t st;
+    int rc = sy_lstat(dot, &st);
+    return rc == -ENOENT ? 0 : rc || sy_rename(dot, dst);
+}
+
+int main(void) {
+    if (sy_realpath("unisacc.com", launcher, sizeof launcher) < 0 ||
+        sy_realpath("tools/known-red.cx", known_red, sizeof known_red) < 0 ||
+        sy_mkdtemp("/tmp", "check-known-red-emit-", temp, sizeof temp)) ck(0, "private-directory");
+    else {
+        if (setup()) cases();
+        else ck(0, "fixture-setup");
+        ck(!detach_git_entry(repo, "fixture-repo-gitdir") && !detach_git_entry(work, "fixture-work-gitfile") &&
+           !cx_rmtree(temp), "private-cleanup");
+    }
+    sy_printf("CHECK_KNOWN_RED_EMIT\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}

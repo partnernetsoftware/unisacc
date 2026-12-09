@@ -16,8 +16,8 @@
 #define CAP (8 * 1024 * 1024)
 #define START(s, lit) tx_prefixz((s), (lit), sizeof(lit) - 1)
 
-struct row { char *f[7]; };
-struct report { const char *check; char *text; int rc; };
+struct row { char *f[7]; int introduced; };
+struct report { const char *check; char *text; int rc; char marker[256]; };
 static long now;
 
 static int refuse(const char *why) {
@@ -161,24 +161,36 @@ static int load_rows(char *s, struct row rows[], int cap) {
 
 /* Ignore infrastructure timing/footer bytes. If the reported failed count differs
  * from the named lines, those lines include nested assertions or incomplete output. */
-static int named_failures(char *text) {
-    int count = 0, unframed = 0;
+static int named_failures(struct report *r) {
+    int count = 0, unframed = 0, summaries = 0;
     long summary = -1;
-    for (char *p = text; *p; ) {
+    long marker_len = tx_len(r->marker, sizeof r->marker);
+    for (char *p = r->text; *p; p = next_line(line_end(p))) {
         char *e = line_end(p), key[256];
         if (named(p, e, key) < 0) count++;
         if (START(p, "FAIL ")) unframed = 1;
-        if (START(p, "CHECK_")) {
+        int summary_line = marker_len ? tx_prefix(p, e - p, r->marker, marker_len) &&
+            (p[marker_len] == '\t' || p[marker_len] == ' ') : START(p, "CHECK_");
+        if (summary_line) {
             const char *q = seek(p, e - p, "failed=");
-            if (q && q < e) {
-                char *tail;
-                long v;
-                if (!tx_strtol_r(q + 7, &tail, 10, &v) && (tail == e || separator(*tail))) summary = v;
+            if (!q || (q != p && q[-1] != '\t' && q[-1] != ' ')) continue;
+            char *tail;
+            long v;
+            if (digit(q[7]) && !tx_strtol_r(q + 7, &tail, 10, &v) && (tail == e || separator(*tail))) {
+                summary = v;
+                summaries++;
             }
         }
-        p = next_line(e);
     }
-    return unframed || (summary >= 0 && summary != count) ? 0 : count;
+    return unframed || summaries != 1 || summary != count ? 0 : count;
+}
+static void case_digest(const struct report *r, const char *key, const char *log_sha, char out[65]) {
+    char frame[640];
+    if (cx_fmt(frame, sizeof frame, "known-red-v2\t%d\t%s\t%s\t%s\n", r->rc, r->check, key, log_sha)) {
+        refuse("fingerprint-identity-too-long");
+        exit(2);
+    }
+    cx_sha256_hex(frame, (size_t)tx_len(frame, sizeof frame), out);
 }
 
 struct output { struct row *rows; int n; int mode; const char *base, *owner, *expires, *reason, *history; };
@@ -203,31 +215,32 @@ static int evaluate(struct report *r, struct output *o) {
         printf("UNKNOWN\t%s\trc=%d\n", r->check, r->rc);
         return 1;
     }
-    int rc = 0, count = named_failures(p);
+    int rc = 0, count = r->rc ? named_failures(r) : 0;
     if (!r->rc && o->mode) {
         if (o->mode == 1) { printf("GREEN\t%s\n", r->check); return 0; }
         return refuse("no-failure");
     }
-    if (r->rc && !count) {
-        char sum[65]; digest(p, p + tx_len(p, CAP + 1), sum);
-        return outcome(o, r->check, "*", sum);
+    char log_sha[65];
+    if (r->rc) {
+        digest(p, p + tx_len(p, CAP + 1), log_sha);
+        if (!count) {
+            char sum[65];
+            case_digest(r, "*", log_sha, sum);
+            return outcome(o, r->check, "*", sum);
+        }
     }
-    const char *prev = p;
     while (*p) {
         char *e = line_end(p), *next = next_line(e), key[256];
         int kind = named(p, e, key);
         if (kind < 0 && r->rc) {
-            char candidate[256], sum[65];
-            char *q = next;
-            while (*q && !named(q, line_end(q), candidate)) q = next_line(line_end(q));
-            digest(prev, q, sum);
+            char sum[65];
+            case_digest(r, key, log_sha, sum);
             int x = outcome(o, r->check, key, sum);
             if (x > rc) rc = x;
         } else if (kind > 0 && r->rc && find(o->rows, o->n, r->check, key)) {
             int x = outcome(o, r->check, key, 0);
             if (x > rc) rc = x;
         }
-        if (kind) prev = next;
         p = next;
     }
     if (!r->rc) for (int i = 0; i < o->n; i++) if (tx_eqz(o->rows[i].f[0], r->check)) rc |= outcome(o, r->check, o->rows[i].f[1], 0);
@@ -257,8 +270,15 @@ static int batch_report(char *p, struct report *r, char id[256]) {
     if (tx_eqz(batch.status, "UNKNOWN") || batch.transport) code = 124;
     else if (tx_eqz(batch.status, "PASS")) { if (code) return -1; }
     else if (!code) code = 125;
+    char *tail = next_line(line_end(result));
+    if (*tail && code != 124) {
+        char timing[288];
+        if (cx_fmt(timing, sizeof timing, "BATCH_TIMING\tid=%s\t", id) ||
+            !tx_prefixz(tail, timing, tx_len(timing, sizeof timing)) || *next_line(line_end(tail))) return -1;
+    }
     *headers = 0;
     r->check = id; r->text = p; r->rc = code >= 0 && code < 256 ? code : 125;
+    if (tx_copy(r->marker, sizeof r->marker, batch.marker, tx_len(batch.marker, sizeof batch.marker))) return -1;
     return 0;
 }
 
@@ -270,6 +290,70 @@ static int git_line(const char *work, char **args, const char *want) {
     pr_free(&r);
     return ok;
 }
+
+/* Trust the reviewed Git history, not a working-tree row or a renewed deadline.
+ * Follow the integrator's first-parent history, including each merge's imports. */
+static int read_head(char head[41]) {
+    char *cmd[] = {"git", "rev-parse", "--verify", "HEAD", 0};
+    pr_result r;
+    int ok = !pr_run("known-red head", cmd, 0, 0, 4, &r) && !r.rc && r.outn == 41 &&
+        r.out[40] == '\n' && !tx_copy(head, 41, r.out, 40) && hex(head, 40);
+    pr_free(&r);
+    return ok;
+}
+static int table_at_head(const char *head, const char *work) {
+    sy_stat_t st;
+    char path[128];
+    if (sy_lstat(TABLE, &st) || st.kind != 'f' || cx_fmt(path, sizeof path, "%s:%s", head, TABLE)) return 0;
+    char *cmd[] = {"git", "--no-replace-objects", "cat-file", "blob", path, 0};
+    pr_result r;
+    int ok = !pr_run("known-red committed table", cmd, 0, 0, 4, &r) && !r.rc && tx_same(work, tx_len(work, CAP + 1), r.out, r.outn);
+    pr_free(&r);
+    return ok;
+}
+static int read_history(char *head, pr_result *r) {
+    char *shallow[] = {"git", "rev-parse", "--is-shallow-repository", 0};
+    if (!git_line(0, shallow, "false")) return 0;
+    char *cmd[] = {"git", "--no-replace-objects", "--no-pager", "log", "--first-parent", "--reverse",
+        "--diff-merges=first-parent", "--root", "--format=%x1e%H%x09%ct", "--no-ext-diff", "--no-color",
+        "--no-renames", "-p", head, "--", TABLE, 0};
+    return !pr_run("known-red history", cmd, 0, 0, 5, r) && !r->rc && r->outn <= CAP;
+}
+static int validate_history(char *history, struct row *rows, int n) {
+    if (!history) return !n;
+    char first[41] = {0};
+    long epoch = 0;
+    int seen = 0;
+    long deadline = sy_now_ms() + 20000;
+    for (char *p = history; *p && seen < n; p = next_line(line_end(p))) {
+        char *e = line_end(p);
+        if (*p == 30) {
+            char *tail;
+            if (e - p < 43 || p[41] != '\t' || tx_copy(first, sizeof first, p + 1, 40) || !hex(first, 40) ||
+                tx_strtol_r(p + 42, &tail, 10, &epoch) || tail != e || epoch <= 0 || epoch > now) return 0;
+            continue;
+        }
+        if (*p != '+' || !epoch) continue;
+        char check[256], key[256];
+        long off, len, width = e - p - 1;
+        const char *row = p + 1;
+        if (tx_field(row, width, '\t', 0, &off, &len) || tx_copy(check, sizeof check, row + off, len) ||
+            tx_field(row, width, '\t', 1, &off, &len) || tx_copy(key, sizeof key, row + off, len)) continue;
+        struct row *r = find(rows, n, check, key);
+        if (!r || r->introduced) continue;
+        if (tx_fields(row, width, '\t') != 7) return 0;
+        for (int i = 2; i < 7; i++)
+            if (tx_field(row, width, '\t', i, &off, &len) || !tx_same(row + off, len, r->f[i], tx_len(r->f[i], CAP))) return 0;
+        long expiry;
+        if (!number(r->f[5], &expiry) || expiry <= epoch || expiry > epoch + WEEK || sy_now_ms() >= deadline) return 0;
+        char *ancestor[] = {"git", "--no-replace-objects", "merge-base", "--is-ancestor", r->f[2], first, 0};
+        if (!git_line(0, ancestor, 0)) return 0;
+        r->introduced = 1;
+        seen++;
+    }
+    return seen == n;
+}
+
 static int canonical(const char *work, const char *gitdir, const char *base) {
     char *dir[] = {"git", "rev-parse", "--absolute-git-dir", 0};
     char *head[] = {"git", "rev-parse", "--verify", "HEAD", 0};
@@ -305,22 +389,20 @@ static int emit(char **args, struct output *o) {
         "sh", launcher, "tests/run-batch.cx", "--", work, logdir, (char *)check, 0};
     pr_result r;
     int transport = pr_run("known-red batch", av, work, 0, 65, &r);
-    int rc = 2;
-    if (!transport && r.outn <= CAP && canonical(work, gitdir, base)) {
+    int clean = !transport && r.outn <= CAP && canonical(work, gitdir, base);
+    if (cx_rmtree(logdir)) { pr_free(&r); return refuse("output-cleanup"); }
+    int rc;
+    if (clean) {
         struct report report; char id[256];
         if (r.out && !batch_report(r.out, &report, id) && tx_eqz(id, check)) {
-            char *git[] = {"git", "log", "--full-history", "--no-ext-diff", "--no-color", "-p", "--", TABLE, 0};
-            pr_result h;
-            if (!pr_run("known-red history", git, 0, 0, 5, &h) && !h.rc && h.outn <= CAP) {
-                o->history = h.out ? h.out : "";
-                o->base = base; o->owner = args[3]; o->expires = args[4]; o->reason = args[5];
-                rc = evaluate(&report, o);
-            } else rc = refuse("history-unavailable");
-            pr_free(&h);
-        } else rc = refuse("missing-batch-result");
+            o->base = base; o->owner = args[3]; o->expires = args[4]; o->reason = args[5];
+            rc = evaluate(&report, o);
+        } else {
+            pr_refuse("known-red", "batch-result", &r);
+            rc = refuse("missing-batch-result");
+        }
     } else rc = refuse("emit-unmeasured-or-tree-changed");
     pr_free(&r);
-    if (cx_rmtree(logdir)) return refuse("output-cleanup");
     return rc;
 }
 
@@ -339,11 +421,22 @@ int main(int argc, char **argv) {
     int emitting = argc == 8 && tx_eqz(argv[1], "--emit");
     if (!emitting && (argc < 3 || !tx_eqz(argv[1], "--judge"))) return refuse("usage: --judge LOG... | --emit BASE PRIVTREE CHECK OWNER EXPIRES REASON");
     const char *table = sy_env("UNISACC_KNOWN_RED_TABLE");
-    char *s = text_file(!emitting && table && *table ? table : TABLE);
-    struct row rows[256];
-    int n = s ? load_rows(s, rows, 256) : -1;
+    if (table && *table) return refuse("table-override-refused");
+    if (sy_env("GIT_DIR") || sy_env("GIT_WORK_TREE") || sy_env("GIT_COMMON_DIR") || sy_env("GIT_INDEX_FILE"))
+        return refuse("git-context-override-refused");
+    char head[41], *s = text_file(TABLE);
+    if (!s || !read_head(head) || !table_at_head(head, s)) { mm_free(s); return refuse("uncommitted-baseline"); }
+    struct row rows[256] = {0};
+    int n = load_rows(s, rows, 256);
     if (n < 0) { mm_free(s); return refuse("invalid-baseline"); }
-    struct output o = {0}; o.rows = rows; o.n = n;
+    pr_result history = {0};
+    if ((n || emitting) && !read_history(head, &history)) {
+        pr_free(&history); mm_free(s); return refuse("history-unavailable");
+    }
+    if (n && !validate_history(history.out, rows, n)) {
+        pr_free(&history); mm_free(s); return refuse("baseline-history-mismatch");
+    }
+    struct output o = {0}; o.rows = rows; o.n = n; o.history = history.out ? history.out : "";
     int rc = 0;
     if (emitting) { o.mode = 2; rc = emit(argv + 2, &o); }
     else for (int i = 2; i < argc; i++) {
@@ -356,6 +449,7 @@ int main(int argc, char **argv) {
         if (v > rc) rc = v;
         mm_free(raw);
     }
+    pr_free(&history);
     mm_free(s);
     return rc;
 }
