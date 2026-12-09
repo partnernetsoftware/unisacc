@@ -23,6 +23,7 @@ description: 对执行者交付做对抗复核并裁决能否落库时调用;覆
   - 确有不可覆盖项时用 `--allow-uncovered` 并配 `--adjudicated` 写明裁定理由。原因:豁免要留痕,不能静默。
   - 贴 `MUTATION_GATE` 与 `MUTATION_COVERAGE` 行。
 - 断言只迁移不删;无新开关时行为逐字节对拍;冷环境耗时测三次。
+- 送审信封固定五项,缺一项不起守门员,直接退回(2026-12-09,依据 fable 统计:34 份复核约 41% 需第二轮,至少 11 份缺作者自证):(a) 先红原行;(b) 夹具名清单;(c) /tmp 清单差;(d) mutation-gate `--select guard` 回执路径与 `MUTATION_GATE` 行(guard_survived 须为 0,新守卫为 0 时写明);(e) COMMIT_OWN_DRY 行。并发与锁语义的改动另附双进程夹具(持锁见证、inode 核对)。
 - 新增行家目录绝对路径命中 0(`tools/no-home-path.cx --staged`)。
 - 回报由 `tools/handoff-check.cx` 生成,编排者只收其输出,执行者自述的"完成""无回归""既有失败"不作证据:
   - 末行 `HANDOFF passed= failed= unmeasured= deferred= review=`;rc 0 才算干净,rc 1 有失败,rc 3 有未测、延后或待复核项,逐项处理不得略过。

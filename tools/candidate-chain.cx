@@ -1954,9 +1954,9 @@ static void cc_verify_native(const char *root, const char *outdir) {
         if (t != 0 || r.rc != 0) die("REFUSE stale native translation: a registered model of exec/facts/native-nets.tsv is not in the final package (regenerate: tools/native-inc.cx --write --pkg PKG)", pkg);
     }
 }
-static void cc_verify_final_pack(const char *root, const char *snap, const char *outdir) {
+static void cc_verify_final_pack(const char *root, const char *snap, const char *outdir, int check_tape) {
     cc_verify_native(root, outdir);
-    if (!cc_snap_requires_tape(snap)) return;
+    if (!check_tape || !cc_snap_requires_tape(snap)) return;
     char release_pkg[4400], pbody[4400], final_ape[4400], c1[4400], e2_out[4400], e1_out[4400], cmd[14000];
     if (cx_fmt(release_pkg, sizeof release_pkg, "%s/compiler.p4.pkg", outdir) ||
         cx_fmt(pbody, sizeof pbody, "%s/ape-final/p3-package.body", outdir) ||
@@ -2285,8 +2285,9 @@ static void cc_write_v3_chain_receipt(const char *outdir, const char *rev, int v
               got.candidate_sha, got.inputs_sha, got.output_sha, got.binding_sha, (long long)got.ts);
     rc_verified_free(&got);
 }
-static void pack_inputs(const char *outdir, char paths[6][4400], int write) {
+static void pack_inputs(const char *outdir, char paths[6][4400], int write, char identity[65]) {
     static char rows[60000];
+    char keys[6][132] = {{0}};
     long used = 0; int i;
     for (i = 0; i < 6; i++) {
         const char *slug = g_pk_slug[i], *lv = "none";
@@ -2306,6 +2307,7 @@ static void pack_inputs(const char *outdir, char paths[6][4400], int write) {
             as = rt ? strstr(rt, "\nartifact_sha\t") : 0;
             if (!rt || !strstr(rt, "\nphase\tg2\n") || !strstr(rt, needle) || !as || strlen(as + 14) < 65 || as[14 + 64] != '\n') { free(rt); die("REFUSE pack input has no g2 receipt for its target", rec); }
             memcpy(art, as + 14, 64); art[64] = 0; free(rt);
+            if (identity && cx_fmt(keys[i], sizeof keys[i], "%s\t%s", sha, art)) die("pack input identity", rec);
             legacy[0] = 0;
             if (i == 1) { if (cx_fmt(legacy, sizeof legacy, "%s/fixedpoint/g3/lnx-x86_64/entry.elf", outdir)) die("path", "l64"); }
             else if (!lnx && chain_work[0]) { if (pack_slice(legacy, sizeof legacy, slug)) die("path", slug); }
@@ -2325,12 +2327,52 @@ static void pack_inputs(const char *outdir, char paths[6][4400], int write) {
         sy_printf("%s", rows + used);
         used += m;
     }
+    if (identity && sy_sha256_hex((const char *)keys, sizeof keys, identity))
+        die("pack input digest", outdir);
     if (write) {
         char file[4400], tmp[4500];
         if (cx_fmt(file, sizeof file, "%s/pack-inputs.tsv", outdir) || cx_fmt(tmp, sizeof tmp, "%s.new", file) ||
             cx_write(tmp, rows, (size_t)used) || sy_rename(tmp, file)) die("pack inputs evidence", outdir);
     }
 }
+
+/* Seal bytes, not a verdict. The verifier recomputes the same record before
+ * and after running the release checks. */
+static void cc_pack_build_receipt(const char *outdir, const char *rev, const char *pkg,
+                                  const char *cm64, const char *cmarm, const char *slices,
+                                  int write, char ape_sha[65]) {
+    static const char *const files[] = {
+        "chain-tools.identity", "pack-inputs.tsv", "compiler.p4.pkg",
+        "ape-final/p3-package.body", "ape-final/unisacc-next.com", "ape-final/ape-receipt.txt"
+    };
+    char receipt[4400], path[4400], digests[6][65], p3_sha[65], cm64_sha[65], cmarm_sha[65], want[1000];
+    if (cx_fmt(receipt, sizeof receipt, "%s/pack-build.receipt", outdir)) die("path", "pack-build receipt");
+    if (!write && (!ck_done(outdir, "pack-build") || sy_exists(receipt) != 1))
+        die("REFUSE pack-verify missing pack-build receipt", receipt);
+    if (!cm64 || !cmarm || pack_file_sha(pkg, p3_sha) ||
+        pack_file_sha(cm64, cm64_sha) || pack_file_sha(cmarm, cmarm_sha))
+        die("REFUSE pack-build input unreadable", outdir);
+    for (int i = 0; i < 6; i++) {
+        if (cx_fmt(path, sizeof path, "%s/%s", outdir, files[i]) || pack_file_sha(path, digests[i]))
+            die("REFUSE pack-build material unreadable", files[i]);
+    }
+    if (cx_fmt(want, sizeof want,
+               "pack-build-v1\nrev\t%s\nslices\t%s\np3\t%s\nmanager-x64\t%s\nmanager-arm64\t%s\n"
+               "tools\t%s\npack-inputs\t%s\np4\t%s\nbody\t%s\nape\t%s\nape-receipt\t%s\n",
+               rev, slices, p3_sha, cm64_sha, cmarm_sha, digests[0], digests[1],
+               digests[2], digests[3], digests[4], digests[5])) die("pack-build receipt bound", receipt);
+    if (write) {
+        if (sy_write_atomic(receipt, want, (long)strlen(want), 0644)) die("write pack-build receipt", receipt);
+    } else {
+        size_t n = 0;
+        char *have = cx_read(receipt, &n);
+        int ok = have && n == strlen(want) && !memcmp(have, want, n);
+        free(have);
+        if (!ok) die("REFUSE pack-build receipt material or input digest mismatch", receipt);
+    }
+    if (ape_sha && mm_copy(ape_sha, 65, digests[4], 65)) die("pack-build APE digest", receipt);
+}
+
 static int wf_prepare_gen(const char *root, const char *outdir, const char *helper, int gen, const char *snap, const char *pkg, const char *ctor, const char *objs) {
     char wft[4400], nout[4400], tmpl[4400], rec[4400], saved[4400], ptag[80];
     char *v[16];
@@ -2600,11 +2642,14 @@ static void load_chain_phases(const char *root) {
 }
 static const char *until_phase;
 /* A bounded call for cache-manager or pack walks only pack's ancestors. */
-static int pack_path_of(const char *until) { return until && (tx_eqz(until, "cache-manager") || tx_eqz(until, "pack")); }
+static int pack_phase(const char *phase) {
+    return phase && (tx_eqz(phase, "pack-build") || tx_eqz(phase, "pack"));
+}
+static int pack_path_of(const char *until) { return pack_phase(until) || (until && tx_eqz(until, "cache-manager")); }
 /* Index of the first phase a --recheck-only before UNTIL finds unfinished, or -1.
    compare: every earlier phase. pack: its ancestors only (g3 and compare are a lane of their own). */
 static int recheck_unfinished(const char *outdir, const char *until) {
-    int limit = chain_phase_index(until), for_pack = tx_eqz(until, "pack");
+    int limit = chain_phase_index(until), for_pack = pack_phase(until);
     for (int pi = 0; pi < limit; pi++) if ((!for_pack || g_pack_anc[pi] == 1) && !ck_done(outdir, g_phases[pi])) return pi;
     return -1;
 }
@@ -3510,7 +3555,7 @@ static void chain_memo(const char *until, const char *outdir) {
     if (!file && !id) return;
     if (!file || !file[0] || !id || !id[0]) { chain_memo_off("incomplete-memo-environment"); return; }
     if (!until) { chain_memo_off("unbounded-call"); return; }
-    if ((tx_eqz(until, "compare") || tx_eqz(until, "pack")) && !recheck_consume(outdir, until, id)) { chain_memo_off("no-current-full-recheck-before-compare-or-pack"); return; }
+    if ((tx_eqz(until, "compare") || pack_phase(until)) && !recheck_consume(outdir, until, id)) { chain_memo_off("no-current-full-recheck-before-compare-or-pack"); return; }
     if (sm_open(file, id)) { chain_memo_off("memo-unavailable"); return; }
     /* The two derived memos (verify-context verdict, closure-list plan) are off unless the runner
        asks for them: both tools also depend on host state the listing cannot see (see docs). */
@@ -4179,7 +4224,7 @@ static void watch_start(const char *root,const char *dir,const char *baseline) {
    generation) are not rows here. */
 enum { MS_SNAP, MS_BOOT, MS_BUILD, MS_CTX, MS_HOST, MS_LIST, MS_WARMUP, MS_SELECT, MS_WAVE, MS_FINAL,
        MS_ROUTES, MS_P3, MS_POST_P3, MS_GEN1_LNX, MS_WF_PREPARE, MS_GEN1_FRONT, MS_SPAN_PREP,
-       MS_GEN1_TAIL, MS_GEN1_SIX, MS_LNX_PAIR, MS_FIXEDPOINT, MS_GSLICE, MS_LEAVE, MS_CACHE_MANAGER, MS_PACK };
+       MS_GEN1_TAIL, MS_GEN1_SIX, MS_LNX_PAIR, MS_FIXEDPOINT, MS_GSLICE, MS_LEAVE, MS_CACHE_MANAGER, MS_PACK_BUILD, MS_PACK };
 typedef struct { const char *id, *also; int kind, a, b, pack_skip; } main_step;
 static const main_step g_main_steps[] = {
     {"snap", 0, MS_SNAP, 0, 0, 0},
@@ -4232,6 +4277,7 @@ static const main_step g_main_steps[] = {
     {0, 0, MS_LEAVE, 1, 0, 0},
     {"cache-manager", 0, MS_CACHE_MANAGER, 0, 0, 0},
     {0, 0, MS_LEAVE, 2, 0, 0},
+    {"pack-build", 0, MS_PACK_BUILD, 0, 0, 0},
     {"pack", 0, MS_PACK, 0, 0, 0},
 };
 #define MAIN_STEP_COUNT ((int)(sizeof g_main_steps / sizeof g_main_steps[0]))
@@ -4366,7 +4412,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc == 5 && tx_eqz(argv[1], "--pack-verify-fixture")) {
-        cc_verify_final_pack(argv[2], argv[3], argv[4]);
+        cc_verify_final_pack(argv[2], argv[3], argv[4], 1);
         return 0;
     }
     if ((argc == 6 || (argc == 7 && tx_eqz(argv[6], "--release-models"))) &&
@@ -4517,7 +4563,7 @@ int main(int argc, char **argv) {
             /* fixture entry: --pack-inputs OUT WORK, resolves and checks the six pack inputs exactly as pack does; writes nothing */
             static char pin[6][4400];
             tx_copy(chain_work, (long)sizeof chain_work, argv[i + 2], tx_len(argv[i + 2], 4000));
-            pack_inputs(argv[i + 1], pin, 0);
+            pack_inputs(argv[i + 1], pin, 0, 0);
             sy_printf("PACK_INPUTS\tcount=6\twritten=0\n");
             return 0;
         }
@@ -4692,7 +4738,7 @@ int main(int argc, char **argv) {
         const char *ih = sy_env("UNISACC_IDENT_HELPER");
         if ((!ih || !*ih) && (cx_fmt(helpa, sizeof helpa, "%s/build/identity-helper", outdir) || fsize(helpa) < 0) && (cx_fmt(helpb, sizeof helpb, "%s/ctx/identity-helper", outdir) || fsize(helpb) < 0))
             die("REFUSE UNISACC_IDENT_HELPER unset and no prebuilt identity-helper in the chain", outdir);
-        if ((!until_phase || tx_eqz(until_phase, "pack")) && (!cm64 || !cmarm)) {
+        if ((!until_phase || pack_phase(until_phase)) && (!cm64 || !cmarm)) {
             /* No explicit managers: the chain builds them in phase cache-manager, which needs the source in the private src tree,
                or on --resume reuses the already completed in-chain cache-manager phase outputs. */
             char csrc[4400], cmx[4400], cma[4400];
@@ -4711,8 +4757,8 @@ int main(int argc, char **argv) {
         /* Only for the two phases that require it, only when everything before them is complete:
            the walk below then re-checks and cannot construct. */
         int limit = until_phase ? chain_phase_index(until_phase) : -1;
-        if (!resume || lane_phase || ntouch || !until_phase || (!tx_eqz(until_phase, "compare") && !tx_eqz(until_phase, "pack")) || limit < 0)
-            die("REFUSE --recheck-only needs --resume --until compare|pack", until_phase);
+        if (!resume || lane_phase || ntouch || !until_phase || (!tx_eqz(until_phase, "compare") && !pack_phase(until_phase)) || limit < 0)
+            die("REFUSE --recheck-only needs --resume --until compare|pack-build|pack", until_phase);
         /* compare: every earlier phase. pack: its ancestors only (g3 and compare are a lane of their own). */
         int open = recheck_unfinished(outdir, until_phase);
         if (open >= 0) die("REFUSE --recheck-only before an unfinished phase", g_phases[open]);
@@ -4940,7 +4986,7 @@ int main(int argc, char **argv) {
     const int kernel_g2 = resume && until_phase && tx_eqz(until_phase, "kernels-g2");
     for (int si = 0; si < MAIN_STEP_COUNT; si++) {
     const main_step *st = &g_main_steps[si];
-    if (pack_step_fixture && st->kind != MS_PACK) continue;
+    if (pack_step_fixture && st->kind != MS_PACK_BUILD && st->kind != MS_PACK) continue;
     if (pack_path && st->pack_skip) continue;
     /* A g2 kernel uses its own Linux x64 constructor, never a g3 slice. */
     if (kernel_g2 && st->kind == MS_LNX_PAIR && st->a == 3) continue;
@@ -5311,12 +5357,12 @@ int main(int argc, char **argv) {
     /* From here on nothing may rest on the memo: compare and pack are full re-checks. */
     if (st->a == 0) {
         recheck_leave(outdir, "compare");
-        if (!sm_enabled() || !until_phase || !tx_eqz(until_phase, "pack")) chain_memo_off("reached-compare");
+        if (!sm_enabled() || !pack_phase(until_phase)) chain_memo_off("reached-compare");
     } else if (st->a == 1) {
         recheck_leave(outdir, "cache-manager");
         chain_memo_off("reached-cache-manager");
     } else {
-        recheck_leave(outdir, "pack");
+        recheck_leave(outdir, until_phase && tx_eqz(until_phase, "pack-build") ? "pack-build" : "pack");
         chain_memo_off("reached-pack");
     }
     } break;
@@ -5349,11 +5395,23 @@ int main(int argc, char **argv) {
         }
     }
     } break;
-    case MS_PACK: {
-    if (!(resume && ck_done(outdir, "pack"))) {
+    case MS_PACK_BUILD: {
+    if (resume && ck_done(outdir, "pack-build")) {
+        sy_printf("RESUME\tpack-build\n");
+        if (until_phase && tx_eqz(until_phase, "pack-build")) {
+            char pin[6][4400], slices[65];
+            pack_inputs(outdir, pin, 0, slices);
+            cc_pack_build_receipt(outdir, rev, pkg, cm64, cmarm, slices, 0, 0);
+            sy_printf("CANDIDATE_CHAIN\tstatus=UNTIL\tphase=pack-build\n");
+            return 0;
+        }
+    } else {
+        if (resume && until_phase && tx_eqz(until_phase, "pack"))
+            die("REFUSE pack-verify missing pack-build receipt", outdir);
         long t0 = sy_now_ms();
         char ape_tool[4400], packed[4400], release_pkg[4400], model_tool[4400];
         static char pin[6][4400];
+        char slices[65];
         char *win64 = pin[0], *lnx64 = pin[1], *lnxarm = pin[2], *osx64 = pin[3], *osxarm = pin[4], *winarm = pin[5];
         char *v[24];
         int n = 0;
@@ -5366,7 +5424,7 @@ int main(int argc, char **argv) {
                               !pack_step_fixture && cc_snap_requires_tape(snap) ? "--require-e3-image" : 0, 0};
         { int rc = bound_sh(root, model_args); if (rc) die_rc(rc, "release models", release_pkg); }
         if (!pack_step_fixture) cc_verify_pkg_tape(root, snap, outdir, release_pkg, "pack-release-models", 1);
-        pack_inputs(outdir, pin, 1);
+        pack_inputs(outdir, pin, 1, slices);
         if (fsize(win64) < 0 || fsize(lnx64) < 0 || fsize(osx64) < 0) die("pack missing slice", win64);
         sy_mkdir(packed, 0755);
         if (chdir(snap)) die("chdir snap for pack version", snap);
@@ -5376,29 +5434,28 @@ int main(int argc, char **argv) {
         v[n++] = (char *)"--cache-manager-osx"; v[n++] = (char *)cm64; v[n++] = (char *)cmarm;
         v[n++] = packed; v[n++] = release_pkg; v[n++] = win64; v[n++] = lnx64; v[n++] = lnxarm;
         v[n++] = osx64; v[n++] = osxarm; v[n++] = winarm; v[n++] = 0;
-        { int rc = bound_sh_secs(root, v, cc_pb()); if (rc) die_rc(rc, "pack", packed); }
+        { int rc = bound_sh_secs(root, v, cc_pb()); if (rc) die_rc(rc, "pack-build", packed); }
         if (chdir(root)) die("chdir root", root);
-        if (!pack_step_fixture) cc_verify_final_pack(root, snap, outdir);
-        cc_write_v3_chain_receipt(outdir, rev, 0);
-        {
-            char final_ape_p[4400], csha[65];
-            if (cx_fmt(final_ape_p, sizeof final_ape_p, "%s/ape-final/unisacc-next.com", outdir)) die("path", "final_ape");
-            step_hash(final_ape_p, csha);
-            mark_sha_noexit(outdir, "pack", sy_now_ms() - t0, csha);
-        }
-        if (until_phase && tx_eqz("pack", until_phase)) {
-            sy_printf("CANDIDATE_CHAIN\tstatus=UNTIL\tphase=pack\n");
-            exit(0);
-        }
-    } else {
-        sy_printf("RESUME\tpack\n");
-        if (!pack_step_fixture) cc_verify_final_pack(root, snap, outdir);
-        cc_write_v3_chain_receipt(outdir, rev, 1);
-        if (until_phase && tx_eqz("pack", until_phase)) {
-            sy_printf("CANDIDATE_CHAIN\tstatus=UNTIL\tphase=pack\n");
-            exit(0);
-        }
+        cc_pack_build_receipt(outdir, rev, pkg, cm64, cmarm, slices, 1, 0);
+        mark(outdir, "pack-build", sy_now_ms() - t0);
     }
+    } break;
+    case MS_PACK: {
+        long t0 = sy_now_ms();
+        int already_packed = resume && ck_done(outdir, "pack");
+        char pin[6][4400], slices[65], csha[65];
+        if (already_packed) sy_printf("RESUME\tpack\n");
+        pack_inputs(outdir, pin, 0, slices);
+        cc_pack_build_receipt(outdir, rev, pkg, cm64, cmarm, slices, 0, 0);
+        /* The gated steps fixture has no tape package; it still runs native verification. */
+        cc_verify_final_pack(root, snap, outdir, !pack_step_fixture);
+        cc_pack_build_receipt(outdir, rev, pkg, cm64, cmarm, slices, 0, csha);
+        cc_write_v3_chain_receipt(outdir, rev, already_packed);
+        if (!already_packed) mark_sha_noexit(outdir, "pack", sy_now_ms() - t0, csha);
+        if (until_phase && tx_eqz("pack", until_phase)) {
+            sy_printf("CANDIDATE_CHAIN\tstatus=UNTIL\tphase=pack\n");
+            return 0;
+        }
     } break;
     default: die("main step kind", st->id ? st->id : "-");
     }

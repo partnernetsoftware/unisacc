@@ -499,6 +499,7 @@ static void tail_cases(const char *plan) {
 /* `--supervise ROOT OUT [RUNNER]` (batch chain-run-supervise): the supervisor, and the full re-check
    attempt the runner places before compare and before pack. */
 static int pin_cases(const char *plan);
+static void pack_memo_cases(const char *plan);
 static int supervise_cases(const char *plan) {
     char p[4400],q[4400];int rc;
     widen_cases(plan); /* here, not in the two other batches of this file, to keep each under its 55 s */
@@ -519,37 +520,42 @@ static int supervise_cases(const char *plan) {
     /* a failing phase is a stop, never a continue */
     rc=runv("supfail","fail","60",sup,0,25);file_of(p,"supfail","chain-run.tsv");
     ck(rc==7&&has(p,"reason=first-failure")&&count(p,"SUPERVISE\t")==1,"supervisor-stops-on-first-failure");
-    /* memo routing and the full re-check before compare and pack */
-    put_plan(plan,"0\tsnap\t-\t4\n1\tcompare\t-\t4\n2\tpack\t-\t4\n");
-    rc=runv("memo","ok","60",0,0,12);file_of(p,"memo","chain-run.tsv");file_of(q,"memo","memo-env");
-    {
-        char idp[4400],hex[65],want[9000],mp[4400];size_t n=0;file_of(idp,"memo","chain-run.identity");file_of(mp,"memo","chain-sha.memo");
-        char *id=cx_read(idp,&n);if(!id||sy_sha256_hex(id,(long)n,hex))return 2;free(id);
-        cx_fmt(want,sizeof want,"snap\ton\t%s\t%s\n",mp,hex);
-        ck(rc==0&&has(q,want),"memo-bound-to-output-identity");
-        /* order is the contract: recheck (memo removed) immediately before each of the two phases */
-        cx_fmt(want,sizeof want,"compare-recheck\toff\t-\t%s\ncompare\ton\t%s\t%s\npack-recheck\toff\t-\t%s\npack\ton\t%s\t%s\n",hex,mp,hex,hex,mp,hex);
-        ck(has(q,want)&&count(q,"-recheck\t")==2,"full-recheck-without-memo-runs-before-compare-and-before-pack");
-    }
-    ck(has(p,"phase=snap\trc=0\tresidue=0\tbound=4\tmemo=on\n")&&has(p,"phase=compare-recheck\trc=0\tresidue=0\tbound=4\tmemo=off\n")&&has(p,"phase=pack-recheck\trc=0\tresidue=0\tbound=4\tmemo=off\n")&&count(p,"ATTEMPT\t")==5,"recheck-is-its-own-bounded-attempt");
-    file_of(q,"memo","derived-env");ck(!has(q,"\t1\n")&&has(q,"snap\t0\n"),"derived-memo-off-by-default");
-    const char *derived[]={"--memo-derived",0};
-    rc=runv("memoderived","ok","60",derived,0,12);file_of(q,"memoderived","derived-env");
-    ck(rc==0&&has(q,"snap\t1\n")&&has(q,"compare-recheck\t0\n")&&has(q,"compare\t1\n")&&has(q,"pack-recheck\t0\n")&&has(q,"pack\t1\n"),"derived-memo-only-with-flag-and-never-in-recheck");
-    const char *forged[]={"UNISACC_CHAIN_SHAMEMO=/forged/memo","UNISACC_CHAIN_SHAMEMO_ID=forged","UNISACC_CHAIN_RECHECK_ID=forged","UNISACC_CHAIN_SHAMEMO_DERIVED=1",0};
-    rc=runv("memoenv","ok","60",0,forged,12);file_of(q,"memoenv","memo-env");
-    ck(rc==0&&has(q,"compare-recheck\toff\t-\t")&&has(q,"pack-recheck\toff\t-\t")&&!has(q,"forged"),"inherited-memo-environment-never-reaches-a-phase");
-    file_of(q,"memoenv","derived-env");ck(!has(q,"\t1\n"),"inherited-derived-opt-in-never-reaches-a-phase");
-    const char *nomemo[]={"--no-sha-memo",0};
-    rc=runv("memooff","ok","60",nomemo,forged,12);file_of(q,"memooff","memo-env");
-    ck(rc==0&&has(q,"snap\toff\t-\t-\n")&&has(q,"compare\toff\t-\t-\n")&&has(q,"pack\toff\t-\t-\n")&&!has(q,"-recheck"),"no-sha-memo-phase-call-is-the-full-walk");
-    rc=runv("recheckfail","recheck-fail","60",0,0,12);file_of(p,"recheckfail","chain-run.tsv");file_of(q,"recheckfail","calls");
-    ck(rc==9&&has(p,"BLOCKER\tphase=compare-recheck\treason=recheck-failed")&&!has(q,"compare\n")&&!has(q,"pack\n"),"failed-recheck-blocks-the-phase");
-    rc=runv("compareretry","compare-retry","60",0,0,12);file_of(p,"compareretry","chain-run.tsv");file_of(q,"compareretry","memo-env");
-    ck(rc==0&&has(p,"RESUME\t")&&count(q,"compare-recheck\t")==2&&count(q,"compare\ton\t")==2&&count(q,"pack-recheck\t")==1,"retried-phase-needs-a-new-recheck");
+    pack_memo_cases(plan);
     int pin_rc = pin_cases(plan);
     sy_printf("CHECK_CHAIN_RUN_SUPERVISE\tfailed=%d\tevidence=%s\n",bad,base);
     return pin_rc ? pin_rc : bad ? 1 : 0;
+}
+static void pack_memo_cases(const char *plan) {
+    char p[4400],q[4400];int rc;
+    /* Each memoized pack phase needs its own uncached recheck. */
+    put_plan(plan,"0\tsnap\t-\t4\n1\tcompare\t-\t4\n2\tpack-build\t-\t4\n3\tpack\t-\t4\n");
+    rc=runv("memo","ok","60",0,0,12);file_of(p,"memo","chain-run.tsv");file_of(q,"memo","memo-env");
+    {
+        char idp[4400],hex[65],want[9000],mp[4400];size_t n=0;file_of(idp,"memo","chain-run.identity");file_of(mp,"memo","chain-sha.memo");
+        char *id=cx_read(idp,&n);
+        if(!id||sy_sha256_hex(id,(long)n,hex)){free(id);ck(0,"memo-bound-to-output-identity");return;}
+        free(id);
+        cx_fmt(want,sizeof want,"snap\ton\t%s\t%s\n",mp,hex);
+        ck(rc==0&&has(q,want),"memo-bound-to-output-identity");
+        cx_fmt(want,sizeof want,"compare-recheck\toff\t-\t%s\ncompare\ton\t%s\t%s\npack-build-recheck\toff\t-\t%s\npack-build\ton\t%s\t%s\npack-recheck\toff\t-\t%s\npack\ton\t%s\t%s\n",hex,mp,hex,hex,mp,hex,hex,mp,hex);
+        ck(has(q,want)&&count(q,"-recheck\t")==3,"full-recheck-without-memo-runs-before-compare-and-before-pack");
+    }
+    ck(has(p,"phase=snap\trc=0\tresidue=0\tbound=4\tmemo=on\n")&&has(p,"phase=compare-recheck\trc=0\tresidue=0\tbound=4\tmemo=off\n")&&has(p,"phase=pack-build-recheck\trc=0\tresidue=0\tbound=4\tmemo=off\n")&&has(p,"phase=pack-recheck\trc=0\tresidue=0\tbound=4\tmemo=off\n")&&count(p,"ATTEMPT\t")==7,"recheck-is-its-own-bounded-attempt");
+    file_of(q,"memo","derived-env");ck(!has(q,"\t1\n")&&has(q,"snap\t0\n"),"derived-memo-off-by-default");
+    const char *derived[]={"--memo-derived",0};
+    rc=runv("memoderived","ok","60",derived,0,12);file_of(q,"memoderived","derived-env");
+    ck(rc==0&&has(q,"snap\t1\n")&&has(q,"compare-recheck\t0\n")&&has(q,"compare\t1\n")&&has(q,"pack-build-recheck\t0\n")&&has(q,"pack-build\t1\n")&&has(q,"pack-recheck\t0\n")&&has(q,"pack\t1\n"),"derived-memo-only-with-flag-and-never-in-recheck");
+    const char *forged[]={"UNISACC_CHAIN_SHAMEMO=/forged/memo","UNISACC_CHAIN_SHAMEMO_ID=forged","UNISACC_CHAIN_RECHECK_ID=forged","UNISACC_CHAIN_SHAMEMO_DERIVED=1",0};
+    rc=runv("memoenv","ok","60",0,forged,12);file_of(q,"memoenv","memo-env");
+    ck(rc==0&&has(q,"compare-recheck\toff\t-\t")&&has(q,"pack-build-recheck\toff\t-\t")&&has(q,"pack-recheck\toff\t-\t")&&!has(q,"forged"),"inherited-memo-environment-never-reaches-a-phase");
+    file_of(q,"memoenv","derived-env");ck(!has(q,"\t1\n"),"inherited-derived-opt-in-never-reaches-a-phase");
+    const char *nomemo[]={"--no-sha-memo",0};
+    rc=runv("memooff","ok","60",nomemo,forged,12);file_of(q,"memooff","memo-env");
+    ck(rc==0&&has(q,"snap\toff\t-\t-\n")&&has(q,"compare\toff\t-\t-\n")&&has(q,"pack-build\toff\t-\t-\n")&&has(q,"pack\toff\t-\t-\n")&&!has(q,"-recheck"),"no-sha-memo-phase-call-is-the-full-walk");
+    rc=runv("recheckfail","recheck-fail","60",0,0,12);file_of(p,"recheckfail","chain-run.tsv");file_of(q,"recheckfail","calls");
+    ck(rc==9&&has(p,"BLOCKER\tphase=compare-recheck\treason=recheck-failed")&&!has(q,"compare\n")&&!has(q,"pack\n"),"failed-recheck-blocks-the-phase");
+    rc=runv("compareretry","compare-retry","60",0,0,12);file_of(p,"compareretry","chain-run.tsv");file_of(q,"compareretry","memo-env");
+    ck(rc==0&&has(p,"RESUME\t")&&count(q,"compare-recheck\t")==2&&count(q,"compare\ton\t")==2&&count(q,"pack-build-recheck\t")==1&&count(q,"pack-recheck\t")==1,"retried-phase-needs-a-new-recheck");
 }
 static int pin_diagnostic(char *const args[], const char *expected) {
     char *v[20] = {"sh", "-c", "exec \"$@\" 2>&1", "pin-diagnostic"};
@@ -810,7 +816,8 @@ int main(int argc,char **argv) {
     if(argc>1&&!strcmp(argv[1],"--rev")) return fake(argc,argv);
     if(argc==2&&argv[1][0]=='/') return 0; /* fake watch */
     int segment_mode=argc>1&&!strcmp(argv[1],"--segments")?1:argc>1&&!strcmp(argv[1],"--supervise")?2:
-        argc>1&&!strcmp(argv[1],"--pin-fixture")?3:argc>1&&!strcmp(argv[1],"--inner-timeout")?4:0;
+        argc>1&&!strcmp(argv[1],"--pin-fixture")?3:argc>1&&!strcmp(argv[1],"--inner-timeout")?4:
+        argc>1&&!strcmp(argv[1],"--pack-memo")?5:0;
     if(segment_mode){argv[1]=argv[0];argv++;argc--;}
     if(sy_realpath(".",root,sizeof root)<0||sy_realpath(argv[0],self,sizeof self)<0) return 2;
     char temp[4400];
@@ -846,6 +853,11 @@ int main(int argc,char **argv) {
             int rc = pin_cases(plan);
             sy_printf("CHECK_CHAIN_RUN_PIN\tfailed=%d\tevidence=%s\n",bad,base);
             return rc;
+        }
+        if (segment_mode == 5) {
+            pack_memo_cases(plan);
+            sy_printf("CHECK_CHAIN_RUN_PACK_MEMO\tfailed=%d\tevidence=%s\n",bad,base);
+            return bad ? 1 : 0;
         }
         return segment_mode==1?segment_cases(plan):supervise_cases(plan);
     }
