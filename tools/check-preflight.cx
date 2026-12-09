@@ -111,6 +111,22 @@ static void put(const char *rel, const char *s, int mode) {
     if (cx_write(d, s, strlen(s)) || sy_chmod(d, mode)) die(d);
 }
 
+static void add_built_tape_record(char (*keys)[128], const char **kp, const char **vp, int *n,
+                                  const char *scope, const char *leaf, int shared) {
+    char path[4400];
+    size_t bytes = 0;
+    if (cx_fmt(keys[*n], sizeof keys[*n], "tape/%s/%s", shared ? "common" : scope, leaf))
+        die("built tape key");
+    for (int i = 0; i < *n; i++)
+        if (!strcmp(kp[i], keys[*n])) return;
+    if (cx_fmt(path, sizeof path, "%s/chain-dir/p3-run/tape/%s/%s", work, scope, leaf))
+        die("built tape path");
+    char *data = cx_read(path, &bytes);
+    if (!data || !bytes || bytes != strlen(data)) die(path);
+    kp[*n] = keys[*n];
+    vp[(*n)++] = data;
+}
+
 static void git_rev(const char *spec, char c[41]) {
     np_result r = {0}; char why[512] = {0};
     char *av[] = {"git", "rev-parse", (char *)spec, 0};
@@ -370,13 +386,21 @@ int main(int argc, char **argv) {
         ck(rc == 1 && row_is(10, "FAIL") && strstr(out, "missing tape/lnx-x86_64/manifest.tsv") != 0, "hook.post-p3.substring-only-fake-p4.FAIL");
 
         const char *so_v = "ELF-tapemode-so-payload";
-        char so_sha[65], mf_v[2048];
-        char tu_keys[16][128], tu_vals[16][128], tu_sha[65];
-        const char *t_keys[20], *t_vals[20], *bad_vals[20];
-        unsigned bad_crc[20];
+        int units = cf_tu_count_for("lnx/x86_64");
+        int records = 4 + units;
+        long mf_cap = (units + 1L) * 256;
+        char so_sha[65], tu_sha[65];
+        char *mf_v = mm_alloc(mf_cap);
+        char (*tu_keys)[128] = mm_alloc((long)units * sizeof *tu_keys);
+        char (*tu_vals)[128] = mm_alloc((long)units * sizeof *tu_vals);
+        const char **t_keys = mm_alloc((long)records * sizeof *t_keys);
+        const char **t_vals = mm_alloc((long)records * sizeof *t_vals);
+        const char **bad_vals = mm_alloc((long)records * sizeof *bad_vals);
+        unsigned *bad_crc = mm_alloc((long)records * sizeof *bad_crc);
+        if (!mf_v || !tu_keys || !tu_vals || !t_keys || !t_vals || !bad_vals || !bad_crc) die("tape fixture alloc");
         int ntu = 0;
         if (sy_sha256_hex(so_v, (long)strlen(so_v), so_sha) ||
-            cx_fmt(mf_v, sizeof mf_v, "tapemode.so\t%s\t%lu\n", so_sha, (unsigned long)strlen(so_v))) die("mf fmt");
+            cx_fmt(mf_v, mf_cap, "tapemode.so\t%s\t%lu\n", so_sha, (unsigned long)strlen(so_v))) die("mf fmt");
         t_keys[0] = "hdr/cx.h";
         t_keys[1] = "hdr/cx-flat.h";
         t_keys[2] = "tape/lnx-x86_64/manifest.tsv";
@@ -389,21 +413,20 @@ int main(int argc, char **argv) {
         bad_vals[1] = t_vals[1];
         bad_vals[2] = "tapemode.so\t0000\t23\nm53.tapeslice\t1111\t30\n";
         bad_vals[3] = so_v;
-        for (int k = 0; k < 20; k++) bad_crc[k] = 0U;
+        for (int k = 0; k < records; k++) bad_crc[k] = 0U;
         bad_crc[3] = 1U;
         for (int ti = 0; ti < cf_tu_count(); ti++) {
             const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
             if (!tgt || !u || strcmp(tgt, "lnx/x86_64") != 0) continue;
-            if (ntu >= 16) die("too many cf_tu units");
+            if (ntu >= units) die("tape facts count mismatch");
             char row[256];
-            if (cx_fmt(tu_keys[ntu], sizeof tu_keys[ntu], "tape/lnx-x86_64/%s.tapeslice", u) ||
+            if (cx_fmt(tu_keys[ntu], sizeof tu_keys[ntu], "tape/common/%s.tapeslice", u) ||
                 cx_fmt(tu_vals[ntu], sizeof tu_vals[ntu], "UTAPEBIN-%s-tapeslice-payload", u) ||
                 sy_sha256_hex(tu_vals[ntu], (long)strlen(tu_vals[ntu]), tu_sha) ||
                 cx_fmt(row, sizeof row, "%s.tapeslice\t%s\t%lu\n", u, tu_sha, (unsigned long)strlen(tu_vals[ntu])))
                 die("tu fmt");
             size_t ml = strlen(mf_v), rl = strlen(row);
-            if (ml + rl + 1 > sizeof mf_v) die("mf overflow");
-            if (mm_copy(mf_v + ml, (long)(sizeof mf_v - ml), row, (long)(rl + 1))) die("mf copy");
+            if (mm_copy(mf_v + ml, mf_cap - (long)ml, row, (long)(rl + 1))) die("mf copy");
             t_keys[4 + ntu] = tu_keys[ntu];
             t_vals[4 + ntu] = tu_vals[ntu];
             bad_vals[4 + ntu] = tu_vals[ntu];
@@ -439,6 +462,7 @@ int main(int argc, char **argv) {
         write_p4_records("proot/compiler.p4.pkg", nrec, t_keys, t_vals, 0, 0, 0);
         rc = run(0, 0, d1, d2, d3, head, 1, "PHASE=post-p3", "--strict");
         ck(rc == 0 && row_is(10, "PASS") && row_is(12, "PASS"), "hook.post-p3.with-tape-records.PASS");
+        printf("PREFLIGHT_TAPE_FIXTURE\tunits=%d\trecords=%d\n", ntu, nrec);
 
         /* Candidate-chain p3 tape receipt binding + post-pack final APE verification red-first cases */
         mk("psnap/tools/tape"); mk("psnap/tools/tape/asm");
@@ -461,25 +485,34 @@ int main(int argc, char **argv) {
         put("psnap/cx/driver/stream_s1_m1.cx", "/* stream_s1_m1.cx */\n", 0644);
         mk("psnap/exec"); mk("psnap/exec/tape"); mk("psnap/exec/tape/guests");
         for (int ti = 0; ti < cf_tu_count(); ti++) {
-            const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
-            if (!tgt || !u || strcmp(tgt, "lnx/x86_64") != 0 || strcmp(u, "m53") == 0) continue;
-            char gp[256], gb[128];
-            if (cx_fmt(gp, sizeof gp, "psnap/exec/tape/guests/%s_guest.cx", u) ||
-                cx_fmt(gb, sizeof gb, "/* %s_guest.cx */\n", u)) die("guest fmt");
-            put(gp, gb, 0644);
+            const char *guest = cf_tu_guest(ti);
+            char gp[4400];
+            if (!guest || cx_fmt(gp, sizeof gp, "psnap/%s", guest)) die("guest path");
+            if (strncmp(guest, "exec/tape/guests/", sizeof "exec/tape/guests/" - 1)) die("guest directory");
+            put(gp, "/* routed guest fixture */\n", 0644);
         }
         /* Mock proot/unisacc.com that handles tape-sidecar-build.cx, -S guest compile, and tapepack.cx */
         put("proot/unisacc.com",
             "#!/bin/sh\n"
             "case \"$1\" in\n"
             "  *tape-sidecar-build.cx)\n"
+            "    if [ \"$3\" = --executor ]; then\n"
+            "      if [ \"$4\" = --check ]; then\n"
+            "        test -s \"$6/x86_64\" && test -s \"$6/identity.tsv\"; exit $?;\n"
+            "      fi\n"
+            "      mkdir \"$5\" || exit 2\n"
+            "      printf 'fixture executor\\n' > \"$5/x86_64\"\n"
+            "      printf '# tape-executor-v1 abi=sysv-tape-vm-v1\\n' > \"$5/identity.tsv\"\n"
+            "      exit $?;\n"
+            "    fi\n"
             "    TDIR=\"$6\"\n"
             "    printf '%s' 'ELF-tapemode-so-payload' > \"$TDIR/tapemode.so\"\n"
             "    SHA=$(sha256sum \"$TDIR/tapemode.so\" | awk '{print $1}')\n"
             "    LEN=$(wc -c < \"$TDIR/tapemode.so\" | tr -d ' ')\n"
             "    printf 'tapemode.so\\t%s\\t%s\\n' \"$SHA\" \"$LEN\" > \"$TDIR/manifest.tsv\"\n"
             "    exit 0 ;;\n"
-            "  *_guest.cx)\n"
+            "  */exec/tape/guests/*|*/.m53_guest.cx)\n"
+            "    test \"$2\" = -S && test \"$3\" = -o || exit 2\n"
             "    printf '.text\\n' > \"$4\"\n"
             "    exit 0 ;;\n"
             "  *tapepack.cx)\n"
@@ -487,7 +520,7 @@ int main(int argc, char **argv) {
             "    printf 'UTAPEBIN-%s-tapeslice-payload' \"$U\" > \"$5\"\n"
             "    exit 0 ;;\n"
             "esac\n"
-            "exit 0\n", 0755);
+            "exit 2\n", 0755);
 
         char cout[4400];
         p(cout, "chain-dir");
@@ -520,6 +553,8 @@ int main(int argc, char **argv) {
             ck(rrc1 == 0 && rr1.out && strstr(rr1.out, "P3_TAPE_BUILD\t") != 0 &&
                rrc2 == 0 && rr2.out && strstr(rr2.out, "P3_TAPE_REUSE\t") != 0,
                "cc.p3-tape.build-and-receipt-reuse.PASS");
+            if (rrc1 && rr1.err) fputs(rr1.err, stderr);
+            if (rrc2 && rr2.err) fputs(rr2.err, stderr);
             np_free(&rr1); np_free(&rr2);
         }
         /* Mutate snapshot asm source -> reuse MUST refuse on receipt mismatch */
@@ -534,10 +569,38 @@ int main(int argc, char **argv) {
         /* Restore snapshot asm source and test post-pack final APE verification */
         put("psnap/tools/tape/asm/tape_x86_64.S", "/* tape_x86_64.S */\n", 0644);
         mk("chain-dir/ape-final");
+        static const char *const targets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+        static const char *const scopes[] = {"lnx-x86_64", "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"};
+        int pack_cap = cf_tu_count() + (int)(sizeof scopes / sizeof scopes[0]) + 6;
+        char (*pack_keys)[128] = mm_alloc((long)pack_cap * sizeof *pack_keys);
+        const char **pk = mm_alloc((long)pack_cap * sizeof *pk);
+        const char **pv = mm_alloc((long)pack_cap * sizeof *pv);
+        if (!pack_keys || !pk || !pv) die("pack fixture alloc");
+        pk[0] = t_keys[0]; pk[1] = t_keys[1];
+        pv[0] = t_vals[0]; pv[1] = t_vals[1];
+        int npack = 2;
+        add_built_tape_record(pack_keys, pk, pv, &npack, scopes[0], "tapemode.so", 0);
+        add_built_tape_record(pack_keys, pk, pv, &npack, scopes[0], "m53.tapeslice", 1);
+        for (int t = 0; t < (int)(sizeof scopes / sizeof scopes[0]); t++) {
+            if (!cf_tu_count_for(targets[t])) continue;
+            add_built_tape_record(pack_keys, pk, pv, &npack, scopes[t], "manifest.tsv", 0);
+            for (int i = 0; i < cf_tu_count(); i++) {
+                if (strcmp(cf_tu_target(i), targets[t])) continue;
+                char leaf[96];
+                if (cx_fmt(leaf, sizeof leaf, "%s.tapeslice", cf_tu_unit(i))) die("pack slice leaf");
+                add_built_tape_record(pack_keys, pk, pv, &npack, scopes[t], leaf, 1);
+            }
+        }
+        add_built_tape_record(pack_keys, pk, pv, &npack, "executor", "x86_64", 0);
+        add_built_tape_record(pack_keys, pk, pv, &npack, "executor", "identity.tsv", 0);
+        int ident = npack - 1;
+        const char *identity_v1 = pv[ident];
+        const char *identity_v2 = "# tape-executor-v2 abi=sysv-tape-vm-v1\n";
+        pv[ident] = identity_v2;
         /* Red 1: compiler.p4.pkg has only substring keys -> --pack-verify-fixture MUST refuse */
         write_p4_records("chain-dir/compiler.p4.pkg", 3, sub_keys, sub_vals, 0, 0, 0);
-        write_p4_records("chain-dir/ape-final/p3-package.body", nrec, t_keys, t_vals, 0, 0, 0);
-        write_p4_records("chain-dir/ape-final/unisacc-next.com", nrec, t_keys, t_vals, 0, 0,
+        write_p4_records("chain-dir/ape-final/p3-package.body", npack, pk, pv, 0, 0, 0);
+        write_p4_records("chain-dir/ape-final/unisacc-next.com", npack, pk, pv, 0, 0,
                          "#!/bin/sh\nprintf 'ok\\n'\nexit 0\n");
         {
             np_result rr = {0}; char why[256] = {0};
@@ -547,8 +610,8 @@ int main(int argc, char **argv) {
             np_free(&rr);
         }
         /* Red 2: valid P4 packages in all 3 files, but final APE stream e3 outputs M53_M1_REFUSE -> MUST refuse */
-        write_p4_records("chain-dir/compiler.p4.pkg", nrec, t_keys, t_vals, 0, 0, 0);
-        write_p4_records("chain-dir/ape-final/unisacc-next.com", nrec, t_keys, t_vals, 0, 0,
+        write_p4_records("chain-dir/compiler.p4.pkg", npack, pk, pv, 0, 0, 0);
+        write_p4_records("chain-dir/ape-final/unisacc-next.com", npack, pk, pv, 0, 0,
                          "#!/bin/sh\nif [ \"$2\" = \"e3\" ]; then echo M53_M1_REFUSE >&2; exit 2; fi\nprintf 'tok\\n'\nexit 0\n");
         {
             np_result rr = {0}; char why[256] = {0};
@@ -558,7 +621,7 @@ int main(int argc, char **argv) {
             np_free(&rr);
         }
         /* Green: all 3 packages valid and all 3 stream stages (e2, e1, e3) produce output with rc=0 */
-        write_p4_records("chain-dir/ape-final/unisacc-next.com", nrec, t_keys, t_vals, 0, 0,
+        write_p4_records("chain-dir/ape-final/unisacc-next.com", npack, pk, pv, 0, 0,
                          "#!/bin/sh\nprintf 'stage-%s-ok\\n' \"$2\"\nexit 0\n");
         {
             np_result rr = {0}; char why[256] = {0};
@@ -571,7 +634,8 @@ int main(int argc, char **argv) {
         {
             char bpkg[4400];
             p(bpkg, "chain-dir/compiler.bootstrap.pkg");
-            write_p4_records("chain-dir/compiler.bootstrap.pkg", nrec, t_keys, t_vals, 0, 0, 0);
+            pv[ident] = identity_v1;
+            write_p4_records("chain-dir/compiler.bootstrap.pkg", npack, pk, pv, 0, 0, 0);
             np_result rr = {0}; char why[256] = {0};
             char *av[] = {"sh", "./unisacc.com", "tools/candidate-chain.cx", "--", "--pkg-tape-verify-fixture", d1, d3, cout, bpkg, 0}; /* lint:allow R1-product invokes checkout product to test candidate-chain.cx fixture */
             int rrc = (np_run(av, root, 0, 30, &rr, why, sizeof why) == 0) ? rr.rc : -1;
@@ -594,6 +658,17 @@ int main(int argc, char **argv) {
                 np_free(&rr);
             }
         }
+        for (int i = 2; i < npack; i++) free((char *)pv[i]);
+        mm_free(pv);
+        mm_free(pk);
+        mm_free(pack_keys);
+        mm_free(bad_crc);
+        mm_free(bad_vals);
+        mm_free(t_vals);
+        mm_free(t_keys);
+        mm_free(tu_vals);
+        mm_free(tu_keys);
+        mm_free(mf_v);
     }
 
     if (cx_rmtree(work)) die("cleanup");
