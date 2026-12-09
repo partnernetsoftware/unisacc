@@ -20,35 +20,7 @@ permissions:
   contents: read
 
 jobs:
-  fetch:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 3
-    # A draft needs contents:write. This job never executes the downloaded file.
-    permissions:
-      contents: write
-    steps:
-      - name: Fetch and pin the draft asset
-        timeout-minutes: 2
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ASSET_TAG: ${{ inputs.asset_tag }}
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-          APE_SHA: ${{ inputs.ape_sha256 }}
-        run: |
-          set -euo pipefail
-          [[ "$ASSET_TAG" =~ ^probe-[a-zA-Z0-9._-]+$ && "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$APE_SHA" =~ ^[0-9a-f]{64}$ ]]
-          test "$(gh release view "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
-          gh release download "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --pattern unisacc.com
-          printf '%s  unisacc.com\n' "$APE_SHA" | sha256sum -c -
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: phase-probe-ape
-          path: unisacc.com
-          retention-days: 1
-          if-no-files-found: error
-
   probe:
-    needs: fetch
     strategy:
       fail-fast: false
       matrix:
@@ -58,16 +30,30 @@ jobs:
           - { runner: ubuntu-24.04-arm, cell: lnx-arm64, host: Linux/aarch64 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 5
+    # Draft metadata is visible only with contents:write. Bind the token to the
+    # fetch step, keep the binary runner-local, and never upload it as an artifact.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         timeout-minutes: 1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Fetch and pin a runner-local draft asset
         timeout-minutes: 1
-        with:
-          name: phase-probe-ape
-          path: ${{ runner.temp }}/phase-asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_TAG: ${{ inputs.asset_tag }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          APE_SHA: ${{ inputs.ape_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$ASSET_TAG" =~ ^probe-[a-zA-Z0-9._-]+$ && "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$APE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh release view "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          install -d -m 700 "$RUNNER_TEMP/phase-asset"
+          gh release download "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --pattern unisacc.com --dir "$RUNNER_TEMP/phase-asset"
+          printf '%s  %s\n' "$APE_SHA" "$RUNNER_TEMP/phase-asset/unisacc.com" | shasum -a 256 -c -
       - name: Measure startup, compile and execution
         timeout-minutes: 4
         shell: bash
@@ -78,6 +64,7 @@ jobs:
           APE_SHA: ${{ inputs.ape_sha256 }}
         run: |
           set -euo pipefail
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
           unset UNISACC_TIME_SCALE
           test "$(uname -s)/$(uname -m)" = "$HOST"
           APE="$RUNNER_TEMP/phase-asset/unisacc.com"
