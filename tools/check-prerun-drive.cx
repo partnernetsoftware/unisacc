@@ -28,6 +28,30 @@
 
 static char cpd_pd_pat[CPD_PW * 2];
 static char cpd_pd_bin[CPD_PW];
+static char cpd_std_fixture[CPD_PW];
+
+/* Feed the real materializer a tiny independent package, not a stub verdict. */
+static int cpd_prepare_std_fixture(const char *work) {
+    if (cpd_std_fixture[0]) return 0;
+    char top[CPD_PW], pkgs[CPD_PW], cache[CPD_PW], out[1024];
+    if (cx_fmt(top, sizeof top, "%s/std-fixture", work) ||
+        cx_fmt(pkgs, sizeof pkgs, "%s/upstream", top) ||
+        cx_fmt(cache, sizeof cache, "%s/cache", top)) return 2;
+    const char *setup =
+        "set -e; D=$1; P=$2; mkdir -p \"$P/std/foo\" \"$D/build/ext-package-files\"; "
+        "printf 'int pinned;\\n' > \"$P/std/foo/a.cx\"; git -C \"$P\" init -q; "
+        "git -C \"$P\" add std; git -C \"$P\" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm pin; "
+        "C=$(git -C \"$P\" rev-parse HEAD); F=$(sha256sum < \"$P/std/foo/a.cx\"); "
+        "M=\"$D/build/ext-package-files/foo.tsv\"; "
+        "printf 'upstream_relative\\tmirror_relative\\tmode\\tsha256\\na.cx\\ta.cx\\t100644\\t%s\\n' \"${F%% *}\" > \"$M\"; "
+        "S=$(sha256sum < \"$M\"); printf 'package\\trepo\\tcommit\\tupstream_path\\tmirror_path\\tmanifest_sha256\\tscope\\nfoo\\tcx-pkgs\\t%s\\tstd/foo\\tcx/foo\\t%s\\tproduct\\n' \"$C\" \"${S%% *}\" > \"$D/build/ext-package-pins.tsv\"";
+    char *av[] = {"sh", "-c", (char *)setup, "sh", top, pkgs, 0};
+    if (ck_run(av, out, sizeof out) ||
+        sy_setenv("CPD_STD_FIXTURE", top, 1) ||
+        sy_setenv("UNISACC_CXPKGS", pkgs, 1) ||
+        sy_setenv("UNISACC_STD_CACHE", cache, 1)) return 2;
+    return cx_fmt(cpd_std_fixture, sizeof cpd_std_fixture, "%s", top);
+}
 
 static int cpd_sh_raw(const char *tag, const char *cmd, char *out, size_t cap) {
     return ckk_sh(tag, cmd, out, cap);
@@ -176,22 +200,34 @@ static int cpd_split_prepare(const char *work, const char *cwd, int gate) {
         "whole\tshard-a\twitness\t0.1.11\tfixture\n",
         "whole\tshard-a,unknown\twitness\t0.1.11\tfixture\n",
         "whole\tshard-a,shard-b,\twitness\t0.1.11\tfixture\n",
-        0
+        0,
+        "whole\tshard-a,shard-b\twitness\t0.1.11\tfixture\n",
+        "whole\tshard-a,shard-b\twitness\t0.1.11\tfixture\n"
     };
     const char *refusals[] = {"split-pool-unregistered-witness-refused", "split-pool-empty-shard-refused",
                               "split-pool-since-field-bound", "split-pool-single-shard-refused",
                               "split-pool-unregistered-child-refused", "split-pool-trailing-comma-refused",
                               "split-pool-missing-table-refused"};
-    if (cx_fmt(cmd,sizeof cmd,"mkdir -p '%s/r/tests' '%s/chain/ape-final' && git -C '%s/r' init -q",work,work,work) ||
+    if (cpd_prepare_std_fixture(work) ||
+        cx_fmt(cmd,sizeof cmd,"mkdir -p '%s/r/tests' '%s/chain/ape-final' && cp -R \"$CPD_STD_FIXTURE/build\" '%s/r/' && git -C '%s/r' init -q",work,work,work,work) ||
         ckk_sh("split-setup",cmd,out,sizeof out)) return 2;
     if (cx_fmt(path,sizeof path,"%s/r/tests/fx.cx",work) || cx_write(path,"int main(void){return 0;}\n",26)) return 2;
     for (int i=0;i<3;i++) {
         if (cx_fmt(path,sizeof path,"%s/%s",work,files[i]) || cx_write(path,texts[i],strlen(texts[i]))) return 2;
     }
     for (int i=0;i<(int)(sizeof tables / sizeof tables[0]);i++) {
+        int no_pin = i == (int)(sizeof tables / sizeof tables[0]) - 1;
+        int no_domains = i == (int)(sizeof tables / sizeof tables[0]) - 2;
+        if (no_domains && (cx_fmt(path,sizeof path,"%s/r/tests/batch-domain-index.tsv",work) || sy_unlink(path))) return 2;
+        if (no_domains) {
+            const char *child = "int main(void) { fputs(\"fixture-domain-child-error\\n\", stderr); return 7; }\n";
+            if (cx_fmt(path,sizeof path,"%s/r/tools",work) || sy_mkdir_all(path, 0700) ||
+                cx_fmt(path,sizeof path,"%s/r/tools/derived-query.cx",work) || cx_write(path,child,strlen(child))) return 2;
+        }
+        if (no_pin && (cx_fmt(path,sizeof path,"%s/r/build/ext-package-pins.tsv",work) || sy_unlink(path))) return 2;
         if (cx_fmt(path,sizeof path,"%s/r/tests/split-parents.tsv",work) ||
             (tables[i] ? cx_write(path,tables[i],strlen(tables[i])) : sy_unlink(path)) ||
-            cx_fmt(cmd,sizeof cmd,"cd '%s/r' && git add -A tests && git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm split && git rev-parse HEAD",work) ||
+            cx_fmt(cmd,sizeof cmd,"cd '%s/r' && git add -A && git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm split && git rev-parse HEAD",work) ||
             ckk_sh("split-rev",cmd,out,sizeof out) || strlen(out)<40) return 2;
         memcpy(rev,out,40); rev[40]=0;
         if (cx_fmt(path,sizeof path,"%s/chain/chain-run.identity",work) ||
@@ -199,6 +235,17 @@ static int cpd_split_prepare(const char *work, const char *cwd, int gate) {
             cx_fmt(cmd,sizeof cmd,"'%s' prepare --root '%s/r' --from-chain-dir '%s/chain' --version 0.1.12 --out '%s/out-%d' --warmup 0",
                    cpd_pd_bin,work,work,work,i)) return 2;
         int rc=ckk_sh("split-prepare",cmd,out,sizeof out);
+        if (no_pin) {
+            ck(rc == 2 && ckk_has(out, CPD_OUT, "reason=prepare-std-pins-missing"),
+               "prepare-refuses-missing-committed-std-pins");
+            continue;
+        }
+        if (no_domains) {
+            ck(rc == 2 && ckk_has(out, CPD_OUT, "PRERUN_DOMAINS\tREFUSE\ttransport=0\trc=7") &&
+               ckk_has(out, CPD_OUT, "fixture-domain-child-error") && ckk_has(out, CPD_OUT, "reason=prepare-batch-domains"),
+               "prepare-propagates-frozen-domain-query-child-refusal");
+            continue;
+        }
         if (i>=2) {
             ck(rc==2 && ckk_has(out,CPD_OUT,tables[i]?"prepare-invalid-split-parents":"read-freeze-rev-split-parents"),refusals[i-2]);
             continue;
@@ -210,6 +257,27 @@ static int cpd_split_prepare(const char *work, const char *cwd, int gate) {
         const char *expected=i==0?"shard-a\nwitness\nshard-b\n":"whole\nshard-a\n";
         ck(!rc && read_ok && size==strlen(expected) && !memcmp(ids,expected,(size_t)size),
            i==0?"split-pool-includes-all-shards-and-witness":"split-pool-future-since-retains-parent");
+        if (i == 0) {
+            unsigned char *pinned = 0;
+            int64_t pn = 0;
+            if (cx_fmt(path,sizeof path,"%s/out-0/frozen-root/cx/foo",work)) return 2;
+            int pin_parent_rc = sy_mkdir_all(path, 0700);
+            if (cx_fmt(path,sizeof path,"%s/out-0/frozen-root/cx/foo/a.cx",work)) return 2;
+            ck(rc == 0 && !sy_read_file(path, &pinned, &pn, 128) &&
+               pn == 12 && !memcmp(pinned, "int pinned;\n", 12), "prepare-materializes-locked-std-in-frozen-root");
+            mm_free(pinned);
+            if (pin_parent_rc || sy_write_file(path, "int forged;\n", 12, 0644)) return 2;
+            rc = ckk_sh("split-reprepare",cmd,out,sizeof out);
+            ck(rc == 2 && ckk_has(out, CPD_OUT, "reason=copy-conflict") &&
+               ckk_has(out, CPD_OUT, "reason=prepare-std-materialize"), "prepare-refuses-altered-frozen-std");
+            if (cx_fmt(path,sizeof path,"%s/out-0/frozen-root/build",work)) return 2;
+            if (sy_mkdir_all(path, 0700) ||
+                cx_fmt(path,sizeof path,"%s/out-0/frozen-root/build/ext-package-pins.tsv",work) ||
+                sy_write_file(path, "invalid\n", 8, 0644)) return 2;
+            rc = ckk_sh("split-pin-mismatch",cmd,out,sizeof out);
+            ck(rc == 2 && ckk_has(out, CPD_OUT, "reason=prepare-std-pins-mismatch"),
+               "prepare-refuses-frozen-pin-table-digest-mismatch");
+        }
         if (gate && i==0 && read_ok && size==strlen(expected) && !memcmp(ids,expected,(size_t)size) &&
             cpd_split_gate(work,cwd,(const char *)ids)) { free(ids); return 2; }
         if (ids) free(ids);
@@ -2111,9 +2179,9 @@ int main(int argc, char **argv) {
             free(w1b);
         }
 
-        /* S3: missing/empty --ids-file and nb >= release-prep MAXB(1024) refused before start */
+        /* S3: missing or empty input and plans above release-prep capacity refuse before start. */
         {
-            char s3dir[CPD_PW], s3w[CPD_PW], s3ids[CPD_PW], out_1023[CPD_OUT], out_1024[CPD_OUT], out_1767[CPD_OUT], out_run[CPD_OUT];
+            char s3dir[CPD_PW], s3w[CPD_PW], s3ids[CPD_PW], plan_out[CPD_OUT];
             if (cx_fmt(s3dir, sizeof s3dir, "%s/s3-missing", work) ||
                 cx_fmt(s3w, sizeof s3w, "%s/windows.tsv", s3dir) ||
                 cx_fmt(s3ids, sizeof s3ids, "%s/s3-ids.txt", work)) return 2;
@@ -2121,70 +2189,57 @@ int main(int argc, char **argv) {
             int rc_no_ids = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
             int has_no_ids = ckk_has(out, CPD_OUT, "plan-requires-ids-file");
             if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '' --out '%s'", cwd, cwd, s3dir)) return 2;
-            int rc_empty_arg = ckk_sh("check-prerun-drive", cmd, out_1023, sizeof out_1023);
-            ck(rc_no_ids == 2 && has_no_ids && rc_empty_arg == 2 && ckk_has(out_1023, CPD_OUT, "plan-requires-ids-file") && sy_exists(s3w) == 0,
+            int rc_empty_arg = ckk_sh("check-prerun-drive", cmd, plan_out, sizeof plan_out);
+            ck(rc_no_ids == 2 && has_no_ids && rc_empty_arg == 2 && ckk_has(plan_out, CPD_OUT, "plan-requires-ids-file") && sy_exists(s3w) == 0,
                "plan-refuses-missing-or-empty-ids-file");
 
             char *big = (char *)mm_alloc(32768);
             if (!big) return 2;
             size_t bp2 = 0;
-            for (int i = 0; i < 1023; i++) {
+            for (int i = 0; i < 2048; i++) {
                 char row[32]; cx_fmt(row, sizeof row, "b-%04d\n", i);
                 mm_copy(big + bp2, 32768 - bp2, row, strlen(row)); bp2 += strlen(row);
             }
             if (cx_write(s3ids, big, bp2) ||
-                cx_fmt(s3dir, sizeof s3dir, "%s/s3-1023", work) ||
+                cx_fmt(s3dir, sizeof s3dir, "%s/s3-2048", work) ||
                 cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --out '%s'", cwd, cwd, s3ids, s3dir)) return 2;
-            int rc_1023 = ckk_sh("check-prerun-drive", cmd, out_1023, sizeof out_1023);
-            ck(rc_1023 == 0 && ckk_has(out_1023, CPD_OUT, "PRERUN_PLAN\ttotal=1023\t"),
-               "plan-allows-1023-below-maxb");
+            int at_limit = ckk_sh("check-prerun-drive", cmd, plan_out, sizeof plan_out);
+            ck(at_limit == 0 && ckk_has(plan_out, CPD_OUT, "PRERUN_PLAN\ttotal=2048\t"),
+               "plan-allows-2048-at-capacity");
 
-            {
-                char row[32]; cx_fmt(row, sizeof row, "b-1023\n");
-                mm_copy(big + bp2, 32768 - bp2, row, strlen(row)); bp2 += strlen(row);
-            }
+            const char extra[] = "b-2048\n";
+            if (mm_copy(big + bp2, 32768 - bp2, extra, sizeof extra - 1)) return 2;
+            bp2 += sizeof extra - 1;
             if (cx_write(s3ids, big, bp2) ||
-                cx_fmt(s3dir, sizeof s3dir, "%s/s3-1024", work) ||
+                cx_fmt(s3dir, sizeof s3dir, "%s/s3-2049", work) ||
                 cx_fmt(s3w, sizeof s3w, "%s/windows.tsv", s3dir) ||
                 cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --out '%s'", cwd, cwd, s3ids, s3dir)) return 2;
-            int rc_1024 = ckk_sh("check-prerun-drive", cmd, out_1024, sizeof out_1024);
+            int over_limit = ckk_sh("check-prerun-drive", cmd, plan_out, sizeof plan_out);
+            ck(over_limit == 2 && ckk_has(plan_out, CPD_OUT, "PRERUN_MAXB_EXCEEDED\tbatches=2049\tmaxb=2048") &&
+               ckk_has(plan_out, CPD_OUT, "reason=batch-count-exceeds-release-prep-maxb") && sy_exists(s3w) == 0,
+               "plan-refuses-2049-before-writing-windows");
 
-            for (int i = 1024; i < 1767; i++) {
-                char row[32]; cx_fmt(row, sizeof row, "b-%04d\n", i);
-                mm_copy(big + bp2, 32768 - bp2, row, strlen(row)); bp2 += strlen(row);
-            }
-            char s3dir1767[CPD_PW], s3w1767[CPD_PW];
-            if (cx_write(s3ids, big, bp2) ||
-                cx_fmt(s3dir1767, sizeof s3dir1767, "%s/s3-1767", work) ||
-                cx_fmt(s3w1767, sizeof s3w1767, "%s/windows.tsv", s3dir1767) ||
-                cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --out '%s'", cwd, cwd, s3ids, s3dir1767)) return 2;
-            int rc_1767 = ckk_sh("check-prerun-drive", cmd, out_1767, sizeof out_1767);
-            ck(rc_1024 == 2 && ckk_has(out_1024, CPD_OUT, "PRERUN_MAXB_EXCEEDED\tbatches=1024\tmaxb=1024") &&
-               ckk_has(out_1024, CPD_OUT, "reason=batch-count-reaches-release-prep-maxb-1024") && sy_exists(s3w) == 0 &&
-               rc_1767 == 2 && ckk_has(out_1767, CPD_OUT, "PRERUN_MAXB_EXCEEDED\tbatches=1767\tmaxb=1024") &&
-               ckk_has(out_1767, CPD_OUT, "reason=batch-count-reaches-release-prep-maxb-1024") && sy_exists(s3w1767) == 0,
-               "plan-refuses-1024-at-maxb-and-1767-before-writing-windows");
-
-            /* Also verify run refuses a pre-existing windows.tsv with >= 1024 batches before starting W0000 */
-            char r1024[CPD_PW], rw1024[CPD_PW], rs0[CPD_PW];
-            if (cx_fmt(r1024, sizeof r1024, "%s/s3-run1024", work) || sy_mkdir_all(r1024, 0700) ||
-                sr_pin_no_purge(r1024) ||
-                cx_fmt(rw1024, sizeof rw1024, "%s/windows.tsv", r1024) ||
-                cx_fmt(rs0, sizeof rs0, "%s/strict-W0000.tsv", r1024)) return 2;
+            char run_dir[CPD_PW], window_file[CPD_PW], rs0[CPD_PW];
+            if (cx_fmt(run_dir, sizeof run_dir, "%s/s3-run2049", work) || sy_mkdir_all(run_dir, 0700) ||
+                sr_pin_no_purge(run_dir) || cx_fmt(window_file, sizeof window_file, "%s/windows.tsv", run_dir) ||
+                cx_fmt(rs0, sizeof rs0, "%s/strict-W0000.tsv", run_dir)) return 2;
             bp2 = 0;
             const char *wh = "# prerun-drive windows\nwindow\tjobs\tphase\tcount\tids\n";
             mm_copy(big, 32768, wh, strlen(wh)); bp2 = strlen(wh);
-            for (int w = 0; w < 128; w++) {
+            for (int w = 0; w < 256; w++) {
                 char row[160];
                 cx_fmt(row, sizeof row, "W%04d\t2\tnormal\t8\tb%d_0,b%d_1,b%d_2,b%d_3,b%d_4,b%d_5,b%d_6,b%d_7\n", w, w, w, w, w, w, w, w, w);
                 mm_copy(big + bp2, 32768 - bp2, row, strlen(row)); bp2 += strlen(row);
             }
-            if (cx_write(rw1024, big, bp2) ||
-                cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- run --root '%s' --out '%s' --mock-runner '%s'", cwd, cwd, work, r1024, mock)) return 2;
-            int rc_run1024 = ckk_sh("check-prerun-drive", cmd, out_run, sizeof out_run);
-            ck(rc_run1024 == 2 && ckk_has(out_run, CPD_OUT, "PRERUN_MAXB_EXCEEDED\tbatches=1024\tmaxb=1024") &&
-               ckk_has(out_run, CPD_OUT, "reason=batch-count-reaches-release-prep-maxb-1024") && sy_exists(rs0) == 0,
-               "run-refuses-windows-tsv-at-maxb-before-start");
+            const char final_row[] = "W0256\t1\tnormal\t1\tb256_0\n";
+            if (mm_copy(big + bp2, 32768 - bp2, final_row, sizeof final_row - 1)) return 2;
+            bp2 += sizeof final_row - 1;
+            if (cx_write(window_file, big, bp2) ||
+                cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- run --root '%s' --out '%s' --mock-runner '%s'", cwd, cwd, work, run_dir, mock)) return 2;
+            int run_over_limit = ckk_sh("check-prerun-drive", cmd, plan_out, sizeof plan_out);
+            ck(run_over_limit == 2 && ckk_has(plan_out, CPD_OUT, "PRERUN_MAXB_EXCEEDED\tbatches=2049\tmaxb=2048") &&
+               ckk_has(plan_out, CPD_OUT, "reason=batch-count-exceeds-release-prep-maxb") && sy_exists(rs0) == 0,
+               "run-refuses-2049-from-windows-tsv-before-start");
             mm_free(big);
         }
 
@@ -2488,9 +2543,11 @@ int main(int argc, char **argv) {
             cx_fmt(rawids, sizeof rawids, "%s/m8-raw799.ids", work) ||
             cx_fmt(pmock, sizeof pmock, "%s/m8-mock.sh", work) ||
             cx_fmt(penv, sizeof penv, "%s/prerun-env.tsv", pout)) return 2;
+        if (cpd_prepare_std_fixture(work)) return 2;
         const char *m8_setup =
             "set -e; R=\"$1\"; C=\"$2\"; RAW=\"$3\"; MOCK=\"$4\"; "
             "mkdir -p \"$R/tests\" \"$R/build\" \"$R/release/evidence\"; "
+            "cp -R \"$CPD_STD_FIXTURE/build/.\" \"$R/build/\"; "
             "printf '# no split groups in this fixture\\n' > \"$R/tests/split-parents.tsv\"; "
             "printf 'id\\timplementation\\tlayer\\tsource\\tmode\\tplatform\\tbudget_seconds\\tmaterials\\tentry\\targs\\tcoverage\\texpect\\theaders\\ttier\\n"
             "b-impl-1\\tIMPLEMENTED\\tcontract\\tt.cx\\tSOURCE\\tlnx/x86_64\\t55\\t-\\tt.cx\\t-\\tc1\\trc0:M\\tproduct\\tdaily\\n"
@@ -2682,6 +2739,7 @@ int main(int argc, char **argv) {
            "r74f-relative-root-realpath-prunes-historical-deferred-and-keeps-other-evidence: normalizes --root . so frozen-root/unisacc.com is valid, leaves the historical *-deferred.tsv out of the frozen root (it would otherwise be multiplied into every count of deferred-now), keeps every other evidence file, and logs outer_overhead_ms");
 
         /* 14b: prepare --times-file fallback to latest_strict and unmeasured daily-compile-smoke-* >= 15000ms */
+        if (cpd_prepare_std_fixture(work)) return 2;
         const int hang_ms = batch_window_ms - 719;
         /* Keep total wall minus total batch time at 6000 ms under either limit tier. */
         const int heavy_wall_ms = hang_ms + 2217 + 2063 + 6000 - 3000 - 3500;
@@ -2715,12 +2773,13 @@ int main(int argc, char **argv) {
             "PRERUN_WINDOW\\twindow=W0002\\tphase=heavy\\tattempt=1\\tjobs=1\\trc=0\\twall_ms=%d\\n' > \"$R/release/evidence/0.0.90/prerun-supervise.log\"; "
             "printf 'win-argv-facts\\t2217\\n' > \"$R/build/phase-times.tsv\"; "
             "printf 'win-argv-facts\\n' > \"$R/tests/commit-tier-selection.tsv\"; "
+            "cp -R \"$CPD_STD_FIXTURE/build/.\" \"$R/build/\"; "
             "cd \"$R\" && git init -q -b main && git config user.name r74 && git config user.email r74@localhost && "
             "git add . && git commit -qm init && REV=$(git rev-parse HEAD); "
             "mkdir -p \"$C/$REV/ape-final\"; "
             "printf '#!/bin/sh\\necho unisacc 0.0.91\\n' > \"$C/$REV/ape-final/unisacc-next.com\" && chmod +x \"$C/$REV/ape-final/unisacc-next.com\"; "
             "printf 'rev=%%s\\nroot=%%s\\n' \"$REV\" \"$R\" > \"$C/$REV/chain-run.identity\"; "
-            "HOME=\"$H\" sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- prepare --from-chain-dir \"$C\" --root \"$R\" --version 0.0.91 --ids-file \"$R/tests/batch-domain-index.tsv\" --priority-file \"$R/tests/commit-tier-selection.tsv\" --normal-jobs 2 --unmeasured-ms 5000 --out \"$O1\" && "
+            "cd '%s' && HOME=\"$H\" sh ./unisacc.com '%s/tools/prerun-drive.cx' -- prepare --from-chain-dir \"$C\" --root \"$R\" --version 0.0.91 --ids-file \"$R/tests/batch-domain-index.tsv\" --priority-file \"$R/tests/commit-tier-selection.tsv\" --normal-jobs 2 --unmeasured-ms 5000 --out \"$O1\" && "
             "grep -q 'times_file\t.*/release/evidence/v0.0.90-strict-2026-11-22.tsv$' \"$O1/prerun-env.tsv\" && "
             "grep -q '^W0000\t1\twarmup\t1\twin-argv-facts$' \"$O1/windows.tsv\" && "
             "grep -q '^W0001\t2\tnormal\t2\tdaily-compile-smoke-01,daily-compile-smoke-02$' \"$O1/windows.tsv\" && "

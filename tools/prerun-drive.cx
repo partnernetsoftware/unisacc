@@ -39,7 +39,7 @@
 
 #define PD_PW 4400
 #define PD_MAX_IDS TP_BATCH_CAP
-#define PD_PREP_MAXB 1024
+#define PD_PREP_MAXB 2048
 #define PD_MAX_WINS 2048
 #define PD_MAX_FILES (PD_MAX_WINS + PD_MAX_IDS)
 static int pd_child_seconds, pd_batch_seconds, pd_outer_seconds;
@@ -751,9 +751,9 @@ static int pd_build_plan(int win_size, int warmup_n, const char *out_dir) {
     if (pd_max_wins < 1 || pd_max_wins > PD_MAX_WINS) return pd_refuse("invalid-max-wins");
     if (pd_unmeasured_ms < 0 || pd_unmeasured_ms > PD_BATCH_WINDOW_MS) return pd_refuse("invalid-unmeasured-ms");
     if (pd_nids <= 0) return pd_refuse("empty-ids-file");
-    if (pd_nids >= PD_PREP_MAXB) {
+    if (pd_nids > PD_PREP_MAXB) {
         fprintf(stderr, "PRERUN_MAXB_EXCEEDED\tbatches=%d\tmaxb=%d\n", pd_nids, PD_PREP_MAXB);
-        return pd_refuse("batch-count-reaches-release-prep-maxb-1024");
+        return pd_refuse("batch-count-exceeds-release-prep-maxb");
     }
     for (i = 0; i < pd_nids; i++) {
         used[i] = 0;
@@ -2189,9 +2189,9 @@ static const char *pd_validate_windows(const unsigned char *wb, int64_t wn, cons
         }
     }
     if (row < 0) return row == -2 ? "invalid-window-jobs" : "invalid-window-row";
-    if (nb >= PD_PREP_MAXB) {
+    if (nb > PD_PREP_MAXB) {
         fprintf(stderr, "PRERUN_MAXB_EXCEEDED\tbatches=%d\tmaxb=%d\n", nb, PD_PREP_MAXB);
-        return "batch-count-reaches-release-prep-maxb-1024";
+        return "batch-count-exceeds-release-prep-maxb";
     }
     if (pd_has_duplicate(windows[0], sizeof windows[0], nw)) return "duplicate-window-id";
     if (pd_has_duplicate(batches[0], sizeof batches[0], nb)) return "duplicate-batch-id";
@@ -4309,7 +4309,7 @@ static int pd_git_show_rev(const char *root, const char *rev, const char *rel, u
     return 0;
 }
 
-static int pd_load_repo_batch_meta(const char *root, const char *rev) {
+static int pd_load_repo_batch_meta(const char *root, const char *rev, char *frozen, char *launcher) {
     char p[PD_PW];
     unsigned char *b = 0; int64_t n = 0;
     pd_nbmeta = 0; pd_npq = 0; pd_nsplit_p = 0;
@@ -4322,33 +4322,28 @@ static int pd_load_repo_batch_meta(const char *root, const char *rev) {
         if (rc) return pd_refuse("prepare-batch-meta-limit");
     }
     if (pd_git_show_rev(root, rev, "tests/batch-domain-index.tsv", &b, &n)) {
-        /* Compute batch-domain-index from an exclusive mkdtemp git-archive snapshot of rev (never mutable worktree). */
-        char snap[PD_PW], cmd[4096], qp[PD_PW], qc[PD_PW], why[256];
-        const char *td = sy_tmpdir();
-        const char *btd = (td && td[0] == '/') ? td : "/tmp";
-        if (sy_mkdtemp(btd, "pd-rev-snap-", snap, sizeof snap) == 0 &&
-            !cx_fmt(cmd, sizeof cmd, "git -C '%s' archive '%s' -- tests tools cx cxroot.tsv | tar -x -C '%s'", root, rev, snap)) {
-            char *av[] = {"sh", "-c", cmd, 0};
-            np_result ar = {0};
-            if (!np_run(av, 0, 0, 20, &ar, why, sizeof why) && ar.rc == 0 &&
-                sy_realpath("./unisacc.com", qp, sizeof qp) > 0 &&
-                !cx_fmt(qc, sizeof qc, "%s/tools/derived-query.cx", snap) &&
-                sy_exists(qp) == 1 && sy_exists(qc) == 1) {
-                char *qv[] = {"sh", qp, qc, "--", "batch-domains", "--root", snap, "--path", 0};
-                np_result qr = {0};
-                if (!np_run(qv, root, 0, 30, &qr, why, sizeof why) && qr.rc == 0 && qr.out && qr.outn > 0) {
-                    size_t ql = (size_t)qr.outn;
-                    while (ql > 0 && (qr.out[ql - 1] == '\n' || qr.out[ql - 1] == '\r')) ql--;
-                    if (ql > 0 && ql < sizeof p) {
-                        mm_copy(p, sizeof p, qr.out, ql);
-                        p[ql] = 0;
-                        sy_read_file(p, &b, &n, 8 << 20);
-                    }
-                }
-                np_free(&qr);
-            }
-            np_free(&ar);
-            (void)sy_remove_all(snap);
+        /* Derive against the same pinned source root the windows will use. */
+        char *qv[] = {"sh", launcher, "tools/derived-query.cx", "--", "batch-domains", "--root", frozen, "--path", 0};
+        np_result qr = {0};
+        char why[256];
+        int tr = np_run(qv, frozen, 0, 30, &qr, why, sizeof why);
+        size_t ql = qr.out ? qr.outn : 0;
+        while (ql > 0 && (qr.out[ql - 1] == '\n' || qr.out[ql - 1] == '\r')) ql--;
+        int ok = !tr && !qr.rc && !qr.residue && ql > 0 && ql < sizeof p &&
+                 !mm_copy(p, sizeof p, qr.out, ql);
+        if (ok) {
+            p[ql] = 0;
+            ok = !sy_read_file(p, &b, &n, 8 << 20) && n > 0;
+        }
+        if (!ok) {
+            fprintf(stderr, "PRERUN_DOMAINS\tREFUSE\ttransport=%d\trc=%d\tdetail=%s\n", tr, qr.rc, tr ? why : "-");
+            if (qr.err) fputs(qr.err, stderr);
+            if (qr.out) fputs(qr.out, stderr);
+        }
+        np_free(&qr);
+        if (!ok) {
+            mm_free(b);
+            return pd_refuse("prepare-batch-domains");
         }
     }
     if (b && n > 0) {
@@ -4547,7 +4542,6 @@ static int pd_cmd_prepare(const char *from_chain_dir, const char *root_arg, cons
     }
     if (strlen(chain_rev) != 40) return pd_refuse("invalid-chain-rev");
     if (strcmp(chain_rev, head_rev) != 0) return pd_refuse("candidate-rev-mismatch");
-    if (pd_load_repo_batch_meta(root, chain_rev)) return 2;
     if (cx_fmt(ape_path, sizeof ape_path, "%s/ape-final/unisacc-next.com", cdir) || sy_exists(ape_path) != 1)
         return pd_refuse("missing-candidate-ape");
     {
@@ -4575,6 +4569,50 @@ static int pd_cmd_prepare(const char *from_chain_dir, const char *root_arg, cons
         np_free(&vr);
     }
     if (!pd_archive_version(ver)) return pd_refuse("prepare-invalid-version");
+    if (out_arg && out_arg[0]) {
+        cx_fmt(out_dir, sizeof out_dir, "%s", out_arg);
+    } else {
+        const char *td = sy_tmpdir();
+        const char *btd = (td && td[0] == '/') ? td : "/tmp";
+        if (cx_fmt(out_dir, sizeof out_dir, "%s/unisacc-session-v%s-prerun-%.10s", btd, ver, chain_rev))
+            return pd_refuse("out-dir-bound");
+    }
+    pd_mkdirs(out_dir);
+    if (sr_pin_no_purge(out_dir)) return pd_refuse("evidence-not-pinned");
+    /* cx/ and ext/ are partly materialized inputs, not all tracked by git. */
+    char frozen[PD_PW], frozen_rev[64], pins[PD_PW];
+    const char *pin_path = "build/ext-package-pins.tsv";
+    unsigned char *locked = 0;
+    int64_t locked_n = 0;
+    if (pd_git_show_rev(root, chain_rev, pin_path, &locked, &locked_n))
+        return pd_refuse("prepare-std-pins-missing");
+    char pins_sha[65], frozen_sha[65];
+    int hash_rc = sy_sha256_hex(locked, locked_n, pins_sha);
+    mm_free(locked);
+    if (pd_freeze_source_root(root, out_dir, frozen, sizeof frozen, frozen_rev, sizeof frozen_rev) ||
+        !tx_eqz(frozen_rev, chain_rev))
+        return pd_refuse("prepare-frozen-source");
+    if (hash_rc || cx_fmt(pins, sizeof pins, "%s/%s", frozen, pin_path) ||
+        pd_file_sha256_hex(pins, frozen_sha) || !tx_eqz(pins_sha, frozen_sha))
+        return pd_refuse("prepare-std-pins-mismatch");
+    char launcher[PD_PW];
+    if (sy_realpath("unisacc.com", launcher, sizeof launcher) <= 0)
+        return pd_refuse("prepare-std-launcher");
+    char *mat[] = {"env", "-u", "GIT_DIR", "-u", "GIT_INDEX_FILE", "-u", "GIT_WORK_TREE",
+                   "sh", launcher, "tools/std-materialize.cx", "--", "materialize", "--root", frozen, "--copy", 0};
+    np_result mr = {0};
+    int tr = np_run(mat, 0, 0, pd_child_seconds, &mr, why, sizeof why);
+    int mat_ok = !tr && !mr.rc && !mr.residue && mr.out && strstr(mr.out, "STD_MAT\tOK\tpackage=");
+    if (!mat_ok) {
+        fprintf(stderr, "PRERUN_STD\tREFUSE\ttransport=%d\trc=%d\tdetail=%s\n", tr, mr.rc, tr ? why : "-");
+        if (mr.out) fputs(mr.out, stderr);
+        if (mr.err) fputs(mr.err, stderr);
+    }
+    np_free(&mr);
+    if (!mat_ok) return pd_refuse("prepare-std-materialize");
+    printf("PRERUN_STD\tPREPARED\trev=%s\tpins_sha256=%s\n", frozen_rev, pins_sha);
+
+    if (pd_load_repo_batch_meta(root, chain_rev, frozen, launcher)) return 2;
     if (!pd_npq) return pd_refuse("empty-expected-runnable");
     {
         unsigned char *split = 0;
@@ -4587,16 +4625,6 @@ static int pd_cmd_prepare(const char *from_chain_dir, const char *root_arg, cons
         mm_free(split);
         if (invalid) return pd_refuse("prepare-invalid-split-parents");
     }
-    if (out_arg && out_arg[0]) {
-        cx_fmt(out_dir, sizeof out_dir, "%s", out_arg);
-    } else {
-        const char *td = sy_tmpdir();
-        const char *btd = (td && td[0] == '/') ? td : "/tmp";
-        if (cx_fmt(out_dir, sizeof out_dir, "%s/unisacc-session-v%s-prerun-%.10s", btd, ver, chain_rev))
-            return pd_refuse("out-dir-bound");
-    }
-    pd_mkdirs(out_dir);
-    if (sr_pin_no_purge(out_dir)) return pd_refuse("evidence-not-pinned");
 
     char latest_strict[PD_PW] = {0}, ids_path[PD_PW] = {0}, times_path[PD_PW] = {0}, prio_path[PD_PW] = {0};
     pd_find_latest_strict(root, ver, latest_strict, sizeof latest_strict);
