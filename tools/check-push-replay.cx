@@ -1319,14 +1319,34 @@ static void empty_replay(const char *svc) {
            "identical-replay-does-not-create-empty-commit");
     np_free(&r);
 }
-static int exact_worker(char *old, char *next, np_result *result) {
+static int exact_worker(char *ref, char *old, char *next, np_result *result) {
     char deadline[32];
     int64_t now = sy_mono_ns();
     if (now < 0 || cx_fmt(deadline, sizeof deadline, "%lld", (long long)(now + 45000000000LL)))
         setup_error("exact deadline");
     char *args[] = {push_image, repo, repo, repo, deadline, "--exact-parent",
-                    "refs/heads/main", old, "--push-owner", "outsider", next, 0};
+                    ref, old, "--push-owner", "outsider", next, 0};
     return run(repo, args, result);
+}
+
+static void exact_fake_home(const char *home, char *helper, size_t helper_cap, char *bin, size_t bin_cap) {
+    char gh_dir[4500];
+    if (cx_fmt(gh_dir, sizeof gh_dir, "%s/.local/bin", home) ||
+        cx_fmt(bin, bin_cap, "%s/gh", gh_dir) ||
+        cx_fmt(helper, helper_cap, "!%s auth git-credential", bin) ||
+        sy_mkdir_all(gh_dir, 0700) || sy_write_atomic(bin, "#!/bin/sh\nexit 1\n", 17, 0700))
+        setup_error("exact fixture gh");
+}
+
+static void exact_home_refused(const char *home, char *helper, char *ref, char *old, char *next,
+                               const char *assertion) {
+    char *configure[] = {"git", "config", "--local", "credential.helper", helper, 0};
+    if (sy_setenv("HOME", home, 1)) setup_error("exact fixture change HOME");
+    check_setup(repo, configure);
+    np_result r = {0};
+    int rc = exact_worker(ref, old, next, &r);
+    expect(rc == 1 && has(&r, "reason=exact-transport-unsupported"), assertion);
+    np_free(&r);
 }
 
 static void exact_parent(void) {
@@ -1362,7 +1382,7 @@ static void exact_parent(void) {
         sy_unsetenv("UNISACC_INTEGRATOR") || sy_unsetenv("DEVSVC_HOME") || sy_unsetenv("DV_PIN_DIR"))
         setup_error("exact isolated freeze");
     np_result r = {0};
-    int rc = exact_worker(old, next, &r);
+    int rc = exact_worker("refs/heads/main", old, next, &r);
     git_oid(origin, "refs/heads/main", remote);
     expect(rc == 1 && tx_eqz(remote, old) && has(&r, "reason=exact-pre-push-hook") &&
            has(&r, "PREPUSH_REFUSE\tref=refs/heads/main\treason=frozen\tsources=devsvc freeze lock owner=holder exp=200") &&
@@ -1381,15 +1401,87 @@ static void exact_parent(void) {
     check_setup(repo, set_url);
     check_setup(repo, rule1);
     check_setup(repo, rule2);
-    rc = exact_worker(old, next, &r);
+    rc = exact_worker("refs/heads/main", old, next, &r);
     git_oid(origin, "refs/heads/main", remote);
     expect(rc == 1 && tx_eqz(remote, old) && has(&r, "reason=exact-second-url-rewrite"),
            "exact-second-push-instead-of-refused");
     np_free(&r);
     check_setup(repo, unrule2);
-    rc = exact_worker(old, next, &r);
+    rc = exact_worker("refs/heads/main", old, next, &r);
     git_oid(origin, "refs/heads/main", remote);
     expect(!rc && tx_eqz(remote, next) && has(&r, "\tmode=exact-parent"), "exact-single-push-rewrite-published");
+    np_free(&r);
+
+    char helper[4500], gh[4500];
+    char *switch_version[] = {"git", "switch", "-q", "-c", "v0.2.19", 0};
+    char *loopback[] = {"git", "remote", "set-url", "origin", "https://127.0.0.1:1/fixture.git", 0};
+    char *configure[] = {"git", "config", "--local", "credential.helper", helper, 0};
+    exact_fake_home(private_home, helper, sizeof helper, gh, sizeof gh);
+    check_setup(repo, switch_version);
+    char ref[] = "refs/heads/v0.2.19", wrong[41];
+    set_url[4] = origin;
+    check_setup(repo, set_url);
+    char *unrelated[] = {"git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                         "commit-tree", "HEAD^{tree}", "-m", "Unrelated candidate", 0};
+    if (run(origin, unrelated, &r) || r.outn != 41 || tx_copy(wrong, sizeof wrong, r.out, 40))
+        setup_error("exact version unrelated parent");
+    np_free(&r);
+    rc = exact_worker(ref, wrong, next, &r);
+    expect(rc == 1 && has(&r, "reason=exact-local-parent-or-tip"), "exact-version-wrong-parent-refused-before-transport");
+    np_free(&r);
+    char *set_remote_tip[] = {"git", "update-ref", ref, wrong, 0};
+    check_setup(origin, set_remote_tip);
+    rc = exact_worker(ref, old, next, &r);
+    git_oid(origin, ref, remote);
+    expect(rc == 1 && tx_eqz(remote, wrong) && has(&r, "reason=exact-remote-moved") &&
+           !has(&r, "[rejected]"),
+           "exact-version-remote-moved-without-writing");
+    np_free(&r);
+    set_remote_tip[3] = old;
+    check_setup(origin, set_remote_tip);
+    rc = exact_worker(ref, old, next, &r);
+    git_oid(origin, ref, remote);
+    expect(!rc && tx_eqz(remote, next) && has(&r, "\tmode=exact-parent"), "exact-version-fast-forward-published");
+    np_free(&r);
+    check_setup(repo, loopback);
+    check_setup(repo, configure);
+    rc = exact_worker(ref, old, next, &r);
+    expect(rc == 1 && has(&r, "reason=exact-ref-unverified"), "exact-version-home-gh-reaches-remote-verification");
+    if (!has(&r, "reason=exact-ref-unverified") && r.outn) fwrite(r.out, 1, r.outn, stdout);
+    np_free(&r);
+    configure[4] = "!gh auth git-credential; exit 0";
+    check_setup(repo, configure);
+    rc = exact_worker(ref, old, next, &r);
+    expect(rc == 1 && has(&r, "reason=exact-transport-unsupported"), "exact-version-arbitrary-shell-helper-refused");
+    np_free(&r);
+    char trailing[4600];
+    if (cx_fmt(trailing, sizeof trailing, "%s; exit 0", helper)) setup_error("exact trailing helper");
+    exact_home_refused(private_home, trailing, ref, old, next, "exact-version-home-gh-trailing-command-refused");
+    if (sy_chmod(gh, 0720)) setup_error("exact unsafe helper mode");
+    exact_home_refused(private_home, helper, ref, old, next, "exact-version-group-writable-gh-refused");
+    if (sy_chmod(gh, 0700)) setup_error("exact restore helper mode");
+    char bad_home[4500], bad_helper[4600], bad_gh[4500];
+    if (cx_fmt(bad_home, sizeof bad_home, "%s/../home", private_home) ||
+        cx_fmt(bad_helper, sizeof bad_helper, "!%s/.local/bin/gh auth git-credential", bad_home))
+        setup_error("exact parent traversal home");
+    exact_home_refused(bad_home, bad_helper, ref, old, next, "exact-version-home-parent-component-refused");
+    if (cx_fmt(bad_home, sizeof bad_home, "%s/relative-home", repo)) setup_error("exact relative home path");
+    exact_fake_home(bad_home, bad_helper, sizeof bad_helper, bad_gh, sizeof bad_gh);
+    exact_home_refused("relative-home", "!relative-home/.local/bin/gh auth git-credential", ref, old, next,
+                       "exact-version-relative-home-refused");
+    if (cx_fmt(bad_home, sizeof bad_home, "%s/home with space", parent)) setup_error("exact spaced home");
+    exact_fake_home(bad_home, bad_helper, sizeof bad_helper, bad_gh, sizeof bad_gh);
+    exact_home_refused(bad_home, bad_helper, ref, old, next, "exact-version-home-with-space-refused");
+    if (cx_fmt(bad_home, sizeof bad_home, "%s/home'quoted", parent)) setup_error("exact quoted home");
+    exact_fake_home(bad_home, bad_helper, sizeof bad_helper, bad_gh, sizeof bad_gh);
+    exact_home_refused(bad_home, bad_helper, ref, old, next, "exact-version-home-with-quote-refused");
+    if (sy_setenv("HOME", private_home, 1)) setup_error("exact fixture restore HOME");
+    char *switch_main[] = {"git", "switch", "-q", "main", 0};
+    check_setup(repo, switch_main);
+    configure[4] = helper;
+    check_setup(repo, configure);
+    rc = exact_worker("refs/heads/main", old, next, &r);
+    expect(rc == 1 && has(&r, "reason=exact-transport-unsupported"), "exact-main-cannot-use-version-https");
     np_free(&r);
 }
 
@@ -1465,6 +1557,28 @@ static void published_ff(const char *worker, const char *core) {
            tx_eqz(observed, old), "published-local-tracking-and-unofficial-ref-refused");
     np_free(&r);
     check_setup(repo, publish);
+
+    char gh_home[4400], helper[4500], gh_bin[4500];
+    if (cx_fmt(gh_home, sizeof gh_home, "%s/publish-home", parent)) setup_error("published fixture HOME");
+    exact_fake_home(gh_home, helper, sizeof helper, gh_bin, sizeof gh_bin);
+    char *credential[] = {"git", "config", "--local", "credential.helper", helper, 0};
+    char *no_credential[] = {"git", "config", "--local", "--unset", "credential.helper", 0};
+    char *https_endpoint[] = {"git", "remote", "set-url", "origin", "https://127.0.0.1:1/fixture.git", 0};
+    char *local_endpoint[] = {"git", "remote", "set-url", "origin", origin, 0};
+    const char *old_home = sy_env("HOME");
+    char original_home[4400];
+    if (!old_home || cx_fmt(original_home, sizeof original_home, "%s", old_home) ||
+        sy_setenv("HOME", gh_home, 1)) setup_error("published fixture change HOME");
+    check_setup(repo, credential);
+    check_setup(repo, https_endpoint);
+    rc = published_worker(worker, "cc", candidate, frozen, old, &r);
+    git_oid(origin, "refs/heads/main", observed);
+    expect(rc == 1 && has(&r, "reason=published-context") && tx_eqz(observed, old),
+           "published-home-gh-helper-refused");
+    np_free(&r);
+    check_setup(repo, local_endpoint);
+    check_setup(repo, no_credential);
+    if (sy_setenv("HOME", original_home, 1)) setup_error("published fixture restore HOME");
 
     char *split[] = {"git", "config", "remote.origin.pushurl", other, 0};
     char *unsplit[] = {"git", "config", "--unset", "remote.origin.pushurl", 0};
