@@ -56,7 +56,51 @@ static int has(const char *h, const char *n) {
     return 0;
 }
 
-int main(void) {
+static void delivery_scope(const char *pc, const char *freeze) {
+    char cmd[3600], out[4096];
+    if (cx_fmt(cmd, sizeof cmd,
+        "cd '%s' && export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\" GIT_INDEX_FILE=\"$PWD/.git/index\" && "
+        "git switch -q --detach --discard-changes \"$(git rev-list --max-parents=0 HEAD)\" && "
+        "git update-ref refs/remotes/origin/main HEAD && git update-ref refs/remotes/origin/v0.2.21 HEAD && "
+        "printf '%s' > build/freeze.tsv && echo staged > exec/a.tsv && git add build/freeze.tsv exec/a.tsv && "
+        "mkdir archive && git archive -o preview.tar \"$(git write-tree)\" && tar -xf preview.tar -C archive && "
+        "ln -s ../unisacc.com archive/unisacc.com && ln -s ../cx archive/cx && "
+        "ln -s ../../tools/cxlib archive/tools/cxlib && ln -s ../../tools/dv archive/tools/dv && "
+        "ln -s ../../tools/bound archive/tools/bound",
+        td, freeze) || sh(cmd, out, sizeof out)) { ck(0, "delivery-archive-setup"); return; }
+    const char *branches[] = {"v0.2.21", "main", ""};
+    const char *cases[] = {"archive-version-skips-main-freeze", "archive-main-blocked", "archive-no-target-blocked"};
+    for (int i = 0; i < 3; i++) {
+        char branch[160];
+        if (cx_fmt(branch, sizeof branch, i == 2 ? "unset UNISACC_DELIVER_TARGET_BRANCH;" :
+            "export UNISACC_DELIVER_TARGET_BRANCH=%s;", branches[i]) ||
+            cx_fmt(cmd, sizeof cmd,
+                "cd '%s/archive' && export GIT_DIR='%s/.git' GIT_WORK_TREE=\"$PWD\" GIT_INDEX_FILE='%s/.git/index' && "
+                "%s unset UNISACC_INTEGRATOR; "
+                "UNISACC_PRECHECK_EXPECT_TREE=\"$(git write-tree)\" UNISACC_PRECOMMIT_NO_ISOLATE=1 "
+                "sh '%s/unisacc.com' '%s' -- --preview-ledgers 2>&1",
+                td, td, td, branch, root, pc)) { ck(0, cases[i]); continue; }
+        int rc = sh(cmd, out, sizeof out);
+        int skip = has(out, "FREEZE_SCOPE skip=delivery branch=v0.2.21");
+        int frozen = has(out, "冻结中");
+        int bound = has(out, "PRECHECK_DELIVERY_TARGET\tbranch=");
+        int ok = i == 0 ? rc == 0 && bound && skip && !frozen : rc == 1 && frozen && !skip && bound == (i == 1);
+        ck(ok, cases[i]);
+        if (!ok)
+            sy_printf("DELIVERY_FREEZE_PROBE rc=%d\n%s", rc, out);
+    }
+}
+
+static void cleanup(void) {
+    char cmd[600];
+    if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", td)) sh(cmd, 0, 0);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 1 && (argc != 3 || strcmp(argv[1], "--delivery-scope"))) return 2;
+    if (argc == 3 && argv[2][0] != '/') return 2;
+    /* Fixture commits edit the protected freeze ledger; freeze authorization is tested separately. */
+    if (sy_setenv("DEVSVC_OWNER", "cc", 1)) return 2;
     char out[4096], cwd[400]; char *o = 0; size_t n = 0;
     {   char *v[] = {"pwd", 0}; if (cx_runv_timeout(v, 10, &o, &n) != 0 || n < 2 || n >= sizeof cwd) { ck(0, "cwd"); return 1; }
         mm_copy(cwd, sizeof cwd, o, n); cwd[n] = 0; for (n = 0; cwd[n]; n++) if (cwd[n] == '\n') cwd[n] = 0;
@@ -79,6 +123,12 @@ int main(void) {
             td, root, root, root, root, root, root, root) || sh(cmd, 0, 0)) { ck(0, "git-init"); return 1; } }
     const char *FAR = "sid1\\tbase1\\tcdx\\t4102444800\\texec src seed\\n";
     const char *PAST = "sid1\\tbase1\\tcdx\\t1000000000\\texec src seed\\n";
+    if (argc == 3) {
+        delivery_scope(argv[2], FAR);
+        cleanup();
+        sy_printf("CHECK_PRECOMMIT_FREEZE\tfailed=%d\n", failed);
+        return failed ? 1 : 0;
+    }
     int rc;
     rc = run2(FAR, "exec/a.tsv", "", out, sizeof out);
     ck(rc == 1 && has(out, "冻结中"), "frozen-product-path-refused");
@@ -264,7 +314,12 @@ int main(void) {
             ck(rc == 1 && has(out, "BLOCKED freeze-gate-unavailable"), "missing-cxroot-during-freeze-refused");
         } else ck(0, "missing-cxroot-during-freeze-refused");
     }
-    {   char cmd[600]; if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", td)) sh(cmd, 0, 0); }
+    {
+        char pc[600];
+        if (cx_fmt(pc, sizeof pc, "%s/tools/precommit.cx", root)) ck(0, "delivery-archive-tool-path");
+        else delivery_scope(pc, FAR);
+    }
+    cleanup();
     sy_printf("CHECK_PRECOMMIT_FREEZE\tfailed=%d\n", failed);
     return failed ? 1 : 0;
 }
