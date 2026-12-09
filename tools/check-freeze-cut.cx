@@ -603,6 +603,54 @@ int main(int argc, char **argv) {
     ck(r.rc == 0 && fc_has(&r, "NC_OK"), "no-commit-freeze-tsv-clean", &r);
     pr_free(&r);
 
+    char repo_slot[1024];
+    cx_fmt(repo_slot, sizeof repo_slot, "%s/repo_existing_slot", dir);
+    init_repo(repo_slot, "已公开");
+    cx_fmt(shcmd, sizeof shcmd,
+        "cd '%s' && printf '68\\t0.1.3\\t退回版本\\t进行中\\told\\n69\\t0.1.4\\t已有槽\\t进行中\\tkeep me\\n' >> build/version-seq.tsv && "
+        "printf '# 0.1.4 计划:已有槽\\nplanned_units=8\\ndone_units=UNMEASURED\\nunplanned_units=0\\na_class=已有槽\\na_files_cap=24\\nfreeze_at=TBD\\n\\n回滚 plans/v0.1.4.md\\n' > plans/v0.1.4.md && "
+        "git add build/version-seq.tsv plans/v0.1.4.md && git commit -qm 'Reserve release slot'", repo_slot);
+    fc_sh(g_root, shcmd, 15, &r);
+    ck(r.rc == 0, "reserve-current-and-previous-slots", &r);
+    pr_free(&r);
+    cx_fmt(args, sizeof args,
+        "--cut --repo '%s' --version 0.1.4 --topic '已有槽' --owner cc --use-existing-plan --no-derive --no-commit", repo_slot);
+    run_fc("", args, &r);
+    ck(r.rc == 2 && fc_has(&r, "prev-version-not-public"), "active-previous-slot-blocks-cut", &r);
+    pr_free(&r);
+    cx_fmt(shcmd, sizeof shcmd,
+        "set -e; cd '%s'; sh '%s/unisacc.com' '%s/tools/verseq-gen.cx' -- --retire 0.1.3 --into 0.1.4 --reason folded; "
+        "git diff --quiet; "
+        "sh '%s/unisacc.com' '%s/tools/verseq-gen.cx' -- --retire 0.1.3 --into 0.1.4 --reason folded --write; "
+        "git add build/version-seq.tsv && git commit -qm 'Retire previous release slot'",
+        repo_slot, g_root, g_root, g_root, g_root);
+    fc_sh(g_root, shcmd, 20, &r);
+    ck(r.rc == 0 && fc_has(&r, "VERSEQ_RETIRE\tWROTE\tversion=0.1.3\tinto=0.1.4\tslot=68"), "retire-slot-with-reason", &r);
+    pr_free(&r);
+    cx_fmt(shcmd, sizeof shcmd,
+        "cd '%s' && sh '%s/unisacc.com' '%s/tools/verseq-gen.cx' -- --retire 0.1.2 --into 0.1.4 --reason folded --write",
+        repo_slot, g_root, g_root);
+    fc_sh(g_root, shcmd, 15, &r);
+    ck(r.rc == 2 && fc_has(&r, "source-not-withdrawable"), "published-slot-cannot-be-retired", &r);
+    pr_free(&r);
+    cx_fmt(args, sizeof args,
+        "--cut --repo '%s' --version 0.1.4 --topic '别的类别' --owner cc --use-existing-plan --no-derive --no-commit", repo_slot);
+    run_fc("", args, &r);
+    ck(r.rc == 2 && fc_has(&r, "existing-slot-class-mismatch"), "wrong-class-cannot-reuse-slot", &r);
+    pr_free(&r);
+    cx_fmt(args, sizeof args,
+        "--cut --repo '%s' --version 0.1.4 --topic '已有槽' --owner cc --use-existing-plan --no-derive --no-commit", repo_slot);
+    run_fc("", args, &r);
+    ck(r.rc == 0 && fc_has(&r, "PASS_UNCOMMITTED\tversion=0.1.4\tslot=69") &&
+       fc_has(&r, "prev_public=0.1.2"), "reuse-active-slot-and-skip-retired-predecessor", &r);
+    pr_free(&r);
+    cx_fmt(shcmd, sizeof shcmd,
+        "cd '%s' && git diff --quiet HEAD -- build/version-seq.tsv && grep -F '已退役' build/version-seq.tsv | grep -F 'old;已并入 v0.1.4;folded' && "
+        "grep -Fx \"$(printf '69\\t0.1.4\\t已有槽\\t进行中\\tkeep me')\" build/version-seq.tsv", repo_slot);
+    fc_sh(g_root, shcmd, 15, &r);
+    ck(r.rc == 0, "retirement-preserves-slot-order-and-current-row", &r);
+    pr_free(&r);
+
     /* 12. Rollback sentinel preservation (no git reset --hard) & restore error detection */
     char repo_rb[1024];
     cx_fmt(repo_rb, sizeof repo_rb, "%s/repo_rb", dir);

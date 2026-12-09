@@ -1710,7 +1710,10 @@ static int fc_do_cut(const char *repo, const char *ver, const char *topic, const
             return refuse("prev-in-release-on-main", seq.pending_detail);
         }
     }
-    if (seq.found_target) return refuse("version-already-in-seq", ver);
+    if (seq.found_target && (!use_existing_plan || !tx_eqz(seq.target_state, "进行中")))
+        return refuse("version-already-in-seq", ver);
+    if (seq.found_target && !tx_eqz(seq.target_class, topic))
+        return refuse("existing-slot-class-mismatch", seq.target_class);
 
     FreezeInfo frz;
     int fr = fc_inspect_freeze(repo, ver, &frz);
@@ -1742,7 +1745,7 @@ static int fc_do_cut(const char *repo, const char *ver, const char *topic, const
     char rwhy[256];
     RcCandidate pre_rc;
     if (rcand_load(txn.cand_p, &pre_rc, rwhy, sizeof rwhy) != 0) return refuse("candidate-tsv-malformed", rwhy);
-    long next_slot = seq.max_slot + 1;
+    long next_slot = seq.found_target ? seq.target_slot : seq.max_slot + 1;
     const char *prev_show = seq.pending_ver[0] ? seq.pending_ver : (seq.prev_ver[0] ? seq.prev_ver : pre_rc.version);
     const char *eff_ac = (a_class && a_class[0]) ? a_class : topic;
 
@@ -1769,10 +1772,12 @@ static int fc_do_cut(const char *repo, const char *ver, const char *topic, const
     }
 
     /* C0a write: build/version-seq.tsv, release/candidate.tsv (version+tag+commit+workflow_ref+ci_run_id=0+zero SHAs), plans/v<V>.md */
-    char seq_line[1024];
-    cx_fmt(seq_line, sizeof seq_line, "%ld\t%s\t%s\t\xe8\xbf\x9b\xe8\xa1\x8c\xe4\xb8\xad\t%s \xe7\xab\x8b\xe9\xa1\xb9 %s;\xe5\x89\x8d\xe7\xbd\xae %s;\xe8\xae\xa1\xe5\x88\x92 plans/v%s.md",
-           next_slot, ver, topic, owner, ver, prev_show, ver);
-    if (fc_append_line_atomic(txn.seq_p, seq_line)) return fc_fail_rb(&txn, no_commit, "write-version-seq-failed", txn.seq_p);
+    if (!seq.found_target) {
+        char seq_line[1024];
+        cx_fmt(seq_line, sizeof seq_line, "%ld\t%s\t%s\t\xe8\xbf\x9b\xe8\xa1\x8c\xe4\xb8\xad\t%s \xe7\xab\x8b\xe9\xa1\xb9 %s;\xe5\x89\x8d\xe7\xbd\xae %s;\xe8\xae\xa1\xe5\x88\x92 plans/v%s.md",
+               next_slot, ver, topic, owner, ver, prev_show, ver);
+        if (fc_append_line_atomic(txn.seq_p, seq_line)) return fc_fail_rb(&txn, no_commit, "write-version-seq-failed", txn.seq_p);
+    }
     if (fc_update_candidate_version(repo, ver, txn.head_before)) return fc_fail_rb(&txn, no_commit, "write-candidate-failed", txn.cand_p);
 
     if (!use_existing_plan) {
@@ -1818,8 +1823,8 @@ static int fc_do_cut(const char *repo, const char *ver, const char *topic, const
         }
         if (no_commit) {
             fc_txn_free(&txn);
-            printf("FREEZE_CUT\tPASS_UNCOMMITTED\tversion=%s\tslot=%ld\tbase=NONE\tfreeze_commit=NONE\tnote=c0a-staged-only-freeze-tsv-untouched\n",
-                   ver, next_slot);
+            printf("FREEZE_CUT\tPASS_UNCOMMITTED\tversion=%s\tslot=%ld\tbase=NONE\tfreeze_commit=NONE\tnote=c0a-staged-only-freeze-tsv-untouched\tprev_public=%s\n",
+                   ver, next_slot, seq.prev_ver);
             return 0;
         }
         char msg[256];
@@ -1856,8 +1861,8 @@ static int fc_do_cut(const char *repo, const char *ver, const char *topic, const
     }
 
     fc_txn_free(&txn);
-    printf("FREEZE_CUT\tPASS\tversion=%s\tslot=%ld\tbase=%s\tfreeze_commit=%s\n",
-           ver, next_slot, base_sha, frz_sha);
+    printf("FREEZE_CUT\tPASS\tversion=%s\tslot=%ld\tbase=%s\tfreeze_commit=%s\tprev_public=%s\n",
+           ver, next_slot, base_sha, frz_sha, seq.prev_ver);
     return 0;
 }
 
