@@ -268,6 +268,65 @@ int main(void) {
         ck(mk_ok && ltok[0] && r_plain != 0 && r_tok == 0 && r_badpush != 0 && strstr(o_p, "tree mismatch"), "e3-land-token-commit-and-tree-guard");
     }
 
+    /* Commit 1: --refs main,base, PRIVTREE_RECEIPT, --patch, --clone-from --n 2, default verify ttl_s=1800 */
+    {
+        char tc1[300], tcl[300], tpat[300], mpath[340], got_ref[128], got_top[512];
+        if (cx_fmt(tc1, sizeof tc1, "%s/tc1", dir) ||
+            cx_fmt(tcl, sizeof tcl, "%s/tcl", dir) ||
+            cx_fmt(tpat, sizeof tpat, "%s/c1.patch", dir) ||
+            cx_fmt(mpath, sizeof mpath, "%s/.privtree-meta.tsv", tc1)) return 2;
+        if (cx_fmt(cmd, sizeof cmd,
+            "git -C '%s' branch -f main HEAD && "
+            "printf 'diff --git a/c1_new.txt b/c1_new.txt\\nnew file mode 100644\\n--- /dev/null\\n+++ b/c1_new.txt\\n@@ -0,0 +1 @@\\n+patched\\n' > '%s' && "
+            "'%s' make --repo '%s' --rev HEAD --branch main --refs main,base --patch '%s' --out '%s' 2>&1",
+            repo, tpat, bin, repo, tpat, tc1)) return 2;
+        int r_mk = run_sh(cmd, out, sizeof out, 30);
+        int has_rcpt = (strstr(out, "PRIVTREE_RECEIPT\t") != 0 && strstr(out, "refs=main,base") != 0 && !strstr(out, "patch_sha=-"));
+        got_ref[0] = got_top[0] = 0;
+        int r_ref = (!cx_fmt(cmd, sizeof cmd, "git -C '%s/work' rev-parse --verify origin/main^{commit}", tc1))
+            ? run_sh(cmd, got_ref, sizeof got_ref, 15) : 1;
+        int r_top = (!cx_fmt(cmd, sizeof cmd, "git -C '%s/work' rev-parse --show-toplevel", tc1))
+            ? run_sh(cmd, got_top, sizeof got_top, 15) : 1;
+        char want_top[340]; cx_fmt(want_top, sizeof want_top, "%s/work", tc1);
+        int r_chk = (!cx_fmt(cmd, sizeof cmd, "'%s' check --out '%s' 2>&1", bin, tc1))
+            ? run_sh(cmd, out, sizeof out, 20) : 1;
+        ck(r_mk == 0 && has_rcpt && r_ref == 0 && strlen(got_ref) >= 40 && r_top == 0 && strstr(got_top, want_top) && r_chk == 0 && strstr(out, "PRIVTREE_RECEIPT\t"),
+           "c1-refs-main-origin-main-patch-and-receipt");
+
+        size_t mn = 0; char *mb = cx_read(mpath, &mn);
+        ck(mb && strstr(mb, "\nttl_s=1800\n") != 0, "c1-verify-default-ttl-1800");
+        if (mb) free(mb);
+
+        int r_cl = (!cx_fmt(cmd, sizeof cmd, "'%s' make --clone-from '%s' --n 2 --out '%s' 2>&1", bin, tc1, tcl))
+            ? run_sh(cmd, out, sizeof out, 30) : 1;
+        int r_s1 = (!cx_fmt(cmd, sizeof cmd, "'%s' check --out '%s/slot-1' 2>&1", bin, tcl))
+            ? run_sh(cmd, out, sizeof out, 20) : 1;
+        ck(r_cl == 0 && r_s1 == 0 && strstr(out, "PRIVTREE_CHECK\tstatus=PASS\t"), "c1-clone-from-reflink-slots");
+
+        /* Round 2 reds: clone registered for gc, failure cleanup, forged tree/refs rejected */
+        int r_cgc = (!cx_fmt(cmd, sizeof cmd, "'%s' gc --root '%s' --repo '%s' 2>&1", bin, tcl, repo))
+            ? run_sh(cmd, out, sizeof out, 20) : 1;
+        ck(r_cgc == 0 && strstr(out, "PRIVTREE_GC\t"), "c1-clone-registered-for-gc");
+
+        char tbad[300]; cx_fmt(tbad, sizeof tbad, "%s/tbad", dir);
+        int r_fail = (!cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch main --patch '%s/no-such.patch' --out '%s' 2>&1", bin, repo, dir, tbad))
+            ? run_sh(cmd, out, sizeof out, 20) : 0;
+        ck(r_fail != 0 && sy_exists(tbad) != 1, "c1-failure-path-cleans-out");
+        int r_frefbad = (!cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch main --refs main,bogus --out '%s' 2>&1", bin, repo, tbad))
+            ? run_sh(cmd, out, sizeof out, 20) : 0;
+        ck(r_frefbad != 0 && sy_exists(tbad) != 1, "p1-refs-failure-cleans-out");
+
+        int r_ftree = (!cx_fmt(cmd, sizeof cmd,
+            "sed -i 's/^tree=.*/tree=0000000000000000000000000000000000000000/' '%s/slot-0/.privtree-meta.tsv' && "
+            "'%s' check --out '%s/slot-0' 2>&1", tcl, bin, tcl)) ? run_sh(cmd, out, sizeof out, 20) : 0;
+        ck(r_ftree != 0 && strstr(out, "tree-mismatch"), "c1-forged-tree-rejected");
+
+        int r_fref = (!cx_fmt(cmd, sizeof cmd,
+            "GIT_DIR='%s/slot-1/gitdir' git update-ref -d refs/remotes/origin/main && "
+            "'%s' check --out '%s/slot-1' 2>&1", tcl, bin, tcl)) ? run_sh(cmd, out, sizeof out, 20) : 0;
+        ck(r_fref != 0 && strstr(out, "missing-ref-main"), "c1-deleted-ref-rejected");
+    }
+
     /* Full cleanup of temp dir (including .git inside scratch repo) so zero bytes leak in /tmp */
     if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", dir)) run_sh(cmd, out, sizeof out, 15);
     printf("check-privtree failed=%d\n", failed);
