@@ -1026,9 +1026,19 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
             if (k == n) cxm_m("; the package table matches leading segments only: for a single-segment name add a whole-name row R<TAB>NAME<TAB>DIR to cxroot.tsv or use a two-segment prefix");
             return cxm_fail();
         }
-        /* Identical-content + same-module/stem mirror dedup (G3 / r/ vs p/ std mirror) */
+        /* Realpath identity dedup first, then whole-file content-hash + same-module/stem mirror dedup (G3; never prefix-hash on truncation rn == -2) */
+        {
+            char rc_key[CXM_PATHW];
+            if (has_ckey) cxm_cpy(rc_key, ckey, CXM_PATHW);
+            else cxm_canon_of_inner(norm, rc_key);
+            int rk = 0;
+            while (rk < cxm_n) {
+                if (cxm_canon[rk][0] && cxm_eq(cxm_canon[rk], rc_key)) { v = rk; break; }
+                rk = rk + 1;
+            }
+        }
         unsigned long long fh = 1469598103934665603ULL;
-        if (rn >= 0) {
+        if (v == cxm_n && rn >= 0) {
             char mstem[CXM_NAMEW];
             cxm_stemof(norm, mstem);
             int bi = 0;
@@ -1043,7 +1053,7 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
                 mk = mk + 1;
             }
         }
-        if (v == cxm_n) { cxm_fhash[v] = fh; cxm_flen[v] = rn; }
+        if (v == cxm_n && rn >= 0) { cxm_fhash[v] = fh; cxm_flen[v] = rn; }
     }
     if (v == cxm_n) {
         if (cxm_n >= CXM_MAXU) { cxm_start(u, line); cxm_m("more than "); cxm_md(CXM_MAXU); cxm_m(" units in one program"); return cxm_fail(); }
@@ -1811,7 +1821,12 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                 if (cxm_eqn(s + a, b - a, "pub") && we > wb && cxm_eqn(s + wb, we - wb, "use")) {
                     /* pub use PATH handled in mode 0 */
                 } else {
+                    int prev_nexp1 = cxm_nexp;
                     if (cxm_exportline(u, line, b, e)) return 1;
+                    if (cxm_eqn(s + a, b - a, "pub") || cxm_eqn(s + a, b - a, "pub_pkg")) {
+                        int ek1 = prev_nexp1;
+                        while (ek1 < cxm_nexp) { cxm_exp_is_pub[ek1] = 1; ek1 = ek1 + 1; }
+                    }
                 }
             }
         }
@@ -2007,7 +2022,7 @@ int cxm_scan(int u, int mode) {
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; bol = 1; depth = 0; cond = 0; seen = 0;
     ib = 0 - 1; iline = 0; icond = 0; body = 0 - 1; eq = 0; last = 0;
     cxm_nitem = 0; cxm_macreset(); cxm_nexp = 0; cxm_modseen = 0; cxm_nown = 0; cxm_safe = 0; cxm_nuns = 0; cxf_nrel = 0;
-    { int ek0 = 0; while (ek0 < CXM_MAXEXP) { cxm_exp_is_pub[ek0] = 0; ek0 = ek0 + 1; } }
+    if (mode == 0) { int ek0 = 0; while (ek0 < CXM_MAXEXP) { cxm_exp_is_pub[ek0] = 0; ek0 = ek0 + 1; } }
     if (cxm_flen[u] == 0 && n > 0) {
         unsigned long long fh0 = 1469598103934665603ULL;
         int bi0 = 0;
