@@ -23,6 +23,7 @@
 #pragma unisa use runtime.tape_exec
 #pragma unisa use tape.tapeslice_contract
 #pragma unisa use cxlib.tapeasmffi
+#pragma cx use sys.kernel
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -32,6 +33,12 @@ static void *g_asm_bitmap = 0;
 static void *g_asm_run = 0;
 static void *g_asm_bind = 0;
 static void *g_asm_disp = 0;
+static SyKernelBlob g_blob;
+
+static long long run_executor(unsigned long long *args) {
+    if (!g_blob.entry) return taf_run(g_asm_run, args);
+    return (long long)sy_kernel_blob_call1(&g_blob, (uint64_t)args);
+}
 
 static char g_tmp_dir[512];
 static char g_so_path[600];
@@ -317,7 +324,8 @@ static int compare_slice_run(const char *tag,
     mm_fill(ibm_c, (long)ibm_cap, 0, (long)ibm_cap);
 
     if ((mode_flags & 0x100ULL) != 0ULL) {
-        (void)call_asm_bitmap(slice + code_off, code_len, ibm_a, ibm_cap);
+        if (g_blob.entry) (void)tape_bitmap_cx(slice + code_off, code_len, ibm_a, ibm_cap);
+        else (void)call_asm_bitmap(slice + code_off, code_len, ibm_a, ibm_cap);
         (void)tape_bitmap_cx(slice + code_off, code_len, ibm_c, ibm_cap);
     }
 
@@ -343,7 +351,7 @@ static int compare_slice_run(const char *tag,
 
     taf_bind(g_asm_bind, mem, mem_limit);
     if (cap_stdout_begin(out_a_path, &saved_fd) != 0) ok = 0;
-    rc_a = taf_run(g_asm_run, args_a);
+    rc_a = run_executor(args_a);
     cap_stdout_end(saved_fd);
     saved_fd = -1;
     mm_copy(snap, (long)mem_limit, mem, (long)mem_limit);
@@ -635,8 +643,8 @@ static void test_synthetic_parity(void) {
             unsigned long long bad_args[12];
             int k;
             for (k = 0; k < 12; k++) bad_args[k] = 0ULL;
-            ck(taf_run(g_asm_run, 0) == tape_run_cx(0) &&
-               taf_run(g_asm_run, bad_args) == tape_run_cx(bad_args),
+            ck(run_executor(0) == tape_run_cx(0) &&
+               run_executor(bad_args) == tape_run_cx(bad_args),
                "fault-null-args-result");
         }
     }
@@ -976,7 +984,20 @@ static void test_tapeasmffi_boundary(void) {
     ck(r_disp == -38LL && r_run == -999LL, "tapeasmffi-unbound-and-reset-boundary");
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 3 && tx_eqz(argv[1], "--blob")) {
+        unsigned char *bytes = 0;
+        int64_t n = 0;
+        if (sy_read_file(argv[2], &bytes, &n, 1 << 20)) return 2;
+        int rc = sy_kernel_blob_load(bytes, (long)n, 2, 0, &g_blob);
+        mm_free(bytes);
+        if (rc || sy_mkdtemp(sy_tmpdir(), "tape-executor-parity-", g_tmp_dir, sizeof g_tmp_dir)) return 2;
+        test_synthetic_parity();
+        sy_kernel_blob_drop(&g_blob);
+        sy_printf("CHECK_TAPE_EXEC_PARITY\tpassed=%d\tfailed=%d\texecutor=asm-blob\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc != 1) return 2;
     if (setup_asm_so() != 0) {
         sy_printf("CHECK_TAPE_EXEC_PARITY\tpassed=0\tfailed=1\n");
         return 1;

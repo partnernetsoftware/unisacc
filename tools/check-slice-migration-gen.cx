@@ -1,5 +1,5 @@
 /* Checks tools/slice-migration-gen.cx: sh ./unisacc.com tools/check-slice-migration-gen.cx   (repo root)
-   --check exits 0 with CHECK units=81 and the document holds all five sections and the pilot m14 first;
+   --check exits 0 with CHECK units=99 and the document holds all five sections and the rtsharedname pilot first;
    no argument exits 2 (usage).  Prints PASS/FAIL lines and CHECK_SLICE_MIGRATION_GEN<TAB>failed=N. */
 #pragma unisa use sys.fs
 #pragma unisa use sys.proc
@@ -14,18 +14,27 @@ static int failed;
 static void ck(int ok, const char *name) { if (!ok) failed++; printf("%s\tslice-migration-gen.%s\n", ok ? "PASS" : "FAIL", name); }
 static int run_in(const char *dir, const char *arg, char *err, long cap) {
     char *argv[] = {"sh", "./unisacc.com", "tools/slice-migration-gen.cx", "--", (char *)arg, 0};
-    int ofd, efd, pid, ex = 0, code = 0, sig = 0; long n = 0, r; char junk[4096];
+    int ofd, pid, ex = 0, code = 0, sig = 0; long n = 0, r; char junk[4096];
     if (!arg) argv[3] = 0;
-    pid = px_spawn_spool(argv, dir, SY_SPAWN_STDERR_SPLIT, &ofd, &efd);
+    pid = px_spawn_spool(argv, dir, 0, &ofd, 0);
     if (pid < 0) return -1;
-    while ((r = sy_read(efd, err + n, cap - 1 - n)) > 0) n += r;
+    while ((r = sy_read(ofd, err + n, cap - 1 - n)) > 0) n += r;
     err[n] = 0;
     while (sy_read(ofd, junk, sizeof junk) > 0) {}
-    sy_close(ofd); sy_close(efd);
+    sy_close(ofd);
     if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid || !ex) return -1;
     return code;
 }
 static int run(const char *arg, char *err, long cap) { return run_in(0, arg, err, cap); }
+static int copy(const char *root, const char *rel) {
+    char path[4400];
+    size_t n = 0;
+    char *data = cx_read(rel, &n);
+    int rc = !data || cx_fmt(path, sizeof path, "%s/%s", root, rel) || cx_write(path, data, n);
+    mm_free(data);
+    return rc;
+}
+
 static int has(const char *b, long n, const char *s) {
     long m = tx_len(s, 256), i, j;
     if (!b || !s || m <= 0 || m > n) return 0;
@@ -44,8 +53,17 @@ int main(void) {
     d = cx_read("plans/slice-nn-migration.md", &dn);
     ck(d && has(d, (long)dn, "\n## 1. 薄层边界清单") && has(d, (long)dn, "\n## 2. 迁移清单") && has(d, (long)dn, "\n## 3. 前 10 个")
         && has(d, (long)dn, "\n## 4. 需要新建的生成器") && has(d, (long)dn, "\n## 5. 与 M10b"), "five-sections");
-    ck(d && has(d, (long)dn, "| 1 | m25.o `cx/compiler/rtsharedname.cx` |"), "pilot-rtsharedname-first");
+    ck(d && has(d, (long)dn, "| 1 | rtsharedname.o `cx/compiler/rtsharedname.cx` |"), "pilot-rtsharedname-first");
     ck(d && has(d, (long)dn, "合计:99 单元") && has(d, (long)dn, "对照(2026-11-07 旧基线 `88f265cc17`"), "total-99-and-baseline-diff");
+    ck(run("--summary", e, sizeof e) == 0 &&
+       has(e, tx_len(e, sizeof e), "SLICE_NN units=0/72 s3=18 table=0 vm=0 bytes_migrated=0/1925812 unmeasured=53"),
+       "s3-is-not-nn-migration");
+    ck(d && has(d, (long)dn, "s3-guest | `tape-units.tsv:") &&
+       has(d, (long)dn, "| unmeasured | 53 |") && has(d, (long)dn, "| split-pending | 3 |"), "status-evidence-and-totals");
+    ck(d && has(d, (long)dn, "；缺 R1 R2 R3 R5") && !has(d, (long)dn, "；缺 R1 R2 R3 R4"),
+       "receipt-requires-four-gates-without-size");
+    ck(d && has(d, (long)dn, "`tape-units.tsv:3`；缺 R1 R3 R5"),
+       "generated-m25-guest-only-clears-R2");
     {   char root[4096], tmp[4400], p[4400], q[4400]; size_t un = 0, fn = 0; char *ut, *ft;
         if (sy_realpath(".", root, sizeof root) >= 0 && !sy_mkdtemp(sy_tmpdir(), "u08-sm-", tmp, sizeof tmp)) {
             const char *links[] = {"unisacc.com", "tools", "cx", "ext", "src", "cxroot.tsv", 0};
@@ -58,6 +76,22 @@ int main(void) {
                 if (ut && !cx_fmt(p, sizeof p, "%s/exec/facts/nn-migration-baseline/unit-text.tsv", tmp)) (void)cx_write(p, ut, un);
                 if (d && !cx_fmt(p, sizeof p, "%s/plans/slice-nn-migration.md", tmp)) (void)cx_write(p, d, dn);
                 ft = cx_read("exec/facts/nn-migration-baseline/slice-units.tsv", &fn);
+                const char *progress = "build/slice-progress.tsv";
+                const char *claimed = "m45.o\ttable-migrated\tplans/slice-nn-migration.md\n";
+                const char *pending = "m40.o\tsplit-pending\tplans/slice-nn-migration.md\n";
+                int facts = !copy(tmp, "exec/facts/tape-units.tsv") &&
+                    !copy(tmp, "exec/facts/nn-migration-baseline/slice-units.tsv") &&
+                    !cx_fmt(p, sizeof p, "%s/%s", tmp, progress) &&
+                    !cx_fmt(q, sizeof q, "%s/build", tmp) && !sy_mkdir(q, 0755) &&
+                    !copy(tmp, "build/chain-facts.tsv") && !copy(tmp, "build/slice-receipts.tsv") &&
+                    !copy(tmp, "build/slice-receipt-generators.tsv");
+                ck(facts && !cx_write(p, claimed, tx_len(claimed, 128)) &&
+                   run_in(tmp, "--summary", e, sizeof e) == 1 &&
+                   has(e, tx_len(e, sizeof e), "completion-requires-receipt"),
+                   "self-declared-completion-refused");
+                ck(facts && !cx_write(p, pending, tx_len(pending, 128)) &&
+                   run_in(tmp, "--check", e, sizeof e) == 1 &&
+                   has(e, tx_len(e, sizeof e), "doc-stale"), "changed-evidence-requires-regeneration");
                 if (ft && fn > 0) {
                     long nl = 0, t1 = -1, t2 = -1;
                     while (nl < (long)fn) {

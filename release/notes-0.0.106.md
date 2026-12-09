@@ -127,7 +127,7 @@
 (90) RUN-BATCH-COLD-VS-DIRECT-3X:同一产品 63334e18 同一工具 struct-member-capacity:直跑(命中产品跨进程缓存)reject 全 15 项 19.0 秒(load 4.7)、accept 10.0 秒;经 run-batch(冷缓存或全新目录)reject 54725 ms 未完成 transport=-1(load 2.3),structs2040 的 -c -funit 单步 31 秒(16:39:03 -> 16:39:34),accept 52249 ms;关缓存直跑 UNISACC_RUN_CACHE=0 UNISACC_UNIT_CACHE=0 每夹具 12 到 23 秒(含工具冷编约 10 秒)(build/pkg-gaps.tsv,OPEN)
 (91) CI-TIMEOUT-DROPS-OUTPUT:候选 CI 子检查超时时保留已捕获的 stdout、stderr 各末 60 行(build/pkg-gaps.tsv,OPEN)
 (92) CI-OSX-X64-STDIO-CROSSUNIT-MARGIN:osx/x86_64 runner 的 stdio-crossunit 用时 44.3 秒,占 55 秒窗口约 81%(build/pkg-gaps.tsv,OPEN)
-(93) tools/register.cx 登记批次时只用已装产品跑一次,失败即 ROLLED_BACK;在私有副本里把 unisacc.com 指向开�:缺 --runner ABS_DEV_PRODUCT_DIR(透传 tests/run-batch.cx --candidate)(build/pkg-gaps.tsv,OPEN)
+(93) tools/register.cx 登记批次时只用已装产品跑一次,失败即 ROLLED_BACK;在私有副本里把 unisacc.com 指向开发产品仍被 product-identity 拒绝:缺 --runner ABS_DEV_PRODUCT_DIR(透传 tests/run-batch.cx --candidate)(build/pkg-gaps.tsv,OPEN)
 (94) REGISTER-NO-PRODUCT-INPUT-DECL:register.cx 登记参数含 {candidate} 等 require 占位符的批次时不写 tests/batch-product-inputs.tsv 的 id 行,precommit 与 register 也不核该声明,缺口直到 affected 运行才以 BATCH_PRODUCT_INPUT_UNDECLARED 暴露(funit-noprologue 等七批)(build/pkg-gaps.tsv,OPEN)
 (95) NN-VERIFY-ELF-INIT:-c -funit 对象初值与const入.bss无.data/.rodata/.init_array,gcc ld 链接读0(v0.0.76候选仍在)(build/pkg-gaps.tsv,OPEN)
 (96) NN-VERIFY-FUNIT-SYSV:-funit对外函数首参取%rax非SysV %rdi,gcc main调add_one(0)得17(v0.0.75序言已修,v0.0.76仍在)(build/pkg-gaps.tsv,OPEN)

@@ -134,6 +134,7 @@ static Lock locks[MAXLOCK]; static int nlock;
 static char ring[RING][EVW]; static long ring_wall[RING]; static long seq;
 static long ring_floor;
 static char dir[PW], sockp[PW];
+static char writer_dir[PW];
 static char resp[1 << 17]; static long rn;
 static char big[1 << 22];
 
@@ -171,6 +172,8 @@ static int inst_dir(void) {
         if (cl > 5 && !strcmp(mc + cl - 5, "/.git")) mc[cl - 5] = 0;
         if (sy_realpath(mc, main_root, sizeof main_root) < 0) F(main_root, sizeof main_root, "%s", mc);
     }
+    writer_dir[0] = 0;
+    if (common[0] && cx_fmt(writer_dir, sizeof writer_dir, "%s/unisacc-last-writer", common)) return -1;
     if (e && *e) { if (snprintf(dir, sizeof dir, "%s", e) >= (int)sizeof dir) return -1; }
     else {
         const char *pb = getenv("DEVSVC_HOME");
@@ -185,6 +188,24 @@ static int inst_dir(void) {
     { int sl = snprintf(sockp, sizeof sockp, "%s/sock", dir);
       if (sl >= 100) { fprintf(stderr, "devsvc: REFUSE sock-path-too-long len=%d max=99 dir=%s\n", sl, dir); return -1; } }   /* sun_path 上限 */
     return sy_mkdir_all(dir, 0700) ? -1 : 0;
+}
+
+/* Repository-private state survives daemon rotation and cache cleanup. The
+ * service serializes replacements; readers see one complete row per path. */
+static int writer_file(const char *escaped, char *dst, size_t cap) {
+    char hash[65];
+    return !writer_dir[0] || sy_sha256_hex(escaped, strlen(escaped), hash) ||
+           cx_fmt(dst, cap, "%s/%s.tsv", writer_dir, hash);
+}
+
+static int writer_store(const char *owner, const char *op, const char *stamp,
+                        const char *escaped, long now) {
+    char file[PW + 70], row[6 * PW + 120];
+    if (writer_file(escaped, file, sizeof file) ||
+        cx_fmt(row, sizeof row, "%s\t%s\t%ld\t%s\t%s\n", owner, op, now, stamp, escaped))
+        return -EINVAL;
+    int rc = sy_mkdir_all(writer_dir, 0700);
+    return rc ? rc : sy_write_atomic(file, row, strlen(row), 0600);
 }
 
 /* ---- 事件环 ---- */
@@ -1059,6 +1080,17 @@ static int handle(char *line) {   /* 返回 1 表示收到 stop */
     accept_trees_gc();
     if (!strcmp(f[0], "ping")) { radd("OK\tpong\tpid=%d\tseq=%ld\tlocks=%d\n", sy_pid(), seq, nlock); return 0; }
     if (!strcmp(f[0], "stop")) { radd("OK\tstopping\tpid=%d\n", sy_pid()); return 1; }
+    if (!strcmp(f[0], "writer-record")) {
+        if (nf != 5 || !dvb_okname(f[1]) ||
+            (strcmp(f[2], "f.write") && strcmp(f[2], "f.edit") && strcmp(f[2], "git.add")) ||
+            !f[3][0] || f[4][0] != '/') {
+            radd("ERR\tusage\twriter-record OWNER OP STAMP ESCAPED-PATH\n"); return 0;
+        }
+        int rc = writer_store(f[1], f[2], f[3], f[4], now);
+        if (rc) radd("ERR\twriter-record\trc=%d\n", rc);
+        else radd("OK\twriter-record\n");
+        return 0;
+    }
     if (!strcmp(f[0], "lock-acquire")) {
         long ttl = atol(f[3]); char t[256], owbuf[64]; const char *ow = f[2]; pi_id_t rid;
         int automatic = !strcmp(f[5], "auto");
@@ -3153,6 +3185,68 @@ static int dv_fd_write(const char *root, const char *op, const char *fop, const 
     return fd_run(fop, args, o);
 }
 
+static int writer_key(const char *root, const char *path, char *absolute, size_t cap) {
+    char full[2 * PW];
+    if ((path[0] == '/' ? cx_fmt(full, sizeof full, "%s", path) :
+                         cx_fmt(full, sizeof full, "%s/%s", root, path)) ||
+        !norm_lex_path(full, absolute, cap)) return -EINVAL;
+    size_t n = strlen(root);
+    return strncmp(root, absolute, n) || absolute[n] != '/' ? -EINVAL : 0;
+}
+
+static int writer_stamp(const char *absolute, char *out, size_t cap) {
+    sy_stat_t st;
+    int rc = sy_lstat(absolute, &st);
+    if (rc == -ENOENT) return cx_fmt(out, cap, "absent");
+    if (rc) return rc;
+    return cx_fmt(out, cap, "%llu:%llu:%lld", (unsigned long long)st.dev,
+                  (unsigned long long)st.ino, (long long)st.ctime_ns);
+}
+
+static int writer_escape(const char *absolute, char *out, size_t cap) {
+    long n = ff_escape(absolute, strlen(absolute), out, cap - 1);
+    if (n < 0) return -EINVAL;
+    out[n] = 0;
+    return 0;
+}
+
+static void writer_record(const char *root, const char *path, const char *owner, const char *op, int autostart) {
+    char absolute[2 * PW], escaped[6 * PW], stamp[96], req[6 * PW + 200];
+    if (writer_key(root, path, absolute, sizeof absolute)) return;
+    if (writer_stamp(absolute, stamp, sizeof stamp) ||
+        writer_escape(absolute, escaped, sizeof escaped) ||
+        cx_fmt(req, sizeof req, "writer-record\t%s\t%s\t%s\t%s", owner, op, stamp, escaped) ||
+        request(root, req, autostart))
+        fprintf(stderr, "WRITER_UNRECORDED\t%s\t%s\n", op, path);
+}
+
+static int writer_list(const char *root, int argc, char **argv) {
+    if (!argc) return 2;
+    for (int i = 0; i < argc; i++) {
+        char absolute[2 * PW], escaped[6 * PW], stamp[96], file[PW + 70];
+        if (writer_key(root, argv[i], absolute, sizeof absolute) ||
+            writer_escape(absolute, escaped, sizeof escaped) ||
+            writer_file(escaped, file, sizeof file)) return 2;
+        unsigned char *b = 0; int64_t n = 0;
+        int rc = sy_read_file(file, &b, &n, 6 * PW + 120);
+        if (rc == -ENOENT) continue;
+        if (rc) { fprintf(stderr, "WRITER_READ_ERROR\t%d\t%s\n", rc, file); return 1; }
+        char *row = (char *)b, *owner = row, *op = 0, *ts = 0, *saved = 0, *p = 0;
+        if (n > 0 && row[n - 1] == '\n') {
+            row[n - 1] = 0;
+            if ((op = strchr(owner, '\t'))) { *op++ = 0; ts = strchr(op, '\t'); }
+            if (ts) { *ts++ = 0; saved = strchr(ts, '\t'); }
+            if (saved) { *saved++ = 0; p = strchr(saved, '\t'); }
+        }
+        if (!p || strcmp(p + 1, escaped)) { mm_free(b); return 1; }
+        *p = 0;
+        if (!writer_stamp(absolute, stamp, sizeof stamp) && !strcmp(saved, stamp))
+            printf("WRITER\t%d\t%s\t%s\t%s\n", i, owner, ts, op);
+        mm_free(b);
+    }
+    return 0;
+}
+
 /* f read PATH [OFF LIM] | f write PATH --from SRC [--expect-sha X] [--mkdir] | f edit PATH --old-file A --new-file B [--expect-sha X] [--all] [--chomp]
    f write PATH --stdin | f edit PATH --stdin [--sep L] [--all] | f edits PATH --stdin [--sep L] [--sep-next L] [--expect-sha X]
    直接调 file 算子(单节点不必过引擎);write/edit 在有实例时先取路径锁。 */
@@ -3334,6 +3428,8 @@ static int cmd_f(const char *root, int argc, char **argv) {
     if (remove_file) r = f_remove(root, path, xs, &o, argc, argv);
     else r = wr ? dv_ff_write(root, op, fop, path, b.p, &o, argc, argv) : ff_run(fop, b.p, &o);
     if (tmpf[0]) sy_unlink(tmpf);
+    if (!r && wr && !remove_file && svc_on)
+        writer_record(root, path, fl_owner, !strcmp(op, "write") ? "f.write" : "f.edit", 0);
     lk_drop(root);
     if (snprintf(ev, sizeof ev, "0\tf.%s\t%s\t%ld\t%d\t%.200s %.120s", op, r ? "fail" : "ok", sy_now_ms() - t0, r ? (o.rc ? o.rc : 1) : 0, path, r ? o.why : o.sha) > 0) flow_emit(root, ev);
     if (o.ccnote && snprintf(ev, sizeof ev, "0\tf.%s\t%s\t%ld\t0\towner=%s %.200s", o.ccnote == 1 ? "compile-skipped" : o.ccnote == 2 ? "compile-undecided" : o.ccnote == 3 ? "compile-context-skipped" : "compile-context-ok", "ok", sy_now_ms() - t0, fl_owner, path) > 0) flow_emit(root, ev);
@@ -5069,6 +5165,20 @@ static int git_add(const char *root, int argc, char **argv) {
     }
     v[n] = 0;
     rc = dvb_runcap(v, buf, sizeof buf);
+    if (!rc) {
+        char owner[64], why[160];
+        char *paths[FL_MAX_ARGV + 3] = {"git", "diff", "--cached", "--no-renames", "--name-only", "-z", "--"};
+        for (i = 5; i < n; i++) paths[i + 2] = v[i];
+        paths[n + 2] = 0;
+        np_result staged = {0};
+        const char *ow = resolve_owner(argc, argv, owner, sizeof owner) ? owner : auto_owner();
+        if (!np_run(paths, root, 0, 4, &staged, why, sizeof why) && !staged.rc &&
+            (!staged.outn || (staged.out && staged.out[staged.outn - 1] == 0))) {
+            for (long at = 0; at < staged.outn; at += strlen(staged.out + at) + 1)
+                writer_record(root, staged.out + at, ow, "git.add", 1);
+        } else fprintf(stderr, "WRITER_UNRECORDED\tgit.add\tstaged-paths-unreadable\n");
+        np_free(&staged);
+    }
     if (primary) mg_unlock(root);
     printf("GIT_ADD\trc=%d\tn=%d\n", rc, npath);
     return rc ? 1 : 0;
@@ -7103,6 +7213,7 @@ static int usage(void) {
                     "       devsvc f edit PATH --old-file A --new-file B [--expect-sha X] [--all] [--chomp] | x [--timeout-ms N] [--cwd D] -- ARGV...\n");
     fprintf(stderr, "usage: devsvc start|serve [--ttl S] [--idle S] | ping | stop | status [--paths] | config\n"
                     "       devsvc lock acquire NAME --owner O [--ttl S] | lock release NAME --owner O | lock list | lock status NAME\n"
+                    "       devsvc last-writer PATH...: report matching repository-private records by zero-based argument index\n"
                     "       devsvc run [--local] TOOL.cx [ARGS...] | events [--since N] | events emit KIND TEXT | events on-change PATH...\n"
                     "       devsvc watch --product DIR [-j N] [--idle S] [--ttl S]: foreground development verdicts for edits\n"
                     "       devsvc git commit -m MSG (--whole PATH... | --whole-from FILE | --keyed PATH KEYS | --registered ID...) [--derive|--derive-selected|--no-derive] [--push] [--bg] [--cwd WORKTREE]: strict args, default --derive-selected, --no-derive keeps the gates;\n"
@@ -7739,6 +7850,7 @@ static int main2(int argc, char **argv) {
         return 2;
     }
     if (inst_dir()) { fprintf(stderr, "devsvc: cannot resolve instance directory\n"); return 3; }
+    if (!strcmp(cmd, "last-writer")) return writer_list(root, argc, argv);
     if (cv_is_git_commit && !getenv("DEVSVC_GIT_PARSE_ONLY") &&
         version_index_refuse(root, opt(argc, argv, "--cwd", 0))) {
         cv_skip_verdict = 1;
@@ -8140,7 +8252,11 @@ precheck_paths_done:
     if (!strcmp(cmd, "derive")) return cmd_derive(root, argc, argv);
     if (!strcmp(cmd, "lock") && argc >= 1) {
         char ow[64];
-        if (!strcmp(argv[0], "list")) return say(request(root, "lock-list", 1));
+        if (!strcmp(argv[0], "list")) {
+            if (argc == 1) return say(request(root, "lock-list", 1));
+            if (argc == 2 && !strcmp(argv[1], "--no-start")) return say(request(root, "lock-list", 0));
+            return 2;
+        }
         if (!strcmp(argv[0], "status")) {
             if (argc != 2 || !dvb_okname(argv[1]) || strpbrk(argv[1], "\t\r\n") ||
                 cx_fmt(req, sizeof req, "lock-status\t%s", argv[1])) {

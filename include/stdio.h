@@ -1472,8 +1472,7 @@ static int sscanf(const char *__u_in, const char *__u_fmt, ...) {
 }
 #endif
 
-/* perror: the message, a colon, and errno's text -- the eleven codes
-   <errno.h> defines, "Unknown error N" for the rest. */
+/* strerror maps supported errno values; perror adds an optional prefix. */
 #if !__UNISA_FTRIM_LIBC || __UN_strerror
 static char *strerror(int __u_e) {
     if (__u_e == 0) return "Success";
@@ -1484,6 +1483,7 @@ static char *strerror(int __u_e) {
     if (__u_e == 12) return "Cannot allocate memory";
     if (__u_e == 13) return "Permission denied";
     if (__u_e == 17) return "File exists";
+    if (__u_e == ENOTDIR) return "Not a directory";
     if (__u_e == 22) return "Invalid argument";
     if (__u_e == 25) return "Inappropriate ioctl for device";
     if (__u_e == 28) return "No space left on device";

@@ -3,6 +3,7 @@
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
 #pragma unisa use text.text
+#pragma unisa use sys.io
 /* Authoritative S3 embedded-tape host wrapper for driveargs.o (src/driveargs.cx dv_word).
  * Zero native fallback: carrier or VM failure refuses -2 with DRIVEARGS_M1_REFUSE.
  * Never truncates long arguments: words > 512 B are passed in full via heap buffer (up to 65535 B, else refuse -2). */
@@ -62,27 +63,41 @@ typedef struct {
     const char *(*bx_compat_why_fn)(int, int, const char *);
 } DaM1Ops;
 
+static int da_m1_input_refuse(const char *reason, int rc) {
+    sy_eprintf("DRIVEARGS_M1_REFUSE\treason=%s\tdetail=%d\n", reason, rc);
+    return -2;
+}
+
 static int da_m1_is_reserved_word(const char *w) {
     int cxc_entry_word(const char *);
-    return tx_eqz(w, "ar") || tx_eqz(w, "as") || tx_eqz(w, "nm") ||
-           tx_eqz(w, "objdump") || tx_eqz(w, "stream") ||
-           cxc_entry_word(w) != 0;
+    int ew;
+    if (tx_eqz(w, "ar") || tx_eqz(w, "as") || tx_eqz(w, "nm") ||
+        tx_eqz(w, "objdump") || tx_eqz(w, "stream")) return 1;
+    ew = cxc_entry_word(w);
+    if (ew < 0) return da_m1_input_refuse("cxc-entry-refused", ew);
+    return ew != 0;
 }
 
 static int da_m1_needs_shebang(const char *w, int (*dv_cx_fn)(const char *)) {
     long n;
+    int r, res;
     if (!w || !dv_cx_fn) return 0;
-    if (da_m1_is_reserved_word(w)) return 0;
+    res = da_m1_is_reserved_word(w);
+    if (res < 0) return -2;
+    if (res) return 0;
     n = tx_len(w, 65536L);
     if (n < 0L || n >= 65536L) return 0;
     if (n >= 3L && w[n - 3] == '.' && w[n - 2] == 'c' && w[n - 1] == 'x') return 0;
     if (n >= 2L && w[n - 2] == '.' &&
         (w[n - 1] == 'c' || w[n - 1] == 'h' || w[n - 1] == 's' || w[n - 1] == 'S' || w[n - 1] == 'o' || w[n - 1] == 'a')) return 0;
-    return dv_cx_fn(w) ? 1 : 0;
+    r = dv_cx_fn(w);
+    if (r < 0) return da_m1_input_refuse("dv-cx-refused", r);
+    return r == 1 ? 1 : 0;
 }
 
 int da_m1_dv_word(const char *word, int is_object, int (*dv_cx_fn)(const char *)) {
     int hint = (!word || is_object) ? 0 : da_m1_needs_shebang(word, dv_cx_fn);
+    if (hint < 0) return -2;
     return da_m1_word(word, is_object, hint);
 }
 
@@ -105,12 +120,14 @@ int da_m1_parse_args(const DaM1Ops *ops, void *opts, void *compat, char **srcv, 
         if (tx_eqz(argv[i], "-h")) kind = 12;
         /* The sealed classifier must agree before the driver acts on an entry word. */
         int entry = cxc_entry_word(argv[i]);
+        if (entry < 0) { (void)da_m1_input_refuse("cxc-entry-refused", entry); return fail("driveargs tape refused"); }
         if ((entry || (kind >= 11 && kind <= 13)) && kind != entry + 10)
-            return fail("driveargs tape option differs from driver option table");
+            return fail("driveargs option differs from driver option table");
         if (kind == 11) return 11;
         if (kind == 12) return (argv[i][0] == '-' && argv[i][1] == 'h' && argv[i][2] == 0 && *src) ? fail(ops->bx_opt_why_fn(*defrun, *src)) : 12;
         if (kind == 13) { if (*runit) *argstart = i + 1; break; }
         int compat_word = cxc_compat_word(argv[i]);
+        if (compat_word < 0) { (void)da_m1_input_refuse("cxc-compat-refused", compat_word); return fail("driveargs tape refused"); }
         if (*runit && *src && kind != 20 && !compat_word) { *argstart = i; break; }
         if (compat_word) {
             const char *cwhy;
@@ -121,7 +138,9 @@ int da_m1_parse_args(const DaM1Ops *ops, void *opts, void *compat, char **srcv, 
             if (parsed == 0) { i = next; continue; }
             if (parsed != 1) return fail(why);
         }
-        if (cxc_inspect_word(argv[i]) && ops->cxm_flag_fn(argv[i])) { i = i + 1; continue; }
+        int inspect_word = cxc_inspect_word(argv[i]);
+        if (inspect_word < 0) { (void)da_m1_input_refuse("cxc-inspect-refused", inspect_word); return fail("driveargs tape refused"); }
+        if (inspect_word && ops->cxm_flag_fn(argv[i])) { i = i + 1; continue; }
         if (ops->bx_opt_dash_fn(argv[i]) == 1) { char ub[160]; (void)cx_fmt(ub, sizeof ub, "unknown option '%s'", argv[i]); return fail(ub); }
         if (*nsrc >= ops->maxu) { char lim[80]; lim[0] = 0; (void)cx_fmt(lim, sizeof lim, "too many sources (limit %d)", ops->maxu); return fail(lim[0] ? lim : "too many sources"); }
         srcv[*nsrc] = argv[i];

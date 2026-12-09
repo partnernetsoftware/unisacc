@@ -110,7 +110,7 @@ G2预算夹具的成功行遵循 `tests/run-batch.cx` 标记合同：`CHECK_G2_B
 - `tools/diag-census.cx`:前端诊断普查(S0),统计 s9 静默接受的 17 类候选违例;`--self-test`,检查 `tools/check-diag-census.cx`(批次 diag-census)。
 - `tools/release-members.cx -- DIR NEW_MANIFEST APE OSX_ARM OSX_X64 CACHE_ARM CACHE_X64`:生成与核对无 header 五角色签名交接清单(`--check DIR MANIFEST`);检查 `tools/check-release-members.cx`,只证明字节与结构,不认证签名或最终候选资格。
 - `tools/tapepack.cx -- INPUT.s -o OUT.tapeslice [--no-dce]`(`--check INPUT.s SLICE.tapeslice [--no-dce]`):将 `-S` 文本 tape 确定性打包为 UTAPEBIN minor=3 六段 `.tapeslice` 容器并做往返校验;检查 `tools/check-tapepack.cx`(批次 tapepack)。
-
+- tools/check-lane.cx:核对本地及 origin 跟踪分支、版本工作树、main 产品脏路径及基准后第一父直提交；策略见 build/lane-repos.tsv、build/lane-scope.tsv，夹具批次 lane-fixture。
 
 #### 2.1 日常（运行、改写、查询）
 
@@ -273,6 +273,7 @@ T1合同登记（登记不等于通过）：`generator-location`批次自建真�
 | 变异自检门（2026-11-20） | `devsvc x --bg --par 1 -- sh ./unisacc.com tools/mutation-gate.cx -- run --patch P --base REV --check 'CMD' --out DIR [--coverage-check] [--par N] [--max N] [--min-score F] [--git]`；`-- report --out DIR [--adjudicated F] [--allow-uncovered F]` | 四步:(1) run 在私有树对补丁新增行做变异;(2) devsvc wait 取 MUTATION_GATE 行;(3) 读 survivors.tsv 与 MG_UNCOVERED,补用例或写裁定清单;(4) report 重出汇总。口径:默认门限 0.6;uncovered>0 默认 FAIL,除非 --allow-uncovered 逐函数裁定;--adjudicated(equivalent/out-of-scope 加理由)从分母剔除,汇总同列 raw 与 score_adj;关键路径工具补丁提交前须附证据(plans/layer-orchestration.md 第 13 节)。已知局限:只变异 .cx/.c 新增行,算子为文本级(cmp/neg/int/str/del/arg/logic/cov),cov 函数识别靠行首启发式;整轮可能超 55 秒须后台跑;检查 tools/check-mutation-gate.cx 批次 check-mutation-gate |
 | 产品差异变异门（--scope product，实验口径，MUTATION_DIFF 暂不作落库门，供参考） | `devsvc x --bg --par 1 -- sh ./unisacc.com tools/mutation-gate.cx -- run --scope product --coverage-check --build CMD --expect-fail NAME --patch P --base REV --check 'CMD'` | 仅变异 src/、cx/、exec/ 新增行(含 stmt/retc,0 变异 rc 2,非 .cx 告 MG_WARN);强制 --coverage-check、--build 与 --expect-fail(缺项 rc 2)并跑 liveness 自检(超时/中止 rc 2);仅经 devsvc x --bg 跑,prep+worker+report 共享 --deadline-s(默认 240s);cov 须同检查独立探针与失败实测;输出 `MUTATION_DIFF scope=product hunks=H mutants=N killed=K survived=S not_live=L cov_funcs=F cov_live=C cov_not_live=D adjudicated=A verdict=PASS|FAIL` 与 `MD_SURVIVOR`/`MD_NOT_LIVE`(weak/infra/timeout/compile_fail/build_fail/missing/cov),核 `K+S+L==N && C+D==F`,满足 `S-A==0 && L==0 && D==0` 才 PASS |
 | 工具直连 POSIX/libc 棘轮(R67 阶段 0) | `sh ./unisacc.com tools/posix-census.cx -- --check\|--write\|--init [--root DIR]`;检查 `tools/check-posix-census.cx`(末行 `CHECK_POSIX_CENSUS ok=N failed=0`) | 扫 tools/**.cx(不含 check-*.cx)的直接 POSIX/libc 调用、硬编码 `/proc/` 字面量、外部 `rm`/`mkdir` 调用,按文件计数对 `build/posix-census-baseline.tsv` 只降不升;`--write` 拒绝上调基线 |
+| 驱动源分类拒绝检查 | 批次 `driveutil-refusal`（`tools/check-driveutil-refusal.cx`） | 核对本机 C/CX 分类、缺失带片拒绝、入口误分流、转发目录清理及底层返回非布尔值时的具名退出 |
 | C 源文本扫描与变异检查共用库 | `tools/cxlib/cscan.cx`(标识符类、整词比较、去注释与字面量且保换行、自有字符串)与 `tools/cxlib/muthelp.cx`(按偏移找字面量、单锚点变异副本写入临时树,缺锚点与非唯一锚点拒绝);检查 `tools/check-cscan.cx`、`tools/check-muthelp.cx`(PASS/FAIL 行,失败 rc 1) | 供 dup-census 等扫描器与各 `check-*` 的变异组共用,不再各自复制 |
 | ext/net/httpd 请求解析检查(R76 切片 2) | `sh ./unisacc.com tools/check-ext-net-httpd.cx [-- --mut]` | 核 `ext/net/httpd.cx` 的配置、增量头解析、请求走私防护、请求访问器,`--mut` 加 3 条行为变异必须被检出 |
 | textx 增量解码检查 | `sh ./unisacc.com tools/check-textx-dkfeed.cx [-- --cases ...]`(`ext/textx/chunked.cx` 的 dk_feed)与 `tools/check-textx-zlfeed.cx`(`ext/textx/inflate.cx` 的 zl_feed);末行 `CHECK_TEXTX_DKFEED failed=N` 等 | 九到十二组:固定向量、六到九种切片驱动与一次性结果逐字节对拍、截断、坏位、粘滞错误、私有副本变异;`--cases` 可选组 |
@@ -391,7 +392,7 @@ T1合同登记（登记不等于通过）：`generator-location`批次自建真�
 
 | 动作 | 现成用法 | 说明 |
 |---|---|---|
-| 切片 NN 迁移清单 | `sh ./unisacc.com tools/slice-migration-gen.cx -- --write\|--check`；校验 `tools/check-slice-migration-gen.cx` | 由 `exec/facts/nn-migration-baseline/unit-text.tsv` + `exec/facts/nn-migration-baseline/slice-units.tsv` 生成 `plans/slice-nn-migration.md`；`--check` 核两表键 1:1、源文件存在、文档与重生成文本一致 |
+| 切片 NN 迁移 | `tools/slice-migration-gen.cx -- --write\|--check` 生成迁移清单；`tools/slice-golden-gen.cx -- --write\|--check` 展开金标域 | `tools/slice-native-verify.cx -- --produce\|--expected-inputs` 逐目标用实际候选 P4 与原生 oracle 对跑。`tools/check-piece-m-m25-runtime.cx` 含 m25、m53 与变异拒绝。 |
 | 表单元里的 SBOUT 字节反解成文本 | `sh ./unisacc.com tools/decode-sbout.cx [-- FILE] [--min N]`（批次 `decode-sbout`） | 只读；把一段 `["SBOUT",N]` 还原成 `@bytes` 标签要携带的字符串，含 `\0`/`\xNN` 转义；默认扫 `exec/pp/*.tsv`，`--min` 按段长过滤；校验 `tools/check-decode-sbout.cx` |
 | 网表裸立即数换成常量引用 | `sh ./unisacc.com tools/lit-const.cx -- FILE OLD NEW [--apply]`（批次 `lit-const`） | OLD/NEW 是整条动作原文，只换完全相同的那条，找不到退出 1；配合 `tools/facts-gen.cx` 派生常量 + manifest 绑定，改后用现装 `out/rtl3/ctx/jobs/tool-{gen,tbl,net}` 重打相关网，JSON 与网 `cmp` 全等才算行为不变；校验 `tools/check-lit-const.cx` |
 | 运行库函数只出一份(RT-DEDUP) | `sh ./unisacc.com tools/rt-linkage.cx -- HEADER [--apply] [--skip NAME,...]`（批次 `rt-linkage`） | 把头文件里守卫中恰好一个单行签名的运行库函数改成三态:默认 `static`(字节不变)、`RT_UNIT` 出全局定义、`RT_EXTERN` 只留 extern 声明;变参/多函数/数据/`--skip` 的守卫原样保留并列出 `LEFT`;改后用 `tools/cx-flatten.cx -- --write ROOT` 重生成 cx-flat.h;校验 `tools/check-rt-linkage.cx` |

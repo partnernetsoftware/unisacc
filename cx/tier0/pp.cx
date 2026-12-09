@@ -13,9 +13,8 @@
  * is REJECT include:LINE (see pp_include).
  * #pragma cx / #pragma unisa lines are kept verbatim. Explicit rejects: unlisted #include, # and ## in macro
  * bodies, #error, unknown directives, unbalanced conditionals, unterminated macro calls.
- * Predefined macros: the product -E takes them from exec/pp/predefines.tsv (generated into
- * cx/compiler/predefname.cx by tools/predef-gen.cx). This unit uses an explicit lnx/x86_64 list
- * copied from that table (all bodies 1); wiring to the fact table is a TODO.
+ * Predefined macros: tier0 only supports lnx/x86_64. The explicit list (all bodies 1) is
+ * checked against exec/pp/predefines.tsv by tools/check-tier0-pp.cx.
  * Prelude: the macro environment of include/cx-flat.h (what product -E reads via include/cx.h) is loaded
  * from its directives only; macros there that use # ## or ... are registered but reject when used.
  * Env: T0PP_PRELUDE=PATH|none, T0PP_TABLE=PATH, T0PP_STATS=1 (prints T0PP_PRELUDE_US on stderr), T0PP_MUTATE=noargexp.
@@ -31,6 +30,7 @@
 #pragma cx use mem.heap
 #pragma cx use text.fmt
 #pragma cx use text.text
+#pragma cx use sys.hostid
 
 #define PP_MAXTOK (1 << 21)
 #define PP_MAXMAC 8192
@@ -522,14 +522,24 @@ static void pp_prelude(void) {
 }
 
 static int g_npre;
+
+/* A supported request cannot override an incompatible build target. */
+const char *t0_bad_target(const char *requested) {
+    if (requested && !tx_eqz(requested, "lnx/x86_64")) return requested;
+    const char *host = tn_self();
+    if (!host) return "<unknown>";
+    return tx_eqz(host, "lnx/x86_64") ? 0 : host;
+}
+
 int t0_pp(const char *path, const char *src, long n, char *out, long cap, long *outn, char *why, int whycap) {
     static char sbuf[1 << 24]; long i;
     g_path = path ? path : ""; g_cur = g_path; g_incn = 0; g_incdepth = 0;
     g_nml = 0; g_bol = 1; g_fpn = 0; g_curfid = pp_intern(g_path);
     if (g_allowst) { if (g_allow) mm_free(g_allow); g_allow = 0; g_allown = 0; g_allowst = 0; }
     g_nt = 0; g_nm = 0; g_sp = 0; g_rej = 0; g_dead = 0; g_why = why; g_whycap = whycap; g_out = out; g_cap = cap; g_on = 0; why[0] = 0;
+    if (t0_bad_target(0)) { *outn = 0; pp_reject("unsupported-target", 0); return 1; }
     for (i = 0; i < PP_MAXMAC; i++) { g_dis[i] = 0; g_bad[i] = 0; g_va[i] = 0; }
-    /* predefined: copy of exec/pp/predefines.tsv rows for lnx x86_64 (TODO: read the fact table) */
+    /* Keep this list in fact-table order; check-tier0-pp compares the actual macro entries. */
     pp_define_pre("__linux__"); pp_define_pre("__unix__"); pp_define_pre("__ELF__"); pp_define_pre("__x86_64__"); pp_define_pre("__LP64__"); pp_define_pre("__UNISA__");
     g_npre = g_nm;
     { const char *mu = sy_env("T0PP_MUTATE"); g_mut_noargexp = mu && mu[0] == 'n'; }
@@ -541,10 +551,10 @@ int t0_pp(const char *path, const char *src, long n, char *out, long cap, long *
     return 0;
 }
 
-/* t0_pp_dump: print the macro table rows defined after the predefined ones (tools/t0-prelude-gen.cx) */
-void t0_pp_dump(void) {
+/* Dump either the predefined entries or the remaining macro rows (tools/t0-prelude-gen.cx). */
+void t0_pp_dump(int predefined) {
     static char o[1 << 21]; long k = 0; int m, q;
-    for (m = g_npre; m < g_nm; m++) {
+    for (m = predefined ? 0 : g_npre; m < (predefined ? g_npre : g_nm); m++) {
         if (!g_m[m].live || k + 4096 > (long)sizeof o) continue;
         for (q = 0; q < g_m[m].nn; q++) o[k++] = g_m[m].name[q];
         o[k++] = '\t'; o[k++] = g_m[m].fn ? '1' : '0'; o[k++] = '\t'; o[k++] = g_bad[m] ? '1' : '0'; o[k++] = '\t';

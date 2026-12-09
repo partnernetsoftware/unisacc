@@ -2,18 +2,37 @@ name: track-b-native-probes
 
 on:
   workflow_dispatch:
+    inputs:
+      natk_bundle_sha256:
+        description: 'SHA256 of the private Intel Mac diagnostic bundle; empty runs the normal probes'
+        required: false
+        default: ''
+        type: string
+      corrupt_sys_pin:
+        description: Corrupt sys pin manifest_sha256 before std-materialize (negative acceptance test)
+        required: false
+        default: 'false'
+      s0_release_tag:
+        description: Optional S0 private draft release tag containing candidate unisacc.com for targeted probes
+        required: false
+        default: ''
+      s0_msys2_repro_tag:
+        description: Optional S0 draft tag to run bounded 3-variant MSYS2 Git Bash hang repro on windows-2025
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
   intel-at-abi:
+    if: ${{ inputs.natk_bundle_sha256 == '' }}
     runs-on: macos-15-intel
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
       - name: Download v0.2.16 unisacc.com
@@ -24,14 +43,22 @@ jobs:
           . ./tools/repo-identity.sh
           gh release download v0.2.16 -R "$REPO_SLUG" -p unisacc.com -O ./unisacc.com
           chmod +x ./unisacc.com
+      - name: Corrupt sys pin (negative test)
+        if: inputs.corrupt_sys_pin == 'true'
+        shell: bash
+        run: |
+          awk -F'\t' 'BEGIN{OFS="\t"} $1=="sys"{$6="0000000000000000000000000000000000000000000000000000000000000000"} {print}' build/ext-package-pins.tsv > build/ext-package-pins.tsv.tmp
+          mv build/ext-package-pins.tsv.tmp build/ext-package-pins.tsv
       - uses: ./.github/actions/std-materialize
         with:
           token: ${{ secrets.CX_PKGS_TOKEN }}
           launcher: ./unisacc.com
+          require: true
       - name: Run 4-item sy_privdir_* ABI + hello probe
         shell: bash
         run: |
           set -eu
+          echo "MAC_ENV HOME=${HOME:-} XDG_CACHE_HOME=${XDG_CACHE_HOME:-} TMPDIR=${TMPDIR:-}"
           WORK="/private/tmp/tb-intel-$$"
           SRC_WORK="./tmp-tb-intel-$$"
           rm -rf "$WORK" "$SRC_WORK"
@@ -45,6 +72,7 @@ jobs:
           EOF
           cat > "$SRC_WORK/privdir_probe.cx" <<'EOF'
           #pragma cx use sys.fs
+          #pragma cx use sys.io
           #pragma cx use sys.posix
           int main(int argc, char **argv) {
               const char *dir = argv[1];
@@ -54,7 +82,7 @@ jobs:
               int fd = sy_privdir_open_file(dfd, "tmp.txt", 2);
               printf("sy_privdir_open_file_w=%d\n", fd);
               if (fd < 0) { sy_close(dfd); return 12; }
-              sy_write(fd, "ok\n", 3);
+              sy_write_all(fd, "ok\n", 3);
               sy_close(fd);
               int prc = sy_privdir_publish(dfd, "tmp.txt", "pub.txt");
               printf("sy_privdir_publish=%d\n", prc);
@@ -76,12 +104,13 @@ jobs:
           rm -rf "$WORK" "$SRC_WORK"
 
   arm-cache-root:
+    if: ${{ inputs.natk_bundle_sha256 == '' }}
     runs-on: macos-15
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
       - name: Download v0.2.16 unisacc.com
@@ -92,14 +121,22 @@ jobs:
           . ./tools/repo-identity.sh
           gh release download v0.2.16 -R "$REPO_SLUG" -p unisacc.com -O ./unisacc.com
           chmod +x ./unisacc.com
+      - name: Corrupt sys pin (negative test)
+        if: inputs.corrupt_sys_pin == 'true'
+        shell: bash
+        run: |
+          awk -F'\t' 'BEGIN{OFS="\t"} $1=="sys"{$6="0000000000000000000000000000000000000000000000000000000000000000"} {print}' build/ext-package-pins.tsv > build/ext-package-pins.tsv.tmp
+          mv build/ext-package-pins.tsv.tmp build/ext-package-pins.tsv
       - uses: ./.github/actions/std-materialize
         with:
           token: ${{ secrets.CX_PKGS_TOKEN }}
           launcher: ./unisacc.com
+          require: true
       - name: Run 3-case cache root probe + cold/warm hello timing
         shell: bash
         run: |
           set -eu
+          echo "MAC_ENV HOME=${HOME:-} XDG_CACHE_HOME=${XDG_CACHE_HOME:-} TMPDIR=${TMPDIR:-}"
           WORK="/private/tmp/tb-arm-$$"
           SRC_WORK="./tmp-tb-arm-$$"
           rm -rf "$WORK" "$SRC_WORK"
@@ -136,32 +173,218 @@ jobs:
           perl -e "printf qq(ARM_TIMING\tcold=%.3fs\twarm=%.3fs\n), $t1-$t0, $t2-$t1"
           rm -rf "$WORK" "$SRC_WORK" "/private/var/tmp/tb-arm-sym-$$"
 
-  win-short-probe:
-    runs-on: windows-2025
+  build-win-candidate:
+    if: ${{ inputs.natk_bundle_sha256 == '' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Download v0.2.16 unisacc.com
-        shell: bash
+      - &track-b-stage0
+        name: Download stage0 seed (private draft track-b-stage0-r5b)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           . ./tools/repo-identity.sh
-          gh release download v0.2.16 -R "$REPO_SLUG" -p unisacc.com -O ./unisacc.com
+          gh api -H "Accept: application/octet-stream" repos/$REPO_SLUG/releases/assets/849411874 > ./unisacc.com
           chmod +x ./unisacc.com
+          STAGE0_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')
+          echo "STAGE0_SHA=$STAGE0_SHA"
+          test "$STAGE0_SHA" = "3411f8278cfca3201da81b00e193490247d39496db447b3484f65863b3451c21"
       - uses: ./.github/actions/std-materialize
         with:
           token: ${{ secrets.CX_PKGS_TOKEN }}
           launcher: ./unisacc.com
+          require: true
+      - name: Build track-b stage1 win/x86_64 candidate executable
+        run: |
+          set -eu
+          rm -rf /tmp/win-cand
+          sh tools/bound 10 true
+          sh ./unisacc.com tools/entry-build.cx -- "$PWD" "$PWD/unisacc.com" /tmp/win-cand --target win/x86_64
+          cp /tmp/win-cand/candidate /tmp/win-cand/unisacc.exe
+          echo "STAGE1_WIN_SHA=$(sha256sum /tmp/win-cand/unisacc.exe | awk '{print $1}')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: track-b-win-candidate-${{ github.run_id }}
+          path: /tmp/win-cand/unisacc.exe
+          if-no-files-found: error
+
+  build-macos-default-object:
+    if: ${{ inputs.natk_bundle_sha256 == '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - *track-b-stage0
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Build the stage1 Mach-O slice
+        run: |
+          set -eu
+          work="$RUNNER_TEMP/g1"
+          sh tools/bound 88 sh ./unisacc.com tools/entry-build.cx -- "$PWD" "$PWD/unisacc.com" "$work" --target "osx/${{ matrix.arch }}"
+          sha256sum "$work/candidate"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: track-b-macos-candidate-${{ matrix.arch }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/g1/candidate
+          if-no-files-found: error
+
+  macos-default-object:
+    if: ${{ inputs.natk_bundle_sha256 == '' }}
+    needs: build-macos-default-object
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: macos-15-intel, header: 'cffaedfe07000001' }
+          - { arch: arm64, runner: macos-15, header: 'cffaedfe0c000001' }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: track-b-macos-candidate-${{ matrix.arch }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/g1
+      - name: Check default object on the native host
+        shell: bash
+        run: |
+          set -eu
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          cd "$RUNNER_TEMP/g1"
+          chmod +x candidate
+          shasum -a 256 candidate
+          test "$(od -An -tx1 -N8 candidate | tr -d ' \n')" = "${{ matrix.header }}"
+          printf 'int g1_value(void) { return 7; }\n' > x.c
+          rc=0
+          ./candidate -c x.c -o x.o > compile.out 2> compile.err || rc=$?
+          cat compile.out compile.err
+          if [ "$rc" -eq 0 ]; then
+            test "$(od -An -tx1 -N8 x.o | tr -d ' \n')" = "${{ matrix.header }}"
+            test "$(od -An -tx1 -j12 -N4 x.o | tr -d ' \n')" = 01000000
+            echo "G1_NATIVE_OBJECT Mach-O ${{ matrix.arch }}"
+          else
+            test "$rc" -eq 1
+            test ! -e x.o
+            test ! -L x.o
+            grep -Fx 'unisacc: error: object output (-c -b) for this target is not on the product route yet (Linux targets are); the reference compiler writes Mach-O and COFF objects' compile.err
+            echo "G1_NATIVE_OBJECT explicit refusal"
+          fi
+      - name: Verify split-object libSystem calls on the native host
+        shell: bash
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/g1"
+          ./candidate -c -funit -I "$GITHUB_WORKSPACE/include" "$GITHUB_WORKSPACE/tests/fixtures/darwin-libc.c" -o time.o
+          ./candidate time.o -o verify-time
+          touch existing
+          ./verify-time existing missing
+          echo "DARWIN_LIBSYSTEM ${{ matrix.arch }} passed"
+
+  windows-default-object:
+    if: ${{ inputs.natk_bundle_sha256 == '' }}
+    needs: build-win-candidate
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: track-b-win-candidate-${{ github.run_id }}
+          path: .
+      - name: Check default object on Windows x86_64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') { throw 'Expected native Windows x86_64' }
+          $dut = (Resolve-Path .\unisacc.exe).Path
+          Get-FileHash $dut
+          $work = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'g1')
+          Set-Location $work.FullName
+          Set-Content -Path x.c -Encoding ascii -Value 'int g1_value(void) { return 7; }'
+          & $dut -c x.c -o x.o 1> compile.out 2> compile.err
+          $rc = $LASTEXITCODE
+          Get-Content compile.out, compile.err
+          if ($rc -eq 0) {
+            $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Resolve-Path x.o).Path))
+            try {
+              if ($reader.BaseStream.Length -lt 20 -or $reader.ReadUInt16() -ne 0x8664 -or $reader.ReadUInt16() -eq 0) {
+                throw 'Default object is not x86_64 COFF'
+              }
+              $reader.BaseStream.Position = 16
+              if ($reader.ReadUInt16() -ne 0) { throw 'COFF object has an optional image header' }
+            } finally { $reader.Dispose() }
+            Write-Host 'G1_NATIVE_OBJECT COFF x86_64'
+          } else {
+            $refusal = 'unisacc: error: object output (-c -b) for this target is not on the product route yet (Linux targets are); the reference compiler writes Mach-O and COFF objects'
+            if ($rc -ne 1 -or (Test-Path -LiteralPath x.o) -or (Get-Content compile.err) -cnotcontains $refusal) {
+              throw "Unexpected default object failure: exit=$rc"
+            }
+            Write-Host 'G1_NATIVE_OBJECT explicit refusal'
+          }
+          exit 0
+
+  win-short-probe:
+    if: ${{ inputs.natk_bundle_sha256 == '' }}
+    needs: build-win-candidate
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: track-b-win-candidate-${{ github.run_id }}
+          path: .
+      - name: Prepare candidate launcher
+        shell: bash
+        run: |
+          set -eu
+          cp ./unisacc.exe ./unisacc.com
+          chmod +x ./unisacc.com ./unisacc.exe
+          echo "WIN_LAUNCHER_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
+      - name: Corrupt sys pin (negative test)
+        if: inputs.corrupt_sys_pin == 'true'
+        shell: bash
+        run: |
+          awk -F'\t' 'BEGIN{OFS="\t"} $1=="sys"{$6="0000000000000000000000000000000000000000000000000000000000000000"} {print}' build/ext-package-pins.tsv > build/ext-package-pins.tsv.tmp
+          mv build/ext-package-pins.tsv.tmp build/ext-package-pins.tsv
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
       - name: Run Windows system() empty stdin + cold/warm hello timing
         shell: bash
         run: |
           set -eu
+          echo -n "WIN_CXROOT_RAW_HEX=" && git -C cx-pkgs archive HEAD cxroot.tsv | tar -xO cxroot.tsv | od -An -tx1 -N 16 | tr -s ' \n' ' ' && echo ""
+          echo "WIN_LAUNCHER_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
           WORK="./tmp-tb-win-$$"
           rm -rf "$WORK"
           mkdir -p "$WORK"
@@ -172,17 +395,628 @@ jobs:
           }
           EOF
           cat > "$WORK/sys_stdin_probe.cx" <<'EOF'
+          int system(const char *);
           int main(void) {
               int rc = system("cmd /c echo WIN_SYSTEM_OK < NUL");
               printf("WIN_SYSTEM_RC=%d\n", rc);
               return rc == 0 ? 0 : 1;
           }
           EOF
+          cat > "$WORK/win_privdir_probe.cx" <<'EOF'
+          #pragma cx use sys.fs
+          #pragma cx use sys.posix
+          int main(int argc, char **argv) {
+              const char *dir = argv[1];
+              int rc = sy_privdir_open(dir, 1);
+              printf("WIN_PRIVDIR_OPEN\tpath=%s\trc=%d\n", dir, rc);
+              if (rc >= 0) sy_close(rc);
+              return 0;
+          }
+          EOF
+          cat > "$WORK/win_b6_probe.cx" <<'EOF'
+          #pragma cx use sys.proc
+          #pragma cx use sys.posix
+          #pragma cx use sys.fs
+          int main(void) {
+              sy_spawn_t o;
+              sy_exit_t st;
+              /* (1) exit code */
+              char *av1[] = {"cmd.exe", "/c", "exit", "7", 0};
+              sy_spawn_init(&o); o.argv = av1; o.deadline_ms = 5000;
+              int r1 = sy_proc_run(&o, &st);
+              printf("B6_EXIT\tr=%d\texited=%d\tcode=%d\n", r1, st.exited, st.code);
+              if (r1 != 0 || !st.exited || st.code != 7) return 21;
+              /* (2) argv quoting round-trip (spaces, quotes, trailing backslash) */
+              char *av2[] = {"cmd.exe", "/c", "echo", "a b", "c\"d", "e\\", 0};
+              sy_spawn_init(&o); o.argv = av2; o.deadline_ms = 5000;
+              int r2 = sy_proc_run(&o, &st);
+              printf("B6_QUOTE\tr=%d\tcode=%d\n", r2, st.code);
+              if (r2 != 0 || st.code != 0) return 22;
+              /* (3) missing executable -> -ENOENT (-2) */
+              char *av3[] = {"C:\\nonexistent_unisacc_bin_99999.exe", 0};
+              sy_spawn_init(&o); o.argv = av3; o.deadline_ms = 5000;
+              int r3 = sy_proc_run(&o, &st);
+              printf("B6_ENOENT\tr=%d\n", r3);
+              if (r3 != -2) return 23;
+              /* (4) deadline kill incl. grandchild via Job Object */
+              char *av4[] = {"cmd.exe", "/c", "ping", "-n", "15", "127.0.0.1", 0};
+              sy_spawn_init(&o); o.argv = av4; o.in_fd = SY_STDIO_NULL; o.out_fd = SY_STDIO_NULL; o.deadline_ms = 800;
+              int r4 = sy_proc_run(&o, &st);
+              printf("B6_DEADLINE\tr=%d\ttimed_out=%d\n", r4, st.timed_out);
+              if (r4 != 0 || !st.timed_out) return 24;
+              /* (5) 2a sy_dir_open/next skips '.' and '..' */
+              sy_dir_t d;
+              int r5 = sy_dir_open(&d, ".");
+              int cnt = 0, bad_dot = 0;
+              if (r5 == 0) {
+                  while (sy_dir_next(&d) == 1) {
+                      cnt++;
+                      if (d.name[0] == '.' && (d.name[1] == 0 || (d.name[1] == '.' && d.name[2] == 0))) bad_dot = 1;
+                  }
+                  sy_dir_close(&d);
+              }
+              printf("B2A_DIR\tr=%d\tcnt=%d\tbad_dot=%d\n", r5, cnt, bad_dot);
+              if (r5 != 0 || cnt <= 0 || bad_dot) return 25;
+              printf("WIN_B6_2A_PASS\n");
+              return 0;
+          }
+          EOF
           ./unisacc.com "$WORK/sys_stdin_probe.cx" -- < /dev/null
+          ./unisacc.com "$WORK/win_privdir_probe.cx" -- "${LOCALAPPDATA:-C:~/AppData/Local}/unisacc-tb-priv-$$"
+          ./unisacc.com "$WORK/win_b6_probe.cx" --
+          echo "WIN_CACHE_ENV LOCALAPPDATA=${LOCALAPPDATA:-} TEMP=${TEMP:-} TMP=${TMP:-} HOME=${HOME:-}"
+          echo "=== B3_REL_DIAG ==="
+          REL_OUT=$(UNISACC_CACHE_DIR="./rel-cache-$$" ./unisacc.com "$WORK/hello.cx" -- 2>&1 || true)
+          echo "$REL_OUT" | grep -E "relative cache root ignored|HELLO_WIN_OK" || echo "REL_OUT_RAW=$REL_OUT"
+          FRESH_CACHE="${LOCALAPPDATA:-C:~/AppData/Local}/unisacc-b3-fresh-$$"
+          rm -rf "$FRESH_CACHE"
           t0=$(date +%s%3N)
-          ./unisacc.com "$WORK/hello.cx" --
+          UNISACC_CACHE_DIR="$FRESH_CACHE" ./unisacc.com "$WORK/hello.cx" --
           t1=$(date +%s%3N)
-          ./unisacc.com "$WORK/hello.cx" --
+          echo "=== B3_FRESH_AFTER_COLD ==="
+          ls -la "$FRESH_CACHE" || true
+          UNISACC_CACHE_DIR="$FRESH_CACHE" ./unisacc.com "$WORK/hello.cx" --
           t2=$(date +%s%3N)
-          echo "WIN_TIMING	cold_ms=$((t1 - t0))	warm_ms=$((t2 - t1))"
+          echo "WIN_TIMING_FRESH	cold_ms=$((t1 - t0))	warm_ms=$((t2 - t1))"
+          rm -rf "$FRESH_CACHE" "$WORK"
+
+  win-arm64-b6:
+    if: ${{ inputs.natk_bundle_sha256 == '' }}
+    needs: build-win-candidate
+    runs-on: windows-11-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: track-b-win-candidate-${{ github.run_id }}
+          path: .
+      - name: Prepare candidate launcher
+        shell: bash
+        run: |
+          set -eu
+          cp ./unisacc.exe ./unisacc.com
+          chmod +x ./unisacc.com ./unisacc.exe
+          echo "WIN_ARM64_LAUNCHER_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Run native B6 + 2a probe on windows-11-arm
+        shell: bash
+        run: |
+          set -eu
+          WORK="./tmp-tb-win-arm64-$$"
           rm -rf "$WORK"
+          mkdir -p "$WORK"
+          cat > "$WORK/win_b6_probe.cx" <<'EOF'
+          #pragma cx use sys.proc
+          #pragma cx use sys.posix
+          #pragma cx use sys.fs
+          int main(void) {
+              sy_spawn_t o;
+              sy_exit_t st;
+              char *av1[] = {"cmd.exe", "/c", "exit", "7", 0};
+              sy_spawn_init(&o); o.argv = av1; o.deadline_ms = 5000;
+              int r1 = sy_proc_run(&o, &st);
+              printf("ARM64_B6_EXIT\tr=%d\texited=%d\tcode=%d\n", r1, st.exited, st.code);
+              if (r1 != 0 || !st.exited || st.code != 7) return 21;
+              char *av2[] = {"cmd.exe", "/c", "echo", "a b", "c\"d", "e\\", 0};
+              sy_spawn_init(&o); o.argv = av2; o.deadline_ms = 5000;
+              int r2 = sy_proc_run(&o, &st);
+              printf("ARM64_B6_QUOTE\tr=%d\tcode=%d\n", r2, st.code);
+              if (r2 != 0 || st.code != 0) return 22;
+              char *av3[] = {"C:\\nonexistent_unisacc_bin_99999.exe", 0};
+              sy_spawn_init(&o); o.argv = av3; o.deadline_ms = 5000;
+              int r3 = sy_proc_run(&o, &st);
+              printf("ARM64_B6_ENOENT\tr=%d\n", r3);
+              if (r3 != -2) return 23;
+              char *av4[] = {"cmd.exe", "/c", "ping", "-n", "15", "127.0.0.1", 0};
+              sy_spawn_init(&o); o.argv = av4; o.in_fd = SY_STDIO_NULL; o.out_fd = SY_STDIO_NULL; o.deadline_ms = 800;
+              int r4 = sy_proc_run(&o, &st);
+              printf("ARM64_B6_DEADLINE\tr=%d\ttimed_out=%d\n", r4, st.timed_out);
+              if (r4 != 0 || !st.timed_out) return 24;
+              sy_dir_t d;
+              int r5 = sy_dir_open(&d, ".");
+              int cnt = 0, bad_dot = 0;
+              if (r5 == 0) {
+                  while (sy_dir_next(&d) == 1) {
+                      cnt++;
+                      if (d.name[0] == '.' && (d.name[1] == 0 || (d.name[1] == '.' && d.name[2] == 0))) bad_dot = 1;
+                  }
+                  sy_dir_close(&d);
+              }
+              printf("ARM64_B2A_DIR\tr=%d\tcnt=%d\tbad_dot=%d\n", r5, cnt, bad_dot);
+              if (r5 != 0 || cnt <= 0 || bad_dot) return 25;
+              printf("WIN_ARM64_B6_2A_PASS\n");
+              return 0;
+          }
+          EOF
+          ./unisacc.com "$WORK/win_b6_probe.cx" --
+          rm -rf "$WORK"
+
+  build-win-arm64-b5:
+    if: ${{ inputs.natk_bundle_sha256 == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - *track-b-stage0
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Build red and green ARM64 PE images from their respective tables
+        shell: bash
+        run: |
+          set -euo pipefail
+          emitter="${B5_EMITTER:-$PWD/unisacc.com}"
+          w="$RUNNER_TEMP/b5"
+          mkdir -p "$w/red" "$w/green" "$w/images"
+          git archive 621f6a61a -- exec weights | tar -x -C "$w/red"
+          git -C "$UNISACC_CXPKGS" archive a589bb0fd34f60e01759297aa09a65eba7f53cdf \
+            cxroot.tsv std ports/hex-bytes | tar -x -C "$w"
+          sh tools/bound 88 sh "$emitter" tools/facts-gen.cx -- --check .
+          sh tools/bound 88 sh "$emitter" tools/win-argv-gen.cx -- --check . enc-x86win-winargs enc-armwin-winargs lower-data
+          sh tools/bound 88 sh "$emitter" tools/check-win-frame-size.cx -- --check-arm64-stack-layout
+          routes=$(sh tools/bound 88 sh "$emitter" tools/com-tree.cx -- "$emitter" --stages | grep -A7 '^  win/arm64/image/O0:$')
+          grep -Fx '    lower -> model 25' <<< "$routes"
+          grep -Fx '    elf -> model 24' <<< "$routes"
+          for tool in gen tbl net; do
+            sh tools/bound 88 cc -O1 -I seed "seed/$tool.c" -o "$w/$tool"
+          done
+          cat > "$w/seal.cx" <<'EOF'
+          int main(int argc, char **argv) {
+              size_t n = 0;
+              char footer[16] = "UNIPKG1\n";
+              if (argc != 3) return 2;
+              char *p = cx_read(argv[1], &n);
+              if (!p || n < 4 || n > 64U * 1024 * 1024) return 2;
+              FILE *out = fopen(argv[2], "wb");
+              if (!out) return 2;
+              for (int i = 0; i < 8; i++) footer[8 + i] = (char)(n >> (8 * i));
+              int bad = fwrite(p, 1, n, out) != n || fwrite(footer, 1, sizeof footer, out) != sizeof footer;
+              int closed = fclose(out);
+              free(p);
+              return bad || closed;
+          }
+          EOF
+          package() {
+            local root=$1 dest=$2
+            (cd "$root"
+             sh "$GITHUB_WORKSPACE/tools/bound" 88 "$w/gen" lower "$dest/lower.json" --full --win --arm64
+             sh "$GITHUB_WORKSPACE/tools/bound" 88 "$w/gen" enc/arm "$dest/arm.json" --pe)
+            for model in lower arm; do
+              sh tools/bound 88 "$w/tbl" "$dest/$model.json" "$dest/$model.tbl"
+              sh tools/bound 88 "$w/net" "$dest/$model.tbl" "$dest/$model.net"
+            done
+            sh tools/bound 88 sh "$emitter" tools/lab-loader/p3-swap.cx -- "$emitter" 25 "$dest/lower.pkg" "$dest/lower.net"
+            sh tools/bound 88 sh "$emitter" tools/lab-loader/p3-swap.cx -- "$dest/lower.pkg" 24 "$dest/body.pkg" "$dest/arm.net"
+            sh tools/bound 88 sh "$emitter" "$w/seal.cx" -- "$dest/body.pkg" "$dest/models.pkg"
+          }
+          package "$w/red" "$w/red"
+          package "$PWD" "$w/green"
+          cat > "$w/oversize.cx" <<'EOF'
+          int main(void) {
+              volatile unsigned char frame[1048592];
+              frame[0] = 7;
+              frame[sizeof frame - 1] = 9;
+              return frame[0] + frame[sizeof frame - 1] != 16;
+          }
+          EOF
+          bound="$PWD/tools/bound"
+          cd "$w"
+          for variant in red green; do
+            sh "$bound" 88 sh "$emitter" --models "$w/$variant/models.pkg" -b win/arm64 \
+              ports/hex-bytes/hex-bytes.cx -o "$w/images/$variant-hex-bytes.exe"
+            sh "$bound" 88 sh "$emitter" --models "$w/$variant/models.pkg" -b win/arm64 \
+              ports/hex-bytes/tests/check-hex-bytes.cx -o "$w/images/$variant-check.exe"
+          done
+          sh "$bound" 88 sh "$emitter" --models "$w/green/models.pkg" -b win/arm64 \
+            oversize.cx -o "$w/images/oversize.exe"
+          for image in hex-bytes check; do
+            old=$(stat -c %s "$w/images/red-$image.exe")
+            new=$(stat -c %s "$w/images/green-$image.exe")
+            echo "B5_PE_SIZE image=$image red=$old green=$new"
+            test "$old" -eq "$new"
+          done
+          cd "$GITHUB_WORKSPACE"
+          sh tools/bound 88 sh "$emitter" tools/check-win-frame-size.cx -- --check-arm64-stack-layout "$w/images/oversize.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: track-b-win-arm64-b5-${{ github.run_id }}
+          path: ${{ runner.temp }}/b5/images/*.exe
+          if-no-files-found: error
+
+  win-arm64-b5:
+    if: ${{ inputs.natk_bundle_sha256 == '' }}
+    needs: build-win-arm64-b5
+    runs-on: windows-11-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: track-b-win-arm64-b5-${{ github.run_id }}
+          path: ${{ runner.temp }}/b5
+      - name: Run native hex-bytes red then green and reject an oversized frame
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'Arm64') {
+            throw 'Expected a native ARM64 host process'
+          }
+          Set-Location (Join-Path $env:RUNNER_TEMP 'b5')
+          foreach ($image in Get-ChildItem *.exe) {
+            $reader = [IO.BinaryReader]::new($image.OpenRead())
+            try {
+              $reader.BaseStream.Position = 60
+              $reader.BaseStream.Position = $reader.ReadUInt32()
+              if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0xaa64) {
+                throw "Not an ARM64 PE: $image"
+              }
+            } finally { $reader.Dispose() }
+          }
+          # sys.proc does not redirect child streams on Windows; preserve the port's byte assertions.
+          $env:PORTS_NATIVE_RUNNER = Join-Path $PWD 'run-check-case.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          if ($args.Count -lt 6 -or $args[4] -cne '0') { exit 125 }
+          $info = [Diagnostics.ProcessStartInfo]::new($args[5])
+          $info.WorkingDirectory = [IO.Path]::GetFullPath($args[0])
+          $info.UseShellExecute = $false
+          $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+          for ($i = 6; $i -lt $args.Count; $i++) { $info.ArgumentList.Add($args[$i]) }
+          $source = [IO.File]::OpenRead($args[1])
+          $out = [IO.File]::Create($args[2])
+          $err = [IO.File]::Create($args[3])
+          $proc = [Diagnostics.Process]::Start($info)
+          try {
+            $stdin = $proc.StandardInput.BaseStream
+            $reads = @($proc.StandardOutput.BaseStream.CopyToAsync($out), $proc.StandardError.BaseStream.CopyToAsync($err))
+            try {
+              if (!$source.CopyToAsync($stdin).Wait(2000)) { exit 124 }
+            } catch [AggregateException] {
+              if (!$proc.WaitForExit(500) -or $proc.ExitCode -eq 0) { throw }
+            }
+            $stdin.Dispose()
+            if (!$proc.WaitForExit(2000) -or ![Threading.Tasks.Task]::WaitAll($reads, 1000)) { exit 124 }
+            exit $proc.ExitCode
+          } finally {
+            if (!$proc.HasExited) { $proc.Kill($true); [void]$proc.WaitForExit(500) }
+            $proc.Dispose()
+            $source.Dispose()
+            $out.Dispose()
+            $err.Dispose()
+          }
+          '@ | Set-Content -LiteralPath $env:PORTS_NATIVE_RUNNER -Encoding utf8
+          & .\red-check.exe (Join-Path $PWD 'red-hex-bytes.exe')
+          $red = $LASTEXITCODE
+          if ($red -notin @(-1073741795, -2147483645)) { throw "Expected old stack trap, got $red" }
+          Write-Host "B5_RED exit=$red"
+          $result = & .\green-check.exe (Join-Path $PWD 'green-hex-bytes.exe')
+          $green = $LASTEXITCODE
+          $result | Write-Output
+          if ($green -ne 0 -or $result -notcontains "CHECK_HEX_BYTES`tpass=20`tfail=0") {
+            throw "hex-bytes check exit=$green"
+          }
+          & .\oversize.exe
+          $oversize = $LASTEXITCODE
+          if ($oversize -notin @(-1073741795, -2147483645)) { throw "Expected oversized frame trap, got $oversize" }
+          Write-Host "B5_OVERSIZE exit=$oversize"
+          exit 0
+
+  s0-win-measure-probe:
+    if: ${{ inputs.natk_bundle_sha256 == '' && inputs.s0_release_tag != '' }}
+    runs-on: windows-2025
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download S0 candidate APE from private draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.s0_release_tag }}
+        run: |
+          set -eu
+          . ./tools/repo-identity.sh
+          gh release download "$TAG" -R "$REPO_SLUG" -p unisacc.com -O ./unisacc.com
+          chmod +x ./unisacc.com
+          echo "S0_WIN_APE_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Run tools/v01x-measure-probe.cx under 90s bound
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $logOut = Join-Path $env:RUNNER_TEMP 's0-measure-out.log'
+          $logErr = Join-Path $env:RUNNER_TEMP 's0-measure-err.log'
+          $logProg = Join-Path $env:RUNNER_TEMP 's0-measure-progress.log'
+          function Write-Prog([string]$msg) {
+            $line = "$(Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fffZ') $msg"
+            [System.IO.File]::AppendAllText($logProg, "$line`n")
+            Write-Host $line
+          }
+          Write-Prog "S0_WIN_MEASURE_START bound_ms=90000"
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath (Resolve-Path '.\unisacc.com').Path -ArgumentList 'tools/v01x-measure-probe.cx','--','--target','win-x86_64','--unisacc','.\unisacc.com' -NoNewWindow -PassThru -RedirectStandardOutput $logOut -RedirectStandardError $logErr
+          Write-Prog "S0_WIN_MEASURE_SPAWNED pid=$($p.Id)"
+          $done = $false
+          while (-not $done -and $sw.ElapsedMilliseconds -lt 90000) {
+            $rem = [Math]::Max(1, [Math]::Min(5000, 90000 - [int]$sw.ElapsedMilliseconds))
+            $done = $p.WaitForExit($rem)
+            $outBytes = if (Test-Path $logOut) { (Get-Item $logOut).Length } else { 0 }
+            $errBytes = if (Test-Path $logErr) { (Get-Item $logErr).Length } else { 0 }
+            Write-Prog "S0_WIN_MEASURE_TICK elapsed_ms=$($sw.ElapsedMilliseconds) done=$done out_bytes=$outBytes err_bytes=$errBytes"
+          }
+          $sw.Stop()
+          if (-not $done) {
+            Write-Prog "S0_WIN_MEASURE_TIMEOUT elapsed_ms=$($sw.ElapsedMilliseconds) pid=$($p.Id)"
+            try { $p.Kill($true) } catch {}
+            [void]$p.WaitForExit(2000)
+          } else {
+            Write-Prog "S0_WIN_MEASURE_EXIT code=$($p.ExitCode) elapsed_ms=$($sw.ElapsedMilliseconds)"
+          }
+          Write-Host '=== PROGRESS FULL ==='
+          if (Test-Path $logProg) { Get-Content $logProg }
+          Write-Host '=== STDOUT TAIL ==='
+          if (Test-Path $logOut) { Get-Content $logOut | Select-Object -Last 60 }
+          Write-Host '=== STDERR TAIL ==='
+          if (Test-Path $logErr) { Get-Content $logErr | Select-Object -Last 60 }
+          if (-not $done -or $p.ExitCode -ne 0) {
+            Write-Host "=== CHILD DIAG (rc=$($p.ExitCode) done=$done) ==="
+            & '.\unisacc.com' --version 2>&1 | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+
+  s0-arm-stream-pipe:
+    if: ${{ inputs.natk_bundle_sha256 == '' && inputs.s0_release_tag != '' }}
+    runs-on: macos-15
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download S0 candidate APE from private draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.s0_release_tag }}
+        run: |
+          set -eu
+          . ./tools/repo-identity.sh
+          gh release download "$TAG" -R "$REPO_SLUG" -p unisacc.com -O ./unisacc.com
+          chmod +x ./unisacc.com
+          echo "S0_ARM_APE_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Run check-stream-pipe basic (cold + warm) with cache-root diagnostics
+        shell: bash
+        run: |
+          set -eu
+          ts() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+          echo "$(ts) S0_ARM_ENV HOME=${HOME:-} XDG_CACHE_HOME=${XDG_CACHE_HOME:-} TMPDIR=${TMPDIR:-} UNISACC_CACHE=${UNISACC_CACHE:-}"
+          CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/unisacc"
+          echo "$(ts) S0_ARM_CLEAN_CACHE dir=$CACHE_DIR"
+          rm -rf "$CACHE_DIR"
+          t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "$(ts) S0_ARM_COLD_START t0=$t0"
+          sh ./unisacc.com tests/check-stream-pipe.cx --
+          t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          COLD_MS=$((t1 - t0))
+          echo "$(ts) S0_ARM_COLD_DONE cold_ms=$COLD_MS"
+          echo "$(ts) S0_ARM_CACHE_AFTER_COLD dir=$CACHE_DIR files=$(find "$CACHE_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')"
+          t2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "$(ts) S0_ARM_WARM_START t2=$t2"
+          sh ./unisacc.com tests/check-stream-pipe.cx --
+          t3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          WARM_MS=$((t3 - t2))
+          echo "$(ts) S0_ARM_WARM_DONE warm_ms=$WARM_MS"
+          echo "$(ts) S0_ARM_STREAM_PIPE cold_ms=$COLD_MS warm_ms=$WARM_MS cache_dir=$CACHE_DIR"
+
+  s0-win-msys2-repro:
+    if: ${{ inputs.natk_bundle_sha256 == '' && inputs.s0_msys2_repro_tag != '' }}
+    runs-on: windows-2025
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download S0 candidate APE from private draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.s0_msys2_repro_tag }}
+        run: |
+          set -eu
+          . ./tools/repo-identity.sh
+          gh release download "$TAG" -R "$REPO_SLUG" -p unisacc.com -O ./unisacc.com
+          chmod +x ./unisacc.com
+          echo "S0_MSYS2_APE_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Run 3-variant MSYS2 Git Bash hang repro (180s cap each, 60s proc-tree snapshot)
+        shell: bash
+        run: |
+          set -u
+          ts() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+          dump_tree() {
+            local tag="$1"
+            echo "$(ts) === PROC_TREE $tag ==="
+            pwsh -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -match 'unisacc|cmd|bash|sh|conhost|OpenConsole' } | Select-Object ProcessId,ParentProcessId,Name,CommandLine | Format-Table -Wrap -AutoSize | Out-String -Width 400" || true
+          }
+          run_variant() {
+            local name="$1"
+            local mode="$2"
+            local outf="${TMPDIR:-/tmp}/msys2-${name}.out"
+            rm -f "$outf"
+            local t0=$(date +%s)
+            echo "$(ts) VARIANT_START name=$name mode=$mode"
+            (
+              sleep 60
+              dump_tree "${name}_at_60s"
+            ) &
+            local mon=$!
+            local rc=0
+            if [ "$mode" = "redir" ]; then
+              timeout 180 ./unisacc.com tools/v01x-measure-probe.cx -- --target win-x86_64 --unisacc unisacc.com > "$outf" || rc=$?
+            elif [ "$mode" = "devnull" ]; then
+              timeout 180 ./unisacc.com tools/v01x-measure-probe.cx -- --target win-x86_64 --unisacc unisacc.com < /dev/null > "$outf" || rc=$?
+            else
+              timeout 180 ./unisacc.com tools/v01x-measure-probe.cx -- --target win-x86_64 --unisacc unisacc.com || rc=$?
+            fi
+            kill "$mon" 2>/dev/null || true
+            wait "$mon" 2>/dev/null || true
+            local t1=$(date +%s)
+            echo "$(ts) VARIANT_DONE name=$name rc=$rc elapsed_s=$((t1 - t0))"
+            if [ -f "$outf" ]; then
+              echo "--- $name stdout tail ---"
+              tail -n 10 "$outf"
+            fi
+          }
+          run_variant "A_stdout_redir" "redir"
+          run_variant "B_stdin_devnull_stdout_redir" "devnull"
+          run_variant "C_no_stdout_redir" "noredir"
+
+  intel-native-net-diagnostic:
+    if: ${{ inputs.natk_bundle_sha256 != '' }}
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    permissions:
+      contents: write # GitHub requires this to read a private draft release.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify bundle and run three kernels on one host
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_SHA: ${{ inputs.natk_bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$BUNDLE_SHA" =~ ^[a-f0-9]{64}$ ]]
+          test "$(uname -s)/$(uname -m)" = Darwin/x86_64
+          work="$RUNNER_TEMP/native-net-probe"
+          mkdir -m 700 "$work" "$work/evidence"
+          cd "$work"
+          gh release download "diag-native-x64-${BUNDLE_SHA:0:12}" \
+            --repo "$GITHUB_REPOSITORY" --pattern native-net-probe.tar.gz
+          printf '%s  native-net-probe.tar.gz\n' "$BUNDLE_SHA" | shasum -a 256 -c -
+          tar -xzf native-net-probe.tar.gz
+          shasum -a 256 -c SHA256SUMS.txt
+          cp SHA256SUMS.txt identity.tsv evidence/
+          cat identity.tsv
+          test -x ./diag-host
+          file ./diag-host
+          command -v cc >/dev/null
+          test -r "$GITHUB_WORKSPACE/tools/bound"
+          run_stage() {
+            local stage="$1" rc
+            shift
+            if sh "$GITHUB_WORKSPACE/tools/bound" 55 "$@"; then
+              return 0
+            else
+              rc=$?
+              printf 'NATK_STAGE_FAIL stage=%s rc=%s\n' "$stage" "$rc" >&2
+              return "$rc"
+            fi
+          }
+          stage_failed() {
+            cat "$1" >&2
+            exit "$2"
+          }
+          unset UNISA_KERNEL UNISA_KERNEL_SHA
+          export UNISACC_RUN_CACHE=0 UNISACC_RR_TIME=1 UNISACC_JOBS=1
+          export UNISACC_KERNEL="$work/original.kernel"
+          UNISACC_KERNEL_SHA=$(shasum -a 256 "$UNISACC_KERNEL" | cut -d ' ' -f1)
+          export UNISACC_KERNEL_SHA UNISACC_CACHE_DIR="$work/cache-prep"
+          mkdir -m 700 "$UNISACC_CACHE_DIR"
+          route=(--route osx/x86_64/run/O0 --res run-forward --source plain.c)
+          run_stage prep.e2 ./diag-host stream e2 "${route[@]}" < plain.c > p0 2>evidence/e2.err ||
+            stage_failed evidence/e2.err "$?"
+          run_stage prep.e1 ./diag-host stream e1 "${route[@]}" < p0 > p1 2>evidence/e1.err ||
+            stage_failed evidence/e1.err "$?"
+          shasum -a 256 plain.c p1 | tee evidence/inputs.sha256
+          for arm in original empty diagnostic; do
+            export UNISACC_KERNEL="$work/$arm.kernel" UNISACC_CACHE_DIR="$work/cache-$arm"
+            UNISACC_KERNEL_SHA=$(shasum -a 256 "$UNISACC_KERNEL" | cut -d ' ' -f1)
+            mkdir -m 700 "$UNISACC_CACHE_DIR"
+            { time -p run_stage "$arm.e3" ./diag-host stream e3 "${route[@]}" < p1 > "$arm.e3"; } \
+              2>"evidence/$arm.e3.err" || stage_failed "evidence/$arm.e3.err" "$?"
+            { time -p run_stage "$arm.reference" ./diag-host -O0 -o image.out plain.c; } \
+              >"evidence/$arm.reference.stdout" 2>"evidence/$arm.reference.err" ||
+              stage_failed "evidence/$arm.reference.err" "$?"
+            mv image.out "$arm.reference"
+            grep -HE '^(real |RR_TIME|NATK_RUN)' "evidence/$arm.e3.err" "evidence/$arm.reference.err"
+          done
+          for arm in empty diagnostic; do
+            cmp original.e3 "$arm.e3"
+            cmp original.reference "$arm.reference"
+          done
+          grep -q '^NATK_RUN' evidence/diagnostic.e3.err
+          grep -q '^NATK_RUN' evidence/diagnostic.reference.err
+          if grep -q '^NATK_RUN' evidence/{original,empty}.{e3,reference}.err; then exit 1; fi
+          shasum -a 256 original.e3 original.reference | tee evidence/outputs.sha256
+      - name: Preserve per-net decisions and timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: intel-native-net-diagnostic-${{ github.run_id }}
+          path: ${{ runner.temp }}/native-net-probe/evidence/
+          if-no-files-found: error

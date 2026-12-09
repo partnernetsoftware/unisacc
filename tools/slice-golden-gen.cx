@@ -1,0 +1,124 @@
+#pragma cx use sys.io
+#pragma cx use sys.sha
+#pragma cx use text.text
+#pragma cx use text.codec
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use cxlib.genkit
+/* slice-golden-gen -- expand declared test domains into stable, byte-exact VM requests. */
+#define FACTS "exec/facts/slice-golden.tsv"
+#define BLOCK "build/slice-golden-requests.tsv"
+#define HASH "build/slice-golden-requests.sha256"
+#define LIMIT (1 << 20)
+#define REQUEST_LIMIT 8192
+
+static char block[LIMIT] = "# unit\tdomain_kind\toracle_entry\trequest_hex\n";
+static long used;
+static int cases;
+
+static long next_line(const char *b, long n, long at) {
+    long k = tx_chr(b + at, n - at, '\n');
+    return k < 0 ? n : at + k;
+}
+
+static int append(const char *prefix, const void *data, long n) {
+    long p = tx_len(prefix, 160);
+    if (n <= 0 || n > REQUEST_LIMIT || used + p + 2 * n + 2 > LIMIT) return 1;
+    mm_copy(block + used, LIMIT - used, prefix, p);
+    used += p;
+    if (tx_hex_encode(data, n, block + used, LIMIT - used) != n * 2) return 1;
+    used += n * 2;
+    block[used++] = '\n';
+    cases++;
+    return 0;
+}
+
+static int m25_req(const char *prefix, int op, int group, int sub, const char *name, long n) {
+    unsigned char data[256];
+    if (n < 0 || n > (long)sizeof data - 3) return 1;
+    data[0] = (unsigned char)op;
+    data[1] = (unsigned char)group;
+    data[2] = (unsigned char)sub;
+    if (n) mm_copy(data + 3, sizeof data - 3, name, n);
+    return append(prefix, data, n + 3);
+}
+
+static int expand_m25(const char *prefix, const char *b, long n) {
+    static const int groups[] = {-128, -1, 0, 1, 2, 127};
+    static const int slots[] = {-128, -1, 0, 1, 2, 127};
+    if (m25_req(prefix, 0, 0, 0, 0, 0)) return 1;
+    for (int g = 0; g < 6; g++) {
+        int i = groups[g];
+        if (m25_req(prefix, 1, i, 0, 0, 0) || m25_req(prefix, 2, i, 0, 0, 0) ||
+            m25_req(prefix, 5, i, 0, 0, 0)) return 1;
+        for (int s = 0; s < 6; s++) if (m25_req(prefix, 4, i, slots[s], 0, 0)) return 1;
+        for (int op = 3; op <= 6; op += 3) {
+            if (m25_req(prefix, op, i, 0, 0, 0) || m25_req(prefix, op, i, 1, 0, 0)) return 1;
+            for (long at = 0; at < n;) {
+                long end = next_line(b, n, at);
+                if (end > at && b[at] != '#' && m25_req(prefix, op, i, 1, b + at, end - at)) return 1;
+                at = end + 1;
+            }
+        }
+    }
+    const unsigned char short_req[] = {3, 0};
+    return append(prefix, short_req, sizeof short_req) || m25_req(prefix, 255, 0, 0, 0, 0);
+}
+
+static int expand_bytes(const char *prefix, const char *b, long n) {
+    unsigned char req[REQUEST_LIMIT];
+    int start = cases;
+    for (long at = 0; at < n;) {
+        long end = next_line(b, n, at), width = end - at;
+        if (width && b[at] != '#' && (width % 2 || width > 2 * REQUEST_LIMIT ||
+            tx_hex_decode(b + at, width, req, sizeof req) != width / 2 || append(prefix, req, width / 2))) return 1;
+        at = end + 1;
+    }
+    return cases == start;
+}
+
+static int generate(char *facts, long n) {
+    for (long at = 0; at < n;) {
+        long end = next_line(facts, n, at);
+        if (end > at && facts[at] != '#') {
+            const char *f[4]; int w[4]; char spec[192], prefix[160]; size_t len = 0;
+            if (df_split(facts + at, end - at, f, w, 4) || !w[0] || !w[1] || !w[2] || !w[3] ||
+                !tx_prefix(f[2], w[2], "tests/fixtures/", 15) || tx_find(f[2], w[2], "..", 2) >= 0 ||
+                df_cpy(spec, sizeof spec, f[2], w[2]) ||
+                cx_fmt(prefix, sizeof prefix, "%.*s\t%.*s\t%.*s\t", w[0], f[0], w[1], f[1], w[3], f[3])) return 1;
+            char *data = cx_read(spec, &len);
+            if (!data || !len || len > LIMIT) { mm_free(data); return 1; }
+            int rc;
+            if (tx_same(f[1], w[1], "enum", 4)) {
+                rc = !tx_same(f[0], w[0], "rtsharedname.o", 14) ||
+                     !tx_same(f[3], w[3], "compiler.rtsharedname", 21) || expand_m25(prefix, data, len);
+            } else {
+                rc = (!tx_same(f[1], w[1], "corpus", 6) && !tx_same(f[1], w[1], "pairdiff", 8)) ||
+                     expand_bytes(prefix, data, len);
+            }
+            mm_free(data);
+            if (rc) { sy_eprintf("slice-golden-gen: invalid domain %s\n", spec); return 1; }
+        }
+        at = end + 1;
+    }
+    return !cases;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2 || (!tx_eqz(argv[1], "--check") && !tx_eqz(argv[1], "--write"))) {
+        sy_eprintf("slice-golden-gen: usage --check|--write\n");
+        return 2;
+    }
+    size_t n = 0;
+    char *facts = cx_read(FACTS, &n), sha[66];
+    used = tx_len(block, LIMIT);
+    int bad = !facts || n > LIMIT || generate(facts, n);
+    mm_free(facts);
+    if (bad || sy_sha256_hex(block, used, sha)) return 2;
+    sha[64] = '\n';
+    int check = tx_eqz(argv[1], "--check");
+    int b = gk_emit("slice-golden-gen", check, BLOCK, block, used, BLOCK);
+    int h = gk_emit("slice-golden-gen", check, HASH, sha, 65, HASH);
+    sy_printf("SLICE_GOLDEN_GEN\tcases=%d\n", cases);
+    return b > h ? b : h;
+}

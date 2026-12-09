@@ -132,12 +132,12 @@ static time_t time(time_t *__u_t) {
 }
 #endif
 /* ---- broken-down time (0.0.19, dsh): gmtime/localtime/mktime/strftime in C.
-   localtime reads the zone from TZif data (RFC 8536, the 64-bit section):
+   localtime reads TZif data (RFC 8536), or a fixed POSIX rule such as
+   "XST-3:30" if the plain TZ value does not select a TZif file.
    TZ unset -> /etc/localtime; TZ "" / "UTC" / "GMT" -> UTC; ":Name" or
-   "Name" -> /usr/share/zoneinfo/Name; "/path" -> that file.  POSIX rule
-   strings in TZ ("EST5EDT,...") are not parsed: such a TZ falls back to
-   the zoneinfo file of that name, else UTC.  Transitions after the table's
-   last one use the last type (the footer rule is not evaluated).
+   "Name" -> /usr/share/zoneinfo/Name; "/path" -> that file.
+   POSIX DST rules and TZif footer rules are not evaluated. Transitions
+   after the table's last one use the last type.
    The C locale only.
    Windows (0.0.21 batch 2): the same arithmetic; localtime takes the offset
    from GetTimeZoneInformation -- the system's CURRENT bias (standard or
@@ -196,13 +196,23 @@ static struct tm _unisa_tmbuf;
 #if !__UNISA_FTRIM_LIBC || __UN_gmtime
 static struct tm *gmtime(const time_t *__u_t) { return gmtime_r(__u_t, &_unisa_tmbuf); }
 #endif
-/* the zone, loaded once */
+/* The zone is loaded once: 0 not loaded, 1 TZif, 2 UTC, 3 fixed rule. */
 #if defined(RT_UNIT)
 unsigned char _unisa_tz[65536]; __u_word _unisa_tzn; int _unisa_tzstate;
 #elif defined(RT_EXTERN)
 extern unsigned char _unisa_tz[65536]; extern __u_word _unisa_tzn; extern int _unisa_tzstate;
 #else
-static unsigned char _unisa_tz[65536]; static __u_word _unisa_tzn; static int _unisa_tzstate;   /* 0 not loaded, 1 TZif, 2 UTC */
+static unsigned char _unisa_tz[65536]; static __u_word _unisa_tzn; static int _unisa_tzstate;
+#endif
+#ifndef _WIN32
+struct _unisa_fixed_zone { int off; char name[33]; };
+#if defined(RT_UNIT)
+struct _unisa_fixed_zone _unisa_fixed_tz;
+#elif defined(RT_EXTERN)
+extern struct _unisa_fixed_zone _unisa_fixed_tz;
+#else
+static struct _unisa_fixed_zone _unisa_fixed_tz;
+#endif
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_be
 static __u_word _unisa_be(const unsigned char *p, int n) { __u_word v; int k; v = 0; k = 0; while (k < n) { v = (v << 8) | p[k]; k = k + 1; } if (n == 4 && (v & 0x80000000L)) v = v - 4294967296L; return v; }
@@ -221,7 +231,10 @@ static void _unisa_tzload(void) {
 #ifdef _WIN32
     _unisa_tzstate = 2; (void)path; (void)tz; (void)fd; (void)q; (void)pre;
 #else
+    const char *s;
+    int n, b, e, i, c, quoted, sign, part, value, first, off;
     _unisa_tzstate = 2; tz = _unisa_envget("TZ");
+    s = tz && *tz != ':' && *tz != '/' ? tz : 0;
     if (tz == 0) tz = "/etc/localtime";
     else {
         if (*tz == 58) tz = tz + 1;
@@ -231,9 +244,55 @@ static void _unisa_tzload(void) {
     if (*tz != 47) { pre = "/usr/share/zoneinfo/"; while (*pre) { path[q] = *pre; q = q + 1; pre = pre + 1; } }
     while (*tz && q < 500) { if (tz[0] == 46 && tz[1] == 46) return; path[q] = *tz; q = q + 1; tz = tz + 1; }
     path[q] = 0;
-    fd = __open(path, 0, 0); if (fd < 0) return;
-    _unisa_tzn = __read(fd, (char *)_unisa_tz, 65536); __close(fd);
-    if (_unisa_tzn >= 44 && _unisa_tz[0] == 84 && _unisa_tz[1] == 90 && _unisa_tz[2] == 105 && _unisa_tz[3] == 102) _unisa_tzstate = 1;
+    fd = __open(path, 0, 0);
+    if (fd >= 0) {
+        _unisa_tzn = __read(fd, (char *)_unisa_tz, 65536); __close(fd);
+        if (_unisa_tzn >= 44 && _unisa_tz[0] == 84 && _unisa_tz[1] == 90 && _unisa_tz[2] == 105 && _unisa_tz[3] == 102) {
+            _unisa_tzstate = 1; return;
+        }
+    }
+    /* A fixed rule is the last fallback. Commit only after validating the whole rule. */
+    if (!s) return;
+    n = 0; while (n <= 256 && s[n]) n = n + 1;
+    if (n > 256) return;
+    quoted = n > 0 && s[0] == '<';
+    b = quoted; i = b;
+    while (i < n) {
+        c = s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (quoted && ((c >= '0' && c <= '9') || c == '+' || c == '-')))) break;
+        if (i - b == 32) return;
+        i = i + 1;
+    }
+    e = i;
+    if (e - b < 3) return;
+    if (quoted) {
+        if (i == n || s[i] != '>') return;
+        i = i + 1;
+    }
+    sign = -1;
+    if (i < n && (s[i] == '+' || s[i] == '-')) {
+        if (s[i] == '-') sign = 1;
+        i = i + 1;
+    }
+    off = 0; part = 0;
+    for (;;) {
+        first = i; value = 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9') {
+            value = value * 10 + s[i] - '0';
+            if (value > (part == 0 ? 24 : 59)) return;
+            i = i + 1;
+        }
+        if (i == first) return;
+        off = off + value * (part == 0 ? 3600 : (part == 1 ? 60 : 1));
+        if (i == n) break;
+        if (part == 2 || s[i] != ':') return;
+        i = i + 1; part = part + 1;
+    }
+    for (i = 0; i < e - b; i++) _unisa_fixed_tz.name[i] = s[b + i];
+    _unisa_fixed_tz.name[i] = 0;
+    _unisa_fixed_tz.off = sign * off;
+    _unisa_tzstate = 3;
 #endif
 }
 #endif
@@ -252,6 +311,9 @@ static __u_word _unisa_tzat(__u_word t, int *dst, const char **zone) {
     return 0 - __u_b * 60;
 #endif
     _unisa_tzload(); *dst = 0; *zone = "UTC";
+#ifndef _WIN32
+    if (_unisa_tzstate == 3) { *zone = _unisa_fixed_tz.name; return _unisa_fixed_tz.off; }
+#endif
     if (_unisa_tzstate != 1) return 0;
     h = _unisa_tz; tsz = 4;
     isut = _unisa_be(h + 20, 4); isstd = _unisa_be(h + 24, 4); leap = _unisa_be(h + 28, 4); tc = _unisa_be(h + 32, 4); ty = _unisa_be(h + 36, 4); ch = _unisa_be(h + 40, 4);

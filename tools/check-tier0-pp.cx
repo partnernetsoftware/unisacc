@@ -14,6 +14,7 @@
  * reference. The rest is compared with the whole pp stream, token by token, full length.
  * Fixtures (each must equal -E exactly): recursion guard (#define x x), empty variadic call, unsigned
  * comparison (-1 > 0u), && / || short circuit with 1/0, argument pre-expansion.
+ * The actual tier0 predefines must match the lnx/x86_64 fact rows exactly; explicit foreign OS and ISA requests must refuse.
  * Mutations (all must turn red): append-token on the first root; table body change (NULL -> 1 through
  * T0PP_TABLE on a mutated copy of cx/tier0/prelude-macros.tsv); pp T0PP_MUTATE=noargexp on its fixture;
  * drop the first pp output line on the first root.
@@ -130,6 +131,58 @@ static int fixture(const char *name, const char *text, const char *env) {
     return r;
 }
 
+static int check_predefines(void) {
+    static const char *kinds[] = {"os", "arch", "model", "common"};
+    static const char *selectors[] = {"lnx", "x86_64", "lnx", "*"};
+    static const char *foreign[] = {"lnx/arm64", "win/x86_64"};
+    char fact[700], src[700], cmd[4096], want[4096], err[850];
+    unsigned char *table = 0;
+    int64_t n = 0;
+    long at = 0, used = 0;
+    int matched = 0, good = 1;
+    if (cx_fmt(fact, sizeof fact, "%s/exec/pp/predefines.tsv", g_repo) ||
+        cx_fmt(src, sizeof src, "%s/fx_target.c", g_dir) ||
+        sy_write_file(src, "int from_tier0;\n", sizeof("int from_tier0;\n") - 1, 0644) ||
+        sy_read_file(fact, &table, &n, 1 << 16)) return 0;
+    while (at < n && good) {
+        const char *row = (const char *)table + at;
+        long e = tx_chr(row, (long)n - at, '\n'), ko, kl, so, sl, o, l;
+        if (e < 0) e = (long)n - at;
+        at += e + 1;
+        if (!e || row[0] == '#') continue;
+        if (tx_field(row, e, '\t', 0, &ko, &kl) || tx_field(row, e, '\t', 1, &so, &sl)) { good = 0; break; }
+        int k;
+        for (k = 0; k < 4; k++)
+            if (same(row + ko, kl, kinds[k], tx_len(kinds[k], 16)) &&
+                same(row + so, sl, selectors[k], tx_len(selectors[k], 16))) break;
+        if (k == 4) continue;
+        if (k != matched) { good = 0; break; }
+        long fields = tx_fields(row, e, '\t');
+        if (fields < 3) good = 0;
+        for (long i = 2; i < fields && good; i++) {
+            if (tx_field(row, e, '\t', i, &o, &l) || l <= 0) { good = 0; break; }
+            int w = tx_snprintf(want + used, sizeof want - used, "%.*s\t0\t0\t\t1\n", (int)l, row + o);
+            if (w < 0 || w >= (long)sizeof want - used) good = 0;
+            else used += w;
+        }
+        matched++;
+    }
+    free(table);
+    good = good && matched == 4 && !cx_fmt(cmd, sizeof cmd,
+           "cd %s && T0PP_PRELUDE=none T0PP_DUMP=predefines sh ./unisacc.com tools/t0-pp.cx -- --target lnx/x86_64 %s 2>/dev/null", g_repo, src) &&
+           tq_run(cmd) == 0 && same(g_out, tx_len(g_out, sizeof g_out), want, used);
+    tq_out(good ? "FIXTURE\tpredefines-fact\tsame\n" : "FIXTURE\tpredefines-fact\tdiff\n");
+    for (int i = 0; i < 2; i++) {
+        int ok = !cx_fmt(cmd, sizeof cmd, "cd %s && sh ./unisacc.com tools/t0-pp.cx -- --target %s %s 2>&1", g_repo, foreign[i], src) &&
+                 !cx_fmt(err, sizeof err, "REJECT\tunsupported-target:0\t%s\t%s\n", src, foreign[i]) &&
+                 tq_run(cmd) == 3 && tx_find(g_out, tx_len(g_out, sizeof g_out), err, tx_len(err, sizeof err)) >= 0 &&
+                 tx_find(g_out, tx_len(g_out, sizeof g_out), "from_tier0 ;", 12) < 0;
+        tq_out(ok ? "FIXTURE\tforeign-target\trejected\n" : "FIXTURE\tforeign-target\tnot-rejected\n");
+        if (!ok) good = 0;
+    }
+    return good;
+}
+
 int main(int argc, char **argv) {
     int badrej = 0, i, max = 100000, sk = 0, sn = 1, idx = -1, total = 0, ok = 0, diff = 0, rej = 0, rf = 0, mut = 1, fx = 1; const char *td; char c[4096]; static char list[1 << 16];
     static char kinds[64][48]; int kc[64], nk = 0; char first[700]; first[0] = 0;
@@ -143,6 +196,7 @@ int main(int argc, char **argv) {
     td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
     tx_snprintf(g_dir, sizeof g_dir, "%s/t0pp-check-%d-%d", td, sk, sn); sy_mkdir_all(g_dir, 0755);
     /* fixtures */
+    if (!check_predefines()) fx = 0;
     if (fixture("recursion", "#define x x\n#define y z\n#define z y\nint x; int y;\n", "") != 0) fx = 0;
     if (fixture("vaempty", "#define V(...) g(__VA_ARGS__)\n#define W(a, ...) h(a __VA_ARGS__)\nint a = V(); int b = W(1); int c = V(1, 2);\n", "") != 0) fx = 0;
     if (fixture("unsigned", "#if -1 > 0u\nint uns_ok;\n#else\nint uns_bad;\n#endif\n#if 0xffffffffffffffff > 0\nint hex_ok;\n#endif\n#if 0u < -1\nint lt_u;\n#endif\n#if -1 <= 0u\nint le_bad;\n#endif\n#if 0u >= -1\nint ge_bad;\n#endif\n#if -2 / 2u > 1\nint div_u;\n#endif\n#if -1 % 10u == 5\nint mod_u;\n#endif\n#if 0xffffffffffffffff >> 63 == 1\nint shr_u;\n#endif\n#if (1 ? -1 : 0u) > 0\nint tern_u;\n#endif\n", "") != 0) fx = 0;

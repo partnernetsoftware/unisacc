@@ -44,6 +44,35 @@ static const unsigned char te_shape[72] = {
     0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02
 };
 
+
+static unsigned int te_token_class(unsigned int c) {
+    if ((c | 32U) - 97U < 26U || c == 95U) return 3U;
+    return c - 48U < 10U || c == 46U || c == 36U;
+}
+
+/* Skip complete numeric/register tokens and separators, stopping before a
+ * name or quoted string. Leave a token split at the span boundary untouched. */
+static unsigned long long te_operand_prefix(const unsigned char *s, unsigned long long n, int skip_regs) {
+    unsigned long long i = 0;
+    while (i < n) {
+        unsigned int c = s[i], kind = te_token_class(c);
+        unsigned long long q = i + 1ULL;
+        if (kind == 0U) {
+            if (c == 34U) break;
+            i = q;
+            continue;
+        }
+        if (kind == 3U) {
+            if (!skip_regs || (c != 114U && c != 116U && c != 118U) ||
+                q == n || (unsigned int)s[q] - 48U >= 10U) break;
+            q++;
+        }
+        while (q < n && te_token_class(s[q])) q++;
+        if (q == n) break;
+        i = q;
+    }
+    return i;
+}
 /* Maps hs_stat64 kind char ('b'=98..'s'=115) -> POSIX S_IFMT >> 12 nibble. */
 static unsigned int te_stat_kind_nibble(unsigned char ch) {
     if (ch == 'b') return 6U;
@@ -1221,7 +1250,7 @@ long long tape_run_cx(const unsigned long long *args) {
 
             if ((rec48[3] & 1U) == 0U) goto fail_host;
             slot_id = te_rd_u64(rec48 + 8);
-            if (slot_id > 15ULL || slot_id == 7ULL) goto fail_host;
+            if ((slot_id > 15ULL && slot_id != 37ULL) || slot_id == 7ULL) goto fail_host;
             if (slot_id == 0ULL) {
                 result[0] = 0ULL;
                 result[1] = regs[r0];
@@ -1230,6 +1259,29 @@ long long tape_run_cx(const unsigned long long *args) {
                 result[4] = 0ULL;
                 te_busy = 0;
                 return (long long)result[1];
+            }
+            if (slot_id == 37ULL) {
+                a0 = regs[r0];
+                a1 = regs[r1];
+                a2 = regs[r2];
+                if (a1 > 256ULL || !mem_base || a1 > mem_limit || a0 - mem_base > mem_limit - a1) goto fail_memory;
+                const unsigned char *s = (const unsigned char *)a0;
+                unsigned long long mode = a2 >> 32;
+                if (mode != 0ULL) {
+                    if (mode > 2ULL) goto fail_host;
+                    regs[0] = te_operand_prefix(s, a1, mode == 2ULL) << 32;
+                    break;
+                }
+                unsigned int h = (unsigned int)a2;
+                unsigned long long i = 0;
+                while (i < a1) {
+                    unsigned int c = s[i];
+                    if (!te_token_class(c)) break;
+                    h = h * 33U + c;
+                    i++;
+                }
+                regs[0] = (i << 32) | (unsigned long long)h;
+                break;
             }
             if (slot_id >= 11ULL && slot_id <= 15ULL) {
                 a0 = regs[r0];

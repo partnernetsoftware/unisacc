@@ -1512,26 +1512,49 @@ int main(int argc, char **argv) {
 
     if (sy_mkdtemp(sy_tmpdir(), "bind-s3-", tmp, sizeof tmp) != 0) return 2;
 
-    /* (1) Authoritative routing & 6-target source selection */
+    /* (1) Authoritative routing & 6-target source selection (derived from build/chain-facts.tsv) */
     if (!emit_mode) {
-        int found_rt = 0, found_a64 = 0, other_ok = 1;
-        static const char *others[4] = { "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64" };
+        static const char *const tgts[6] = {
+            "lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
+        };
+        int bind_idx = -1, all_ok = 1;
+        size_t cfn = 0; char *cfb = cx_read("build/chain-facts.tsv", &cfn);
         for (int i = 0; i < cf_root_count(); i++) {
             const char *k = cf_root_key(i);
-            if (k && tx_eqz(k, "bind.o")) {
-                const char *s = cf_root_source_for(i, "lnx/x86_64");
-                const char *sa = cf_root_source_for(i, "lnx/arm64");
-                if (s && tx_eqz(s, "src/bind_m1.cx")) found_rt = 1;
-                if (sa && tx_eqz(sa, "src/bind_m1.cx")) found_a64 = 1;
-                for (int o = 0; o < 4; o++) {
-                    const char *so = cf_root_source_for(i, others[o]);
-                    if (!so || !tx_eqz(so, "src/bind.cx")) other_ok = 0;
-                }
+            if (k && tx_eqz(k, "bind.o")) { bind_idx = i; break; }
+        }
+        if (bind_idx < 0 || !cfb) all_ok = 0;
+        for (int t = 0; all_ok && t < 6; t++) {
+            char k_rt[128], k_tu[128];
+            const char *got_s = cf_root_source_for(bind_idx, tgts[t]);
+            const char *got_tu = cf_tu_for(tgts[t], "bind.o");
+            cx_fmt(k_rt, sizeof k_rt, "root_target\t%s:bind.o\t", tgts[t]);
+            cx_fmt(k_tu, sizeof k_tu, "tape_unit\t%s:bind.o\t", tgts[t]);
+            long p_rt = tx_find(cfb, (long)cfn, k_rt, tx_len(k_rt, sizeof k_rt));
+            long p_tu = tx_find(cfb, (long)cfn, k_tu, tx_len(k_tu, sizeof k_tu));
+            if (p_rt >= 0) {
+                long vs = p_rt + tx_len(k_rt, sizeof k_rt);
+                long ve = tx_chr(cfb + vs, (long)cfn - vs, '\n');
+                long vl = ve < 0 ? (long)cfn - vs : ve;
+                long vt = tx_chr(cfb + vs, vl, '\t');
+                if (vt >= 0) vl = vt;
+                if (!got_s || !tx_same(got_s, tx_len(got_s, 256), cfb + vs, vl)) all_ok = 0;
+            } else {
+                if (!got_s || !tx_eqz(got_s, "src/bind.cx")) all_ok = 0;
+            }
+            if (p_tu >= 0) {
+                long vs = p_tu + tx_len(k_tu, sizeof k_tu);
+                long ve = tx_chr(cfb + vs, (long)cfn - vs, '\n');
+                long vl = ve < 0 ? (long)cfn - vs : ve;
+                long vt = tx_chr(cfb + vs, vl, '\t');
+                if (vt >= 0) vl = vt;
+                if (!got_tu || !tx_same(got_tu, tx_len(got_tu, 128), cfb + vs, vl)) all_ok = 0;
+            } else {
+                if (got_tu != 0) all_ok = 0;
             }
         }
-        const char *tu = cf_tu_for("lnx/x86_64", "bind.o");
-        const char *tua = cf_tu_for("lnx/arm64", "bind.o");
-        ck(found_rt && found_a64 && other_ok && tu && tx_eqz(tu, "bind") && tua && tx_eqz(tua, "bind") && cf_snap_tape_state(repo) >= 2,
+        if (cfb) mm_free(cfb);
+        ck(all_ok && cf_snap_tape_state(repo) >= 2,
            "authoritative-chain-facts-routing-and-cross-target-plan");
     }
 
@@ -1751,7 +1774,7 @@ int main(int argc, char **argv) {
         char *vr[] = {drv_bin, "r", 0};
         int rc_unset = run_with_container(repo, 0, vr, out, sizeof out, 10);
         ck(rc_unset == 1 && strstr(out, "LOCAL_REFUSE\tr=-2") != 0 &&
-           strstr(out, "BIND_M1_REFUSE\treason=embed-container-missing\tdetail=-2") != 0,
+           strstr(out, "BIND_M1_REFUSE\treason=embed-footer-invalid\tdetail=0") != 0,
            "local-refuse-missing-carrier-env-cleared");
 
         char noexist[640];

@@ -1,0 +1,174 @@
+/* Run both executors with the candidate P4's Intel cxmod slice and blob. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.kernel
+#pragma cx use sys.sha
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use runtime.packagefooter
+#pragma cx use text.deflate
+#pragma cx use runtime.package_decode
+#pragma cx use runtime.model_number
+#pragma cx use compiler.bindstage
+#pragma cx use runtime.routestep
+#pragma cx use runtime.package_lifetime
+#pragma cx use runtime.tape_exec
+#pragma cx use runtime.tape_host_l0
+#pragma cx use tape.tapeslice_contract
+#pragma cx use driver.executor_selection_table
+#pragma cx use cxlib.releaseversion
+
+static unsigned calls[16], zero_nosys;
+static long long host(unsigned long long s, unsigned long long a, unsigned long long b,
+                      unsigned long long c, unsigned long long d, unsigned long long e,
+                      unsigned long long f) {
+    long long rc = tape_host_l0_dispatch(s,a,b,c,d,e,f);
+    if (s < 16) calls[s]++;
+    if (s == 0 && rc == -38) zero_nosys++;
+    return rc;
+}
+
+static unsigned long long align8(unsigned long long n) { return (n + 7ULL) & ~7ULL; }
+
+static unsigned long long pack(unsigned char *p, const char *s) {
+    size_t n = strlen(s);
+    for (int i = 0; i < 4; i++) p[i] = (unsigned char)(n >> (i * 8));
+    if (n) mm_copy(p + 4, (long)n, s, (long)n);
+    return (unsigned long long)n + 4ULL;
+}
+
+static int plan(const unsigned char *slice, long ns, SyKernelBlob *blob, const char *root, const char *src) {
+    unsigned long long slcode = ts_rd_u(slice + 76, 8);
+    unsigned long long sldoff = ts_rd_u(slice + 92, 8);
+    unsigned long long sldlen = ts_rd_u(slice + 100, 8);
+    unsigned long long slboff = ts_rd_u(slice + 116, 8);
+    if (sldoff > (unsigned long long)ns || sldlen > (unsigned long long)ns - sldoff ||
+        slboff > (unsigned long long)ns - 8 || !slcode || slcode > (unsigned long long)ns) return 2;
+    unsigned long long slbss = ts_rd_u(slice + slboff, 8);
+    if (slbss > 0x1f000000ULL) return 2;
+    unsigned char in[1030];
+    if (strlen(root) >= 512 || strlen(src) >= 512) return 2;
+    unsigned long long n = pack(in, root);
+    in[n++] = 1; in[n++] = 0; in[n++] = 0; in[n++] = 0;
+    n += pack(in + n, src);
+    unsigned long long out_at = align8(128ULL + n), scr_at = align8(out_at + 65536ULL);
+    unsigned long long cap = align8(scr_at + 4194304ULL);
+    unsigned long long req_at = align8(sldlen) + slbss;
+    unsigned long long argv_at = align8(req_at + cap) + 65536ULL;
+    unsigned long long blk_at = argv_at + 64ULL, memlimit = blk_at + 128ULL;
+    unsigned long long ibcap = (slcode + 7ULL) >> 3;
+    unsigned char *mem = (unsigned char *)mm_alloc((long)memlimit);
+    unsigned char *ib = (unsigned char *)mm_alloc((long)ibcap);
+    unsigned char *request = (unsigned char *)mm_alloc((long)cap);
+    int verdict = 2;
+    if (!mem || !ib || !request) goto done;
+    mm_fill(calls, sizeof calls, 0, sizeof calls);
+    zero_nosys = 0;
+    mm_fill(request, (long)cap, 0, (long)cap);
+    long long *h = (long long *)request;
+    h[0] = 1; h[1] = 2; h[3] = 128; h[4] = (long long)n;
+    h[5] = (long long)out_at; h[6] = 65536;
+    h[10] = (long long)scr_at; h[11] = 4194304;
+    mm_copy(request + 128, (long)cap - 128, in, (long)n);
+    for (int chunk = 0; chunk < 64; chunk++) {
+        mm_fill(mem, (long)memlimit, 0, (long)memlimit);
+        if (!chunk) mm_fill(ib, (long)ibcap, 0, (long)ibcap);
+        mm_copy(mem, (long)memlimit, slice + sldoff, (long)sldlen);
+        h[15] = 0;
+        mm_copy(mem + req_at, (long)(memlimit - req_at), request, (long)cap);
+        unsigned long long *av = (unsigned long long *)(mem + argv_at);
+        unsigned long long *blk = (unsigned long long *)(mem + blk_at);
+        blk[0] = (unsigned long long)(mem + req_at); blk[1] = cap;
+        av[0] = (unsigned long long)(blk + 2); av[1] = (unsigned long long)blk; av[2] = av[0];
+        unsigned long long r[5] = {0,0,0,0,0};
+        unsigned long long args[12] = {chunk ? 260ULL : 4ULL, (unsigned long long)slice, memlimit,
+            100000000ULL, 3ULL, (unsigned long long)av, (unsigned long long)r, (unsigned long long)ns,
+            (unsigned long long)host, (unsigned long long)mem, (unsigned long long)ib, ibcap};
+        tape_host_l0_bind((unsigned long long)mem, memlimit);
+        long rc = blob ? (long)sy_kernel_blob_call1(blob, (uint64_t)args) : (long)tape_run_cx(args);
+        mm_copy(request, (long)cap, mem + req_at, (long)cap);
+        sy_printf("PLAN mode=%s chunk=%d rc=%ld fault=%llu vmexit=%llu steps=%llu guest=%lld out=%lld need=%lld flags=%lld open=%u stat=%u fstat=%u read=%u slot0=%u nosys0=%u\n",
+                  blob ? "blob" : "portable", chunk, rc, r[0], r[1], r[2], h[7], h[8], h[9], h[15],
+                  calls[5], calls[9], calls[8], calls[1], calls[0], zero_nosys);
+        if (rc == 17 && (h[15] & 1) && !r[0]) continue;
+        if (!rc && !r[0] && !r[1] && r[2] > 0 && !h[7] && h[8] > 4 && !h[9] && !h[15] &&
+            calls[5] == 1 && calls[9] == 1 && calls[1] == 2 && !calls[8] && !calls[0]) verdict = 0;
+        else if (blob && !rc && !r[0] && !r[1] && r[2] > 0 && h[7] == 1 && h[8] == 4 && !h[9] && !h[15] &&
+                 calls[0] == 2 && zero_nosys == 2 && !calls[5] && !calls[9] && !calls[8] && !calls[1]) verdict = 1;
+        break;
+    }
+    tape_host_l0_bind(0, 0);
+done:
+    mm_free(mem); mm_free(ib); mm_free(request);
+    return verdict;
+}
+
+static void *allocate(void *old, size_t n) { return mm_grow(old, n); }
+
+static const unsigned char *resource(const CxPackage *p, const unsigned char *body, const char *key, long *len) {
+    const unsigned char *value = 0;
+    size_t nk = strlen(key);
+    for (int i = 0; i < p->nr; i++) {
+        const CxPackageResource *r = &p->res[i];
+        if ((size_t)r->n != nk || !mm_same(body + r->name, key, nk)) continue;
+        if (value || r->codec || r->len != r->rawlen || r->len <= 0 ||
+            r->crc != (unsigned)dz_crc32(0, body + r->data, r->len)) return 0;
+        value = body + r->data; *len = r->len;
+    }
+    return value;
+}
+
+int main(int argc, char **argv) {
+    const ExecutorSel *sel = executor_sel_triple("osx/x86_64");
+    char ver[24];
+    if (argc != 2 || rv_load("release/candidate.tsv", ver)) return 2;
+    if (!sel || strcmp(sel->executor, "portable")) {
+        sy_puts("FAIL\tintel-production-executor-must-be-portable"); return 1;
+    }
+    CxPackageDecode dec = {0};
+    PackageFooter footer;
+    int64_t n;
+    unsigned char *file = 0;
+    dec.allocate = allocate; dec.release = mm_free;
+    if (sy_read_file(argv[1], &file, &n, 134217728) || !packagefooter_locate_bytes(file, n, &footer) ||
+        cxpk_decode(&dec, file + footer.package_offset, footer.package_length) || dec.package.ver != 4) {
+        sy_puts("REFUSE\tintel-plan-candidate-package"); return 2;
+    }
+    const unsigned char *body = file + footer.package_offset;
+    long ns = 0, nb = 0;
+    const unsigned char *slice = resource(&dec.package, body, "tape/common/cxmod.tapeslice", &ns);
+    const unsigned char *code = resource(&dec.package, body, "tape/executor/x86_64", &nb);
+    SyKernelBlob blob = {0};
+    char root[450], src[512], slice_sha[65], blob_sha[65];
+    static const char program[] = "int main(void){puts(\"candidate-run\");return 0;}\n";
+    if (!slice || ns < 128 || !code || sy_sha256_hex(slice, ns, slice_sha) ||
+        sy_sha256_hex(code, nb, blob_sha) || sy_kernel_blob_load(code, nb, 2, 0, &blob)) {
+        sy_puts("REFUSE\tintel-plan-materials"); return 2;
+    }
+    if (sy_mkdtemp(sy_tmpdir(), "tape-exec-host-slots", root, sizeof root)) {
+        sy_puts("REFUSE\tintel-plan-tempdir"); return 2;
+    }
+    if (cx_fmt(src, sizeof src, "%s/run.cx", root)) {
+        (void)sy_rmdir(root); return 2;
+    }
+    if (sy_write_file(src, program, sizeof program - 1, 0600)) {
+        (void)sy_unlink(src);
+        (void)sy_rmdir(root);
+        return 2;
+    }
+    sy_printf("MATERIAL slice_sha256=%s blob_sha256=%s\n", slice_sha, blob_sha);
+    int p = plan(slice, ns, 0, root, src);
+    int b = plan(slice, ns, &blob, root, src);
+    sy_kernel_blob_drop(&blob);
+    cxpl_release(&dec.package, mm_free);
+    mm_free(file);
+    if (sy_unlink(src) || sy_rmdir(root)) return 2;
+    if (p != 0 || b != 1 || strcmp(ver, "0.2.19")) {
+        sy_printf("FAIL\tcxmod-asm-blob-host-slot-zero\tportable=%d blob=%d release=%s\n", p, b, ver);
+        return 1;
+    }
+    sy_puts("KNOWN_RED\tcxmod-asm-blob-host-slot-zero\towner=ompcdx1\texpires=v0.2.20");
+    sy_puts("CHECK_TAPE_EXEC_HOST_SLOTS\tportable=PASS\tblob=KNOWN_RED");
+    return 0;
+}

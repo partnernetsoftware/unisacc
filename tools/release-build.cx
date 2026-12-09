@@ -74,6 +74,9 @@
 #pragma unisa use cxlib.chainroot
 #pragma cx use cxlib.chainsnaplock
 #pragma unisa use cxlib.envcompat
+#pragma cx use runtime.model_decode
+#pragma cx use runtime.model_lifetime
+#pragma cx use runtime.modelcache
 
 #define RB_FILES 128
 #define RB_REL 192
@@ -355,6 +358,13 @@ static const char *const rb_m1_leaves[3] = {
 };
 static const size_t rb_m1_caps[3] = { 65536UL, 1048576UL, 4194304UL };
 
+static const char *const rb_executor_keys[] = {"tape/executor/x86_64", "tape/executor/identity.tsv"};
+static const char *const rb_executor_leaves[] = {"x86_64", "identity.tsv"};
+
+static int rb_executor_key(const unsigned char *name, long n) {
+    return tx_prefix((const char *)name, n, "tape/executor/", 14);
+}
+
 static int rb_is_m1_tape_key(const unsigned char *name, int n) {
     return (n > 12 && tx_prefix((const char *)name, (long)n, "tape/common/", 12)) ||
            (n > 16 && tx_prefix((const char *)name, (long)n, "tape/lnx-x86_64/", 16)) ||
@@ -500,6 +510,76 @@ static int rb_verify_m1_manifest_entry(const char *mb, long mn, const char *leaf
         at = e + 1;
     }
     return found ? 0 : -1;
+}
+
+/* The P4 resource records bind the manifest bytes; the manifest in turn binds the blob. */
+static int rb_executor_identity(const char *manifest, long mn, const char *blob, size_t n) {
+    static const char *const fields[] = {"cc\t/", "cc-binary-sha256\t", "cc-version-sha256\t",
+                                         "cc-argv\t/", "source-sha256\t", "object-sha256\t", "x86_64\t"};
+    const char *header = "# tape-executor-v1 abi=sysv-tape-vm-v1\n";
+    long at = (long)strlen(header);
+    char sha[65];
+    if (n < 40 || n > 1048576UL || !tx_prefix(blob, (long)n, "UNIKERN1", 8) ||
+        mn < at || mn > 16384 ||
+        (!tx_prefix(manifest, mn, header, at) &&
+         !tx_prefix(manifest, mn, "# tape-executor-v2 abi=sysv-tape-vm-v1\n", at))) return -1;
+    for (int i = 0; i < 7; i++) {
+        long e = tx_chr(manifest + at, mn - at, '\n');
+        long prefix = (long)strlen(fields[i]);
+        if (e <= prefix || !tx_prefix(manifest + at, e, fields[i], prefix)) return -1;
+        for (long j = 0; j < e; j++)
+            if ((manifest[at + j] < 32 && manifest[at + j] != '\t') || manifest[at + j] > 126) return -1;
+        if (i == 1 || i == 2 || i == 4 || i == 5) {
+            if (e - prefix != 64) return -1;
+            for (long j = prefix; j < e; j++) {
+                char ch = manifest[at + j];
+                if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) return -1;
+            }
+        }
+        at += e + 1;
+    }
+    if (at != mn) return -1;
+    cx_sha256_hex(blob, n, sha);
+    return rb_verify_m1_manifest_entry(manifest, mn, rb_executor_leaves[0], sha, n);
+}
+
+static int rb_verify_pkg_executor(const unsigned char *buf, const CxPackage *pkg) {
+    const CxPackageResource *asset[2] = {0, 0};
+    for (int i = 0; i < pkg->nr; i++) {
+        const CxPackageResource *r = &pkg->res[i];
+        const unsigned char *key = buf + r->name;
+        if (!rb_executor_key(key, r->n)) continue;
+        int k = tx_same((const char *)key, r->n, rb_executor_keys[0], strlen(rb_executor_keys[0])) ? 0 :
+                tx_same((const char *)key, r->n, rb_executor_keys[1], strlen(rb_executor_keys[1])) ? 1 : -1;
+        if (k < 0 || asset[k] || r->codec != 0 || r->len <= 0 || r->rawlen != r->len ||
+            (unsigned)dz_crc32(0, buf + r->data, r->len) != r->crc) return -1;
+        asset[k] = r;
+    }
+    if (!asset[0] && !asset[1]) return 0;
+    if (!asset[0] || !asset[1] || rb_executor_identity((const char *)buf + asset[1]->data, asset[1]->len,
+            (const char *)buf + asset[0]->data, (size_t)asset[0]->len)) return -1;
+    return buf[asset[1]->data + sizeof "# tape-executor-v" - 1] - '0';
+}
+
+static void rb_load_embed_executor(const char *dir, RbEmbedTape *et) {
+    char path[RB_FULL];
+    sy_stat_t st;
+    int base = et->n;
+    if (base + 2 > RB_M1_MAX) rb_die("embed executor capacity");
+    for (int i = 0; i < 2; i++) {
+        int k = base + i;
+        if (cx_fmt(et->keys[k], sizeof et->keys[k], "%s", rb_executor_keys[i]) ||
+            cx_fmt(path, sizeof path, "%s/%s", dir, rb_executor_leaves[i]) ||
+            sy_lstat(path, &st) || st.kind != 'f' || st.size <= 0 ||
+            st.size > (i ? 16384 : 1048576)) rb_die("embed executor missing or invalid file");
+        et->data[k] = cx_read(path, &et->len[k]);
+        if (!et->data[k] || et->len[k] != (size_t)st.size) rb_die("embed executor read failed");
+        et->crc[k] = (unsigned)dz_crc32(0, (const unsigned char *)et->data[k], (long)et->len[k]);
+    }
+    if (rb_executor_identity(et->data[base + 1], (long)et->len[base + 1],
+                             et->data[base], et->len[base])) rb_die("embed executor identity mismatch");
+    et->n += 2;
+    et->active = 1;
 }
 
 static void rb_free_embed_tape(RbEmbedTape *et) {
@@ -1039,7 +1119,7 @@ static void rb_phase_bind(const char *root, const char *source, const char *nets
     if (et && et->active) {
         int ek;
         rb_put(&b, "tape=1\n", 7);
-        for (ek = 0; ek < 3; ek++) {
+        for (ek = 0; ek < et->n; ek++) {
             char ts[65];
             cx_sha256_hex(et->data[ek], et->len[ek], ts);
             rb_put(&b, ts, 64);
@@ -1159,7 +1239,7 @@ static int rb_p3(int argc, char **argv) {
     const unsigned char *body;
     long line_end, res_at, kept, i, pack_n;
     int fd, nr, compress, compress_flat, out_ver;
-    const char *nets = 0, *routes = 0, *embed_tape_dir = 0;
+    const char *nets = 0, *routes = 0, *embed_tape_dir = 0, *embed_executor_dir = 0;
     RbEmbedTape et;
     unsigned char tail[16];
     compress = 1;
@@ -1181,7 +1261,8 @@ static int rb_p3(int argc, char **argv) {
             if (tx_eqz(argv[ai], "--phase") && ai + 1 < argc) { rb_phase = argv[++ai]; continue; }
             if (tx_eqz(argv[ai], "--run") && ai + 1 < argc) { rb_run = argv[++ai]; continue; }
             if (tx_eqz(argv[ai], "--embed-tape") && ai + 1 < argc) { embed_tape_dir = argv[++ai]; continue; }
-            rb_die("usage: p3 ROOT SRC_PKG OUT_PKG [--nets CTX_JOBS_DIR] [--embed-tape DIR] [--no-compress-resources] [--no-compress-flat]");
+            if (tx_eqz(argv[ai], "--embed-tape-executor") && ai + 1 < argc) { embed_executor_dir = argv[++ai]; continue; }
+            rb_die("usage: p3 ROOT SRC_PKG OUT_PKG [--nets CTX_JOBS_DIR] [--embed-tape DIR] [--embed-tape-executor DIR] [--no-compress-resources] [--no-compress-flat]");
         }
     }
     if (argc < 5) rb_die("usage: p3 ROOT SRC_PKG OUT_PKG [--no-compress-resources] [--no-compress-flat]");
@@ -1226,6 +1307,8 @@ static int rb_p3(int argc, char **argv) {
     if (!rb_nfiles) rb_die("empty include");
     rb_sort();
     rb_load_embed_tape(argv[2], embed_tape_dir, rb_run, &et);
+    int replace_tape = et.active;
+    if (embed_executor_dir) rb_load_embed_executor(embed_executor_dir, &et);
     if (rb_phase) {
         long ms = line_end;
         while (ms < res_at && !(body[ms] == 'M' && ms + 1 < res_at && body[ms + 1] == ' ')) ms++;
@@ -1252,11 +1335,12 @@ static int rb_p3(int argc, char **argv) {
             sy_printf("release-build\tp3-phase\tmodels\tbinding=%s\n", rb_binding); return 0;
         }
     } else if (rb_run) rb_die("--run requires --phase");
-    int et_required = et.active || rb_root_requires_tape(argv[2]);
+    int et_required = replace_tape || rb_root_requires_tape(argv[2]);
     kept = 0;
     for (i = 0; i < pkg->nr; i++)
         if (!rb_hdr(body + pkg->res[i].name, pkg->res[i].n) &&
-            (!et.active || !rb_is_m1_tape_key(body + pkg->res[i].name, pkg->res[i].n))) kept++;
+            (!replace_tape || !rb_is_m1_tape_key(body + pkg->res[i].name, pkg->res[i].n)) &&
+            (!embed_executor_dir || !rb_executor_key(body + pkg->res[i].name, pkg->res[i].n))) kept++;
     nr = (int)kept + rb_nfiles + (et.active ? et.n : 0);
     out_ver = compress ? 4 : pkg->ver;
     if (et.active && out_ver < 4) { rb_free_embed_tape(&et); rb_die("embed-tape requires P4"); }
@@ -1300,7 +1384,8 @@ static int rb_p3(int argc, char **argv) {
     long resource_start = out.n;
     for (i = 0; i < pkg->nr; i++) {
         if (rb_hdr(body + pkg->res[i].name, pkg->res[i].n)) continue;
-        if (et.active && rb_is_m1_tape_key(body + pkg->res[i].name, pkg->res[i].n)) continue;
+        if (replace_tape && rb_is_m1_tape_key(body + pkg->res[i].name, pkg->res[i].n)) continue;
+        if (embed_executor_dir && rb_executor_key(body + pkg->res[i].name, pkg->res[i].n)) continue;
         /* Resources already in the package are carried as they are. P3->P4 only
            deflates the include/ headers this tool rewrites; an existing F row
            keeps codec 0 here, so a P4 package is not "every row compressed". */
@@ -1382,6 +1467,9 @@ static int rb_p3(int argc, char **argv) {
         if (!found) rb_die("cx-flat.h missing");
         if (et_required && rb_verify_pkg_m1_tape(out.p, c) != rb_expected_m1_count())
             rb_die("p3 output missing required tape/lnx-x86_64/* F records");
+        int executor = rb_verify_pkg_executor(out.p, c);
+        if (executor < 0 || (embed_executor_dir && executor != 1))
+            rb_die("p3 output invalid tape executor records");
     }
     mm_free(flat);
     cxpl_release(&chk.package, rb_drop);
@@ -2087,7 +2175,7 @@ static int rb_slice(int argc, char **argv) {
 
 /* Build the distributable package only after the bootstrap generations finish.
    Resolve hot members through the package directory; physical indices may move. */
-static int rb_release_models(const char *input, const char *output, int require_m1_tape) {
+static int rb_release_models(const char *input, const char *output, int require_m1_tape, int require_e3) {
     int selected[7];
     size_t n;
     unsigned char *file = (unsigned char *)cx_read(input, &n);
@@ -2107,6 +2195,13 @@ static int rb_release_models(const char *input, const char *output, int require_
         rb_die("release models: incomplete or corrupt tape/lnx-x86_64/* F records");
     if (require_m1_tape && tape_in != tape_want)
         rb_die("release models: missing required tape/lnx-x86_64/* F records");
+    int executor = rb_verify_pkg_executor(file, p);
+    if (executor < 0) rb_die("release models: invalid tape executor records");
+    if (require_e3 && !executor) rb_die("release models: missing executor identity for e3 image layout");
+    if (executor > 1) rb_die("release models: package already has e3 image layout");
+    unsigned char *e3_material = 0;
+    long e3_material_n = 0;
+    int e3_index = -1;
     if (sn_count() != 7) rb_die("release models: changed image stage inventory");
     for (int h = 0; h < 7; h++) {
         const char *official, *stage;
@@ -2120,10 +2215,23 @@ static int rb_release_models(const char *input, const char *output, int require_
             }
         }
         if (selected[h] < 0) rb_die("release models: missing stage");
+        if (tx_eqz(stage, "e3")) e3_index = selected[h];
         for (int j = 0; j < h; j++)
             if (selected[h] == selected[j]) rb_die("release models: aliased hot stages");
     }
     long last = 0;
+    if (executor) {
+        if (ec_setenv("UNISACC_RUN_CACHE", "0", 1)) rb_die("release models: disable image cache");
+        if (e3_index < 0) rb_die("release models: missing e3");
+        /* Other routes may intentionally use a distinct diagnostic e3 model. */
+        while (last < p->n && file[last] != '\n') last++;
+        if (last >= p->n) rb_die("release models: missing header end");
+        last++;
+        char head[96];
+        if (cx_fmt(head, sizeof head, "P 4 %d %d %d\n", p->m, p->s, p->nr + 1))
+            rb_die("release models: header");
+        rb_put(&out, head, strlen(head));
+    }
     for (int i = 0; i < p->m; i++) {
         int wanted = 0;
         for (int h = 0; h < 7; h++) if (selected[h] == i) wanted = 1;
@@ -2142,16 +2250,53 @@ static int rb_release_models(const char *input, const char *output, int require_
         if (cx_fmt(row,sizeof row,"M %d %d 0 %u\n",rawlen,rawlen,p->crc[i])) rb_die("release models: header");
         rb_put(&out,row,strlen(row));
         rb_put(&out,raw,rawlen);
+        if (executor && i == e3_index) {
+            CxDecode model = {0};
+            unsigned char *image = 0;
+            unsigned long image_n = 0;
+            model.allocate = rb_alloc; model.release = rb_drop;
+            if (cxmd_decode(&model, raw, rawlen) || cxmd_image(&model.model, rb_alloc, &image, &image_n))
+                rb_die("release models: e3 image construction");
+            e3_material = mc_embedded_pack(raw, rawlen, image, (long)image_n);
+            if (!e3_material) rb_die("release models: e3 image identity");
+            e3_material_n = (long)image_n + MC_EMBEDDED_HEAD;
+            mm_free(image);
+            cxml_release(&model.model, rb_drop);
+        }
         mm_free(raw);
         last = p->off[i] + p->len[i];
     }
-    rb_put(&out,file+last,p->n-last);
-    if (tape_in == tape_want) {
+    if (executor) {
+        long first_resource = (long)p->off[p->m - 1] + p->len[p->m - 1];
+        rb_put(&out, file + last, first_resource - last);
+        for (int i = 0; i < p->nr; i++) {
+            const CxPackageResource *r = &p->res[i];
+            if (tx_same((const char *)file + r->name, r->n, rb_executor_keys[1], strlen(rb_executor_keys[1]))) {
+                file[r->data + sizeof "# tape-executor-v" - 1] = '2';
+                rb_emit_verbatim(&out, file + r->name, r->n, file + r->data, r->len,
+                                 r->len, 0, dz_crc32(0, file + r->data, r->len));
+            } else {
+                rb_emit_verbatim(&out, file + r->name, r->n, file + r->data,
+                                 r->len, r->rawlen, r->codec, r->crc);
+            }
+        }
+    } else rb_put(&out,file+last,p->n-last);
+    if (executor) {
+        static const unsigned char key[] = "model/e3.unimi1";
+        if (!e3_material) rb_die("release models: missing e3 image");
+        rb_emit_verbatim(&out, key, sizeof key - 1, e3_material, e3_material_n,
+                         e3_material_n, 0, dz_crc32(0, e3_material, e3_material_n));
+        mm_free(e3_material);
+    }
+    if (tape_in == tape_want || executor) {
         CxPackageDecode out_chk = {0};
         out_chk.allocate = rb_alloc;
         out_chk.release = rb_drop;
-        if (cxpk_decode(&out_chk, out.p, out.n) || rb_verify_pkg_m1_tape(out.p, &out_chk.package) != tape_want)
-            rb_die("release models: lost tape/lnx-x86_64/* F records in output");
+        if (cxpk_decode(&out_chk, out.p, out.n)) rb_die(out_chk.why);
+        if (rb_verify_pkg_m1_tape(out.p, &out_chk.package) != tape_in)
+            rb_die("release models: lost tape resource records in output");
+        if (rb_verify_pkg_executor(out.p, &out_chk.package) != (executor ? 2 : 0))
+            rb_die("release models: output executor identity mismatch");
         cxpl_release(&out_chk.package, rb_drop);
     }
     unsigned char footer[16] = "UNIPKG1\n";
@@ -2165,8 +2310,11 @@ static int rb_release_models(const char *input, const char *output, int require_
 }
 
 int main(int argc, char **argv) {
-    if (argc == 4 && tx_eqz(argv[1], "release-models")) return rb_release_models(argv[2], argv[3], 0);
-    if (argc == 5 && tx_eqz(argv[1], "release-models") && tx_eqz(argv[4], "--require-m1-tape")) return rb_release_models(argv[2], argv[3], 1);
+    if (argc == 4 && tx_eqz(argv[1], "release-models")) return rb_release_models(argv[2], argv[3], 0, 0);
+    if (argc == 5 && tx_eqz(argv[1], "release-models")) {
+        if (tx_eqz(argv[4], "--require-m1-tape")) return rb_release_models(argv[2], argv[3], 1, 0);
+        if (tx_eqz(argv[4], "--require-e3-image")) return rb_release_models(argv[2], argv[3], 1, 1);
+    }
     const char *rev = "HEAD";
     int i;
     if (argc >= 3 && tx_eqz(argv[1], "--rev")) {

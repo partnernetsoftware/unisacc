@@ -1,6 +1,6 @@
-/* tools/status.cx -- one-command status summary (git, chain, derive, batches, residue) as TSV rows.
+/* tools/status.cx -- one-command status summary (git, chain, derive, batches, residue, slice migration).
  *
- *   cx tools/status.cx -- [--tsv OUT] [--fast] [--section git,chain,derive,batches,residue,root]
+ *   cx tools/status.cx -- [--tsv OUT] [--fast] [--section git,chain,derive,batches,residue,root,slice-nn]
  *        [--root DIR] [--tmp DIR] [--no-fetch] [--git-bin PATH] [--git-secs N] [--pg-pat STR]
  *
  * Rows: section<TAB>key<TAB>value<TAB>age_s<TAB>source.  Last line: STATUS ok=N warn=N stale=N
@@ -21,6 +21,7 @@ static int n_ok, n_warn, n_stale;
 static FILE *tsv;
 static const char *g_root = ".", *g_tmp, *g_git = "git", *g_pg = "candidate-chain.cx --rev", *g_secs_s;
 static int g_git_secs = 8, g_fetch = 1;
+static char g_launcher[4096];
 
 static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
 static int starts(const char *s, const char *p) { while (*p) { if (*s != *p) return 0; s++; p++; } return 1; }
@@ -60,6 +61,21 @@ static int runcap(char **argv, const char *cwd, int secs, char **out, long *outn
     if (*out) { long i; for (i = 0; i < (long)r.outn; i++) (*out)[i] = r.out[i]; (*out)[r.outn] = 0; *outn = (long)r.outn; }
     np_free(&r);
     return ok && *out ? 0 : -1;
+}
+
+static void sec_slice_nn(void) {
+    char *av[] = {"sh", g_launcher, "tools/slice-migration-gen.cx", "--", "--summary", 0};
+    char *out = 0;
+    long n = 0;
+    if (!runcap(av, g_root, 10, &out, &n) && starts(out, "SLICE_NN ") && line_count(out, n) == 1) {
+        fputs(out, stdout);
+        if (tsv) fprintf(tsv, "slice-nn\tprogress\t%.*s\t-\ttools/slice-migration-gen.cx\n",
+                         (int)(n - (out[n - 1] == '\n')), out);
+        n_ok++;
+    } else {
+        unmeasured("slice-nn", "progress", "generator unavailable", "tools/slice-migration-gen.cx");
+    }
+    mm_free(out);
 }
 
 /* 真实 git 路径:git rev-parse --git-path REL(普通检出与工作树都对);git 失败时退回 ROOT/.git/REL 并照常 stat 报告 */
@@ -384,7 +400,7 @@ static void sec_checks(void) {
     for (k = 0; k < 3; k++) {
         char sc[100]; char *v[8];
         cx_fmt(sc, sizeof sc, "tools/%s.cx", nm[k]);
-        v[0] = "./tools/bound"; v[1] = "20"; v[2] = "sh"; v[3] = "./unisacc.com"; v[4] = sc; v[5] = "--"; v[6] = "--check"; v[7] = 0;
+        v[0] = "./tools/bound"; v[1] = "20"; v[2] = "sh"; v[3] = g_launcher; v[4] = sc; v[5] = "--"; v[6] = "--check"; v[7] = 0;
         pid[k] = sy_spawn_pipe(v, g_root, 0, &fd[k], 0);
     }
     for (k = 0; k < 3; k++) {
@@ -399,6 +415,26 @@ static void sec_checks(void) {
         else if (code == -1 || code == 124 || code == 137 || code == 143) unmeasured("checks", key, "timed out or killed (bound 20 s)", nm[k]);
         else { cx_fmt(val, sizeof val, "FAIL rc=%d", code); emit("checks", key, val, -1, nm[k], 1); }
     }
+}
+
+static void sec_hygiene(void) {
+    char *v[] = {"./tools/bound", "20", "sh", g_launcher, "tools/check-lane.cx", "--", 0};
+    np_result r = {0}; char why[160] = {0}, *s = 0;
+    int tr = np_run(v, g_root, 0, 22, &r, why, sizeof why);
+    if (!tr && !r.residue && r.rc <= 1 && r.out)
+        for (long at = 0; at < (long)r.outn; at++)
+            if ((!at || r.out[at - 1] == '\n') && tx_prefix(r.out + at, r.outn - at, "HYGIENE ", 8)) s = r.out + at;
+    if (!s) {
+        printf("HYGIENE repos=0 red=0 yellow=0 unowned=0 stale_branch=0 gc=0 state=UNMEASURED\n");
+        n_warn++;
+    } else {
+        char *end = strchr(s, '\n');
+        if (end) *end = 0;
+        printf("%s\n", s);
+        if (tsv) fprintf(tsv, "%s\n", s);
+        if (r.rc || !strstr(s, " yellow=0 ")) n_warn++; else n_ok++;
+    }
+    np_free(&r);
 }
 
 static int want(const char *list, const char *name) {
@@ -425,8 +461,11 @@ int main(int argc, char **argv) {
         else if (i + 1 < argc && streq(argv[i], "--git-bin")) g_git = argv[++i];
         else if (i + 1 < argc && streq(argv[i], "--git-secs")) { g_secs_s = argv[++i]; g_git_secs = 0; { const char *q = g_secs_s; while (*q >= '0' && *q <= '9') g_git_secs = g_git_secs * 10 + (*q++ - '0'); } }
         else if (i + 1 < argc && streq(argv[i], "--pg-pat")) g_pg = argv[++i];
-        else { fprintf(stderr, "usage: tools/status.cx [--tsv OUT] [--fast] [--section git,chain,derive,batches,residue]\n"); return 2; }
+        else { fprintf(stderr, "usage: tools/status.cx [--tsv OUT] [--fast] [--section git,chain,derive,batches,residue,hygiene]\n"); return 2; }
     }
+    char abs_root[4096];
+    if (sy_realpath(g_root, abs_root, sizeof abs_root) < 0 ||
+        cx_fmt(g_launcher, sizeof g_launcher, "%s/unisacc.com", abs_root)) return 2;
     if (tsvp) { tsv = fopen(tsvp, "w"); if (!tsv) { fprintf(stderr, "status: cannot write %s\n", tsvp); return 2; } }
     if (want(sec, "git")) sec_git();
     if (want(sec, "chain")) sec_chain();
@@ -434,6 +473,8 @@ int main(int argc, char **argv) {
     if (want(sec, "batches")) sec_batches();
     if (want(sec, "residue")) sec_residue();
     if (want(sec, "root")) sec_root();
+    if (want(sec, "slice-nn")) sec_slice_nn();
+    if ((!fast && !sec) || (sec && want(sec, "hygiene"))) sec_hygiene();
     if (!fast && !sec) sec_checks();
     printf("STATUS ok=%d warn=%d stale=%d\n", n_ok, n_warn, n_stale);
     if (tsv) { fprintf(tsv, "STATUS ok=%d warn=%d stale=%d\n", n_ok, n_warn, n_stale); fclose(tsv); }

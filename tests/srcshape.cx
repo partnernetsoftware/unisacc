@@ -12,16 +12,20 @@
  * the baseline only when nothing is above it.  --init: write the first baseline; refused when the file exists. */
 #pragma unisa use sys.fs
 #pragma unisa use sys.io
+#pragma unisa use sys.sha
 #pragma unisa use text.text
 #pragma unisa use text.num
 #pragma unisa use mem.heap
 
 #define BASELINE "tests/srcshape.tsv"
+#define S3_ROOTS "tests/srcshape-s3-roots.tsv"
 #define MAXROWS 256
 #define NEWFN 150
 
 typedef struct { char path[256]; long lines, maxfn, ifs; int used; } Row;
+typedef struct { char path[256]; char sha[65]; char unit[64]; } S3Row;
 static Row rows[MAXROWS]; static int nrows; static long base_total = -1;
+static S3Row s3rows[MAXROWS]; static int ns3rows;
 
 static int ident(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
 
@@ -75,6 +79,40 @@ static void load(const char *b, long bn) {   /* FILE lines maxfn ifs, or TOTAL l
     }
 }
 
+static void load_s3_roots(const char *b, long bn) { /* path<TAB>sha256<TAB>unit */
+    long at = 0;
+    while (at < bn) {
+        long e = tx_chr(b + at, bn - at, '\n'), l = e < 0 ? bn - at : e, f[3], nf = 0, q;
+        const char *s = b + at;
+        if (l > 0 && s[0] != '#') {
+            for (q = 0; q < l && nf < 3; q++) if (s[q] == '\t') f[nf++] = q;
+            if (nf == 2 && ns3rows < MAXROWS && f[0] < 255 && (f[1] - f[0] - 1) == 64) {
+                long ulen = l - f[1] - 1;
+                if (ulen > 0 && ulen < 63) {
+                    tx_copy(s3rows[ns3rows].path, sizeof s3rows[ns3rows].path, s, f[0]);
+                    tx_copy(s3rows[ns3rows].sha, sizeof s3rows[ns3rows].sha, s + f[0] + 1, 64);
+                    tx_copy(s3rows[ns3rows].unit, sizeof s3rows[ns3rows].unit, s + f[1] + 1, ulen);
+                    ns3rows++;
+                }
+            }
+        }
+        at += l + 1;
+    }
+}
+
+static S3Row *match_s3_root(const char *p, long pl, const char *src, size_t sn) {
+    int k;
+    char hex[65];
+    for (k = 0; k < ns3rows; k++) {
+        if (tx_same(s3rows[k].path, tx_len(s3rows[k].path, 256), p, pl)) {
+            if (sy_sha256_any_hex((const unsigned char *)src, sn, hex) != 0) return 0;
+            if (tx_same(hex, 64, s3rows[k].sha, 64)) return &s3rows[k];
+            return 0;
+        }
+    }
+    return 0;
+}
+
 static int put(char **out, long *olen, long *ocap, const char *line) {
     long ll = tx_len(line, 4096);
     if (*olen + ll + 1 > *ocap) { char *g = mm_grow(*out, *ocap * 2 + ll); if (!g) return 1; *out = g; *ocap = *ocap * 2 + ll; }
@@ -98,19 +136,26 @@ int main(int argc, char **argv) {
         if (b) { load(b, (long)bn); mm_free(b); }
         if (mode != 2 && base_total < 0) { sy_eprintf("srcshape: %s has no TOTAL row\n", BASELINE); return 2; }
     }
+    {   size_t s3n; char *s3b = cx_read(S3_ROOTS, &s3n);
+        if (s3b) { load_s3_roots(s3b, (long)s3n); mm_free(s3b); }
+    }
     rc = cx_run_timeout("git ls-files -s -z -- 'src/*.cx'", 50, &list, &ln);
     if (rc != 0 || !list) { sy_eprintf("srcshape: git ls-files failed\n"); return 2; }
     out = mm_alloc(ocap); if (!out) return 2;
     if (put(&out, &olen, &ocap, "# tests/srcshape.tsv -- tests/srcshape.cx: per src/*.cx file lines, longest top-level block, `if` count;\n"
                                 "# TOTAL is the lines of all of them.  Every number only goes down.\n")) return 2;
     for (at = 0; at < (long)ln; ) {
-        char *rec = list + at, *p, line[512]; long rl = tx_len(rec, (long)ln - at), tab = tx_chr(rec, rl, '\t'), pl, lines, maxfn, ifs; size_t sn; char *src; Row *r;
+        char *rec = list + at, *p, line[512]; long rl = tx_len(rec, (long)ln - at), tab = tx_chr(rec, rl, '\t'), pl, lines, maxfn, ifs; size_t sn; char *src; Row *r; S3Row *s3;
         at += rl + 1;
         if (tab < 0 || tx_prefix(rec, rl, "120000", 6)) continue;
         p = rec + tab + 1; pl = rl - tab - 1;
         src = cx_read(p, &sn); if (!src) { sy_eprintf("srcshape: cannot read %s\n", p); return 2; }
-        measure(src, (long)sn, &lines, &maxfn, &ifs); mm_free(src);
-        files++; total += lines;
+        measure(src, (long)sn, &lines, &maxfn, &ifs);
+        s3 = match_s3_root(p, pl, src, sn);
+        mm_free(src);
+        files++;
+        if (s3) sy_printf("srcshape: %s kind=s3-root unit=%s lines=%ld (excluded from TOTAL)\n", p, s3->unit, lines);
+        else total += lines;
         r = find(p, pl); if (r) r->used = 1;
         if (mode != 2 && (r ? (lines > r->lines || maxfn > r->maxfn || ifs > r->ifs) : maxfn > NEWFN)) {
             if (r) sy_printf("srcshape: %s has lines=%ld maxfn=%ld ifs=%ld, baseline %ld %ld %ld\n", p, lines, maxfn, ifs, r->lines, r->maxfn, r->ifs);

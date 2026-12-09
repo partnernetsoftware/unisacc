@@ -1,158 +1,188 @@
 name: main-native-smoke
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'src/**'
-      - 'cx/**'
-      - 'include/**'
-      - 'exec/**'
-      - 'build/ext-package-pins.tsv'
-  schedule:
-    - cron: '0 3 * * *'
   workflow_dispatch:
+    inputs:
+      version:
+        description: Draft release tag (exact vX.Y.Z)
+        required: true
+        type: string
+      commit:
+        description: 40-char commit SHA that produced the draft candidate APE
+        required: true
+        type: string
+      ape_sha:
+        description: 64-char SHA256 of the draft unisacc.com
+        required: true
+        type: string
 
 concurrency:
-  group: main-native-smoke-${{ github.ref }}
+  group: main-native-smoke-${{ inputs.version }}-${{ inputs.commit }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  build-main-candidate:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Download stage0 seed (private draft track-b-stage0-r5b)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          . ./tools/repo-identity.sh
-          gh api -H "Accept: application/octet-stream" "repos/$REPO_SLUG/releases/assets/849411874" > ./unisacc.com
-          chmod +x ./unisacc.com
-          STAGE0_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')
-          echo "STAGE0_SHA=$STAGE0_SHA"
-          test "$STAGE0_SHA" = "3411f8278cfca3201da81b00e193490247d39496db447b3484f65863b3451c21"
-      - uses: ./.github/actions/std-materialize
-        with:
-          token: ${{ secrets.CX_PKGS_TOKEN }}
-          launcher: ./unisacc.com
-          require: true
-      - name: Build main win/x86_64 candidate executable
-        run: |
-          set -eu
-          rm -rf /tmp/main-win-cand
-          sh tools/bound 10 true
-          sh ./unisacc.com tools/entry-build.cx -- "$PWD" "$PWD/unisacc.com" /tmp/main-win-cand --target win/x86_64
-          cp /tmp/main-win-cand/candidate /tmp/main-win-cand/unisacc.exe
-          echo "MAIN_WIN_CAND_SHA=$(sha256sum /tmp/main-win-cand/unisacc.exe | awk '{print $1}')"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: main-win-candidate-${{ github.run_id }}
-          path: /tmp/main-win-cand/unisacc.exe
-          if-no-files-found: error
-
   native-smoke:
-    needs: build-main-candidate
     strategy:
       fail-fast: false
       matrix:
         include:
-          - cell: lnx-x86_64
-            os: ubuntu-latest
-            is_win: false
-          - cell: lnx-arm64
-            os: ubuntu-24.04-arm
-            is_win: false
-          - cell: osx-x86_64
-            os: macos-15-intel
-            is_win: false
-          - cell: osx-arm64
-            os: macos-15
-            is_win: false
-          - cell: win-x86_64
-            os: windows-2025
-            is_win: true
-          - cell: win-arm64
-            os: windows-11-arm
-            is_win: true
+          - { cell: lnx-x86_64, target: lnx/x86_64, os: ubuntu-latest, is_win: false }
+          - { cell: lnx-arm64, target: lnx/arm64, os: ubuntu-24.04-arm, is_win: false }
+          - { cell: osx-x86_64, target: osx/x86_64, os: macos-15-intel, is_win: false }
+          - { cell: osx-arm64, target: osx/arm64, os: macos-15, is_win: false }
+          - { cell: win-x86_64, target: win/x86_64, os: windows-2025, is_win: true }
+          - { cell: win-arm64, target: win/arm64, os: windows-11-arm, is_win: true }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 3
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        timeout-minutes: 1
         with:
-          fetch-depth: 0
+          ref: ${{ inputs.commit }}
           persist-credentials: false
-      - name: Download main win/x86_64 candidate artifact
-        if: matrix.is_win
-        uses: actions/download-artifact@v4
-        with:
-          name: main-win-candidate-${{ github.run_id }}
-          path: .
-      - name: Prepare launcher
+      - name: Verify workflow blob matches dispatch ref head
+        timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          WF_PATH: .github/workflows/main-native-smoke.yml
+        run: |
+          set -euo pipefail
+          BLOB_RUN=$(gh api "repos/$GITHUB_REPOSITORY/contents/$WF_PATH?ref=$GITHUB_SHA" --jq .sha)
+          BLOB_REF=$(gh api "repos/$GITHUB_REPOSITORY/contents/$WF_PATH?ref=$GITHUB_REF_NAME" --jq .sha)
+          echo "WF_BLOB_GITHUB_SHA=$BLOB_RUN (github_sha=$GITHUB_SHA)"
+          echo "WF_BLOB_REF_HEAD=$BLOB_REF (ref=$GITHUB_REF_NAME)"
+          test -n "$BLOB_RUN" && test "$BLOB_RUN" = "$BLOB_REF"
+      - name: Fetch and verify runner-local draft candidate APE
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+          APE_SHA: ${{ inputs.ape_sha }}
           IS_WIN: ${{ matrix.is_win }}
         run: |
-          set -eu
-          if [ "$IS_WIN" = "true" ]; then
-            cp ./unisacc.exe ./unisacc.com
-          else
-            . ./tools/repo-identity.sh
-            gh release download -R "$REPO_SLUG" -p unisacc.com -O ./unisacc.com
+          set -euo pipefail
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "FAIL: invalid version tag: $VERSION" >&2; exit 2; }
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "FAIL: invalid commit sha: $COMMIT" >&2; exit 2; }
+          [[ "$APE_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: invalid ape_sha: $APE_SHA" >&2; exit 2; }
+          test "$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/cand"
+          gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --pattern unisacc.com --dir "$RUNNER_TEMP/cand"
+          if [ "$IS_WIN" != "true" ]; then
+            chmod 700 "$RUNNER_TEMP/cand" "$RUNNER_TEMP/cand/unisacc.com"
           fi
-          chmod +x ./unisacc.com
-          echo "LAUNCHER_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
-      - uses: ./.github/actions/std-materialize
-        with:
-          token: ${{ secrets.CX_PKGS_TOKEN }}
-          launcher: ./unisacc.com
-          require: true
-      - name: Run bounded 3-probe smoke (strict output assertions)
+          GOT_SHA=$(sha256sum < "$RUNNER_TEMP/cand/unisacc.com" | cut -d' ' -f1)
+          echo "CAND_APE_SHA=$GOT_SHA"
+          test "$GOT_SHA" = "$APE_SHA"
+      - name: Run bounded 5-probe native smoke (strict rc, stdout, stderr)
+        timeout-minutes: 2
         shell: bash
         env:
           CELL: ${{ matrix.cell }}
+          TARGET: ${{ matrix.target }}
           IS_WIN: ${{ matrix.is_win }}
+          COMMIT: ${{ inputs.commit }}
+          UNISACC_TAPE_EXECUTOR_TRACE: "1"
         run: |
-          set -eu
-          WORK="./tmp-g4-smoke-$$"
+          set -euo pipefail
+          CAND="$RUNNER_TEMP/cand/unisacc.com"
+          WORK="$RUNNER_TEMP/smoke-$$"
           rm -rf "$WORK"
           mkdir -p "$WORK"
-          cat > "$WORK/hello.cx" <<'EOF'
+
+          run_cand() {
+            if [ "$IS_WIN" = "true" ]; then
+              "$CAND" "$@"
+            else
+              sh "$CAND" "$@"
+            fi
+          }
+
+          cat > "$WORK/hello.c" <<'EOF'
+          #include <stdio.h>
           int main(void) {
-              printf("G4_HELLO_OK\n");
+              printf("SMOKE_C_RUN_OK\n");
               return 0;
           }
           EOF
-          cat > "$WORK/ver.cx" <<'EOF'
+
+          cat > "$WORK/hello.cx" <<'EOF'
           int main(void) {
-              int x = 19 + 23;
-              printf("G4_ARITH_OK=%d\n", x);
-              return x == 42 ? 0 : 1;
+              printf("SMOKE_CX_RUN_OK\n");
+              return 0;
           }
           EOF
-          run_cx() {
-            if [ "$IS_WIN" = "true" ]; then
-              ./unisacc.com "$@"
-            else
-              sh ./unisacc.com "$@"
-            fi
+
+          cat > "$WORK/hello_out.cx" <<'EOF'
+          int main(void) {
+              printf("SMOKE_CX_OUT_OK\n");
+              return 0;
           }
-          OUT1=$(run_cx "$WORK/hello.cx" --)
+          EOF
+
+          cat > "$WORK/helper.cx" <<'EOF'
+          #pragma cx module helper
+          int h_val(void) { return 42; }
+          EOF
+
+          cat > "$WORK/mod_use.cx" <<'EOF'
+          #pragma cx use helper
+          int main(void) {
+              if (h_val() == 42) printf("SMOKE_MOD_USE_OK\n");
+              return 0;
+          }
+          EOF
+
+          cat > "$WORK/bad.cx" <<'EOF'
+          int main(void) {
+              return @@@;
+          }
+          EOF
+
+          # Probe 1: hello.c -run
+          OUT1=$(run_cand -run "$WORK/hello.c" --)
           printf '%s\n' "$OUT1"
-          printf '%s\n' "$OUT1" | grep -Fxq "G4_HELLO_OK" || { echo "FAIL: missing G4_HELLO_OK (silent rc 0 / image failed to load)"; exit 1; }
-          OUT2=$(run_cx "$WORK/ver.cx" --)
+          printf '%s\n' "$OUT1" | grep -Fxq "SMOKE_C_RUN_OK" || { echo "FAIL: hello.c -run missing SMOKE_C_RUN_OK" >&2; exit 1; }
+
+          # Probe 2: hello.cx -run
+          OUT2=$(run_cand "$WORK/hello.cx" --)
           printf '%s\n' "$OUT2"
-          printf '%s\n' "$OUT2" | grep -Fxq "G4_ARITH_OK=42" || { echo "FAIL: missing G4_ARITH_OK=42"; exit 1; }
-          echo "MAIN_NATIVE_SMOKE	cell=$CELL	commit=${GITHUB_SHA}	verdict=PASS"
+          printf '%s\n' "$OUT2" | grep -Fxq "SMOKE_CX_RUN_OK" || { echo "FAIL: hello.cx -run missing SMOKE_CX_RUN_OK" >&2; exit 1; }
+
+          # Probe 3: hello_out.cx -o + execute
+          BIN3="$WORK/hello_out"
+          if [ "$IS_WIN" = "true" ]; then BIN3="$WORK/hello_out.exe"; fi
+          run_cand -o "$BIN3" "$WORK/hello_out.cx"
+          OUT3=$("$BIN3")
+          printf '%s\n' "$OUT3"
+          printf '%s\n' "$OUT3" | grep -Fxq "SMOKE_CX_OUT_OK" || { echo "FAIL: hello_out.cx -o missing SMOKE_CX_OUT_OK" >&2; exit 1; }
+
+          # Probe 4: module .cx with #pragma cx use (planning path)
+          OUT4=$(run_cand "$WORK/mod_use.cx" --)
+          printf '%s\n' "$OUT4"
+          printf '%s\n' "$OUT4" | grep -Fxq "SMOKE_MOD_USE_OK" || { echo "FAIL: mod_use.cx missing SMOKE_MOD_USE_OK" >&2; exit 1; }
+
+          # Probe 5: refusal must exit nonzero with non-empty stderr
+          set +e
+          run_cand "$WORK/bad.cx" -- >"$WORK/bad.out" 2>"$WORK/bad.err"
+          RC5=$?
+          set -e
+          if [ "$RC5" -eq 0 ]; then
+            echo "FAIL: bad.cx unexpectedly exited 0" >&2
+            exit 1
+          fi
+          if [ ! -s "$WORK/bad.err" ]; then
+            echo "FAIL: bad.cx exited rc=$RC5 with empty stderr (silent refusal)" >&2
+            exit 1
+          fi
+
+          echo "MAIN_NATIVE_SMOKE	cell=$CELL	target=$TARGET	commit=$COMMIT	verdict=PASS"
           rm -rf "$WORK"

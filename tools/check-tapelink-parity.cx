@@ -85,6 +85,7 @@ typedef struct {
     unsigned long long argbuf_off;
     unsigned long long memlimit;
     unsigned long long ibm_cap;
+    unsigned long long steps;
     unsigned char *ma;
     unsigned char *snap;
     unsigned char *ia;
@@ -221,7 +222,8 @@ static void tlp_bind_blk(TlpEnv *e, long buf_len) {
     av[2] = 0ULL;
 }
 
-static int tlp_exec_both(TlpEnv *e, const unsigned char *init_mem, int expect_rc) {
+static int tlp_exec_status(TlpEnv *e, const unsigned char *init_mem,
+                           unsigned long long want, unsigned long long fault) {
     unsigned long long aa[12], ac[12], ra[5], rc[5];
     unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
     long long rca, rcc;
@@ -250,16 +252,96 @@ static int tlp_exec_both(TlpEnv *e, const unsigned char *init_mem, int expect_rc
     tlp_call_asm_bind(e->ma, e->memlimit);
     rcc = tape_run_cx(ac);
 
-    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
-        ra[1] != (unsigned long long)(long long)expect_rc ||
-        rc[1] != (unsigned long long)(long long)expect_rc ||
-        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+    unsigned long long status = fault ? 2ULL : 0ULL;
+    if (rca != rcc || rca != (long long)want || ra[0] != status || rc[0] != status ||
+        (!fault && (ra[1] != want || rc[1] != want)) ||
+        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != fault || rc[4] != fault ||
         !tlp_bytes_eq(e->ia, e->ic, e->ibm_cap) || !tlp_bytes_eq(e->snap, e->ma, e->memlimit)) {
-        sy_eprintf("TAPELINK_DIFF\texp=%d\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
-                   expect_rc, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+        sy_eprintf("TAPELINK_DIFF\texp=%llu/%llu\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   want, fault, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
         return 0;
     }
+    e->steps = ra[2];
     return 1;
+}
+
+static int tlp_exec_both(TlpEnv *e, const unsigned char *init_mem, int expect_rc) {
+    return tlp_exec_status(e, init_mem, (unsigned long long)(long long)expect_rc, 0ULL);
+}
+
+static int tlp_token_bounds(void) {
+    static const char tape[] =
+        "_start:\n"
+        "  imm r0, 1\n"
+        "  .argv r3, r0\n"
+        "  load64 r0, [r3+0]\n"
+        "  load64 r1, [r3+8]\n"
+        "  load64 r2, [r3+16]\n"
+        "  .sys %s, r0, r1, r2\n"
+        "  .sys exit, r0, r1, r2\n";
+    const char *path = "tools/tape/facts/vm-builtins.tsv";
+    char src[600], dst[600], body[512], name[40];
+    char *facts = 0, *log = 0;
+    unsigned char *slice = 0, *initial = 0;
+    size_t fn = 0, ln = 0;
+    int64_t nb = 0;
+    unsigned int slot, limit;
+    TlpEnv e = {0};
+    int ok = 0;
+    facts = cx_read(path, &fn);
+    if (!facts) goto done;
+    long line = tx_chr(facts, (long)fn, '\n');
+    if (line < 0 || sscanf(facts + line + 1, "%u %39s %u", &slot, name, &limit) != 3 ||
+        limit == 0U || limit > TLP_WORK_CAP ||
+        cx_fmt(src, sizeof src, "%s/token.tape", g_tlp_tmp_dir) ||
+        cx_fmt(dst, sizeof dst, "%s/token.tapeslice", g_tlp_tmp_dir) ||
+        cx_fmt(body, sizeof body, tape, name) || cx_write(src, body, (size_t)tlp_slen(body))) goto done;
+    char *argv[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--", src, "-o", dst, 0}; // lint:allow R1-product bind the packer to the checkout under test
+    if (cx_runv_timeout(argv, 15, &log, &ln) || sy_read_file(dst, &slice, &nb, 32768) ||
+        ts_validate_hostcall_slot(slice, nb, slot, 0, 0, 0) || !tlp_env_init(&e, slice, nb)) goto done;
+    initial = (unsigned char *)mm_zalloc((long)e.memlimit);
+    if (!initial) goto done;
+    const char hash_name[] = "Az_0.$";
+    unsigned int h = 0xffffffffU;
+    for (int i = 0; i < (int)sizeof hash_name - 1; i++) h = h * 33U + (unsigned int)hash_name[i];
+    struct {
+        const char *input;
+        unsigned long long n, mode, want, fault;
+        int pointer;
+    } cases[] = {
+        {"Az_0.$!", 7, 0xffffffffULL, (6ULL << 32) | h, 0, 0},
+        {" ,r12, 12.$Z, foo", 17, 2ULL << 32, 14ULL << 32, 0, 0},
+        {" ,r12, 12.$Z, foo", 17, 1ULL << 32, 2ULL << 32, 0, 0},
+        {" ,r12, \"x\"", 10, 2ULL << 32, 7ULL << 32, 0, 0},
+        {" ,123", 5, 2ULL << 32, 2ULL << 32, 0, 0},
+        {"", 0, 17, 17, 0, 1},
+        {"", limit + 1ULL, 0, 2, 2, 0},
+        {"", 1, 0, 2, 2, 1},
+        {"", 0, 0, 2, 2, -1},
+        {"", 0, 3ULL << 32, 2, 6, 0}
+    };
+    ok = 1;
+    for (int i = 0; i < (int)(sizeof cases / sizeof cases[0]); i++) {
+        unsigned long long *av = (unsigned long long *)(initial + e.argv_at);
+        unsigned long long *blk = (unsigned long long *)(initial + e.argbuf_off);
+        av[1] = (unsigned long long)(e.ma + e.argbuf_off);
+        blk[0] = cases[i].pointer == 1 ? (unsigned long long)(e.ma + e.memlimit) :
+                 cases[i].pointer == -1 ? (unsigned long long)e.ma - 1ULL :
+                 (unsigned long long)(e.ma + e.work_off);
+        blk[1] = cases[i].n;
+        blk[2] = cases[i].mode;
+        long sz = tlp_slen(cases[i].input);
+        if (sz && mm_copy(initial + e.work_off, TLP_WORK_CAP, cases[i].input, sz)) { ok = 0; break; }
+        if (!tlp_exec_status(&e, initial, cases[i].want, cases[i].fault)) { ok = 0; break; }
+    }
+done:
+    if (log && !ok) sy_eprintf("%s", log);
+    if (facts) mm_free(facts);
+    if (log) mm_free(log);
+    if (initial) mm_free(initial);
+    tlp_env_free(&e);
+    if (slice) mm_free(slice);
+    return ok;
 }
 
 static int tlp_run_op2(TlpEnv *e, unsigned char *init_mem,
@@ -322,6 +404,43 @@ static int tlp_run_op(TlpEnv *e, unsigned char *init_mem,
 static void tlp_wr_le(unsigned char *p, int w, unsigned long long v) {
     int i;
     for (i = 0; i < w; i++) { p[i] = (unsigned char)(v & 255ULL); v >>= 8; }
+}
+
+static int tlp_state_block_copy(TlpEnv *e, unsigned char *init_mem) {
+    enum { SLACK = 3072, GAP = (SLACK / 36) * 12, POOL_MAX = 30617 };
+    static const struct { long len, slack, entries; } cases[] = {
+        {0, SLACK, 0}, {1, SLACK, 0}, {GAP - 1, SLACK, 0},
+        {GAP, SLACK, 0}, {GAP + 1, SLACK, 0}, {POOL_MAX, SLACK, 0},
+        /* Only 480 bytes of slack: the 64-entry reservation cannot fit. */
+        {721, 480, 1}
+    };
+    unsigned char expected_header[TLP_ST_HDR_SIZE + 12] = {0};
+    unsigned char *state = (unsigned char *)mm_zalloc(sizeof expected_header + POOL_MAX + SLACK);
+    if (!state) return 0;
+    int ok = 1;
+    for (int i = 0; i < (int)(sizeof cases / sizeof cases[0]); i++) {
+        long n = cases[i].len, nent = cases[i].entries;
+        long head = TLP_ST_HDR_SIZE + nent * 12, len = head + n;
+        long long ret = -1, flags = -1;
+        tlp_wr_le(expected_header + 80, 8, (unsigned long long)nent);
+        tlp_wr_le(expected_header + 88, 8, (unsigned long long)n);
+        tlp_wr_le(expected_header + TLP_ST_HDR_SIZE, 4, 2);
+        tlp_wr_le(expected_header + TLP_ST_HDR_SIZE + 8, 4, 3);
+        mm_copy(state, head, expected_header, head);
+        for (long j = 0; j < n; j++) state[head + j] = (unsigned char)(j * 31 + j / 19);
+        int pass = tlp_run_op(e, init_mem, state, &len, head + n + cases[i].slack,
+                              2, 0, "", 0, 256, 0, &ret, 0, &flags, 0, 0);
+        if (!pass || ret || flags || len != head + n ||
+            !tlp_bytes_eq(state, expected_header, (unsigned long long)head)) ok = 0;
+        for (long j = 0; j < n; j++)
+            if (state[head + j] != (unsigned char)(j * 31 + j / 19)) ok = 0;
+        /* A large overlapping pool must not cost a VM instruction per byte. */
+        sy_printf("STATE_COPY\tpool=%ld\tslack=%ld\tentries=%ld\tsteps=%llu\n",
+                  n, cases[i].slack, nent, e->steps);
+        if (n == POOL_MAX && e->steps >= (unsigned long long)n) ok = 0;
+    }
+    mm_free(state);
+    return ok;
 }
 
 static long tlp_make_elf_obj(unsigned char *dst, long cap, const char *tape, long tlen) {
@@ -418,9 +537,9 @@ int main(void) {
     cx_fmt(tape_s, sizeof tape_s, "%s/tapelink_guest.tape", g_tlp_tmp_dir);
     cx_fmt(sl_p, sizeof sl_p, "%s/tapelink_guest.tapeslice", g_tlp_tmp_dir);
     {
-        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S", // lint:allow R1-product compile the guest of this checkout
                         "exec/tape/guests/tapelink_guest.cx", "-o", tape_s, 0};
-        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--", // lint:allow R1-product bind the packer to the checkout under test
                         tape_s, "-o", sl_p, 0};
         char *co = 0; size_t cn = 0;
         int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
@@ -700,6 +819,34 @@ int main(void) {
         if (!tlp_bytes_eq((const unsigned char *)nat_hits, (const unsigned char *)gst_hits, 64ULL)) ok = 0;
         tlp_ck(ok, "ar-scan-parity");
     }
+    {
+        char a[257], b[258], input[4096], merged[8192];
+        mm_fill(a, sizeof a, 'a', sizeof a - 1);
+        mm_fill(b, sizeof b, 'b', sizeof b - 1);
+        a[254] = '$'; a[255] = '.'; a[256] = 0;
+        b[254] = '.'; b[255] = '$'; b[256] = 'z'; b[257] = 0;
+        int ok = !cx_fmt(input, sizeof input,
+            ".unit 2\n.bss %s 8\n.bss %s 8\n.bss r1x 8\n.bss t0 8\n"
+            "main:\n  .lea r0, %s\n  .lea r0, %s\n  .st [r1x+0], r0\n  .st [t0+0], r0\n  ret\n.end\n",
+            a, b, a, b);
+        long long ret = 1, ex = 0, fl = 0;
+        mm_fill(st_buf, 16384L, 0, 16384L);
+        st_len = TLP_ST_HDR_SIZE;
+        if (ok) ok = tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 1, 37,
+                               input, (long)tlp_slen(input), sizeof merged, 0,
+                               &ret, &ex, &fl, merged, sizeof merged);
+        char want_a[288], want_b[288];
+        int long_ok = !cx_fmt(want_a, sizeof want_a, "  .lea r0, __u37_%s\n", a) &&
+                      !cx_fmt(want_b, sizeof want_b, "  .lea r0, __u37_%s\n", b);
+        ok = ok && ret == 0 && !(fl & TLP_FLAG_DIE) && ex > 0 && ex < sizeof merged;
+        tlp_ck(ok && long_ok && tx_contains(merged, (long)ex, want_a, (long)tlp_slen(want_a)) &&
+               tx_contains(merged, (long)ex, want_b, (long)tlp_slen(want_b)), "token-hash-across-256-with-symbol-bytes");
+        const char *vr1 = "  .st [__u37_r1x+0], r0\n", *vt0 = "  .st [__u37_t0+0], r0\n";
+        tlp_ck(ok && tx_contains(merged, (long)ex, vr1, (long)tlp_slen(vr1)) &&
+               tx_contains(merged, (long)ex, vt0, (long)tlp_slen(vt0)), "token-register-shaped-local-symbols");
+    }
+    tlp_ck(tlp_token_bounds(), "token-scan-and-arena-bounds");
+    tlp_ck(tlp_state_block_copy(&env, init_mem), "state-block-copy-overlap-and-step-budget");
 
     mm_free(init_mem);
     tlp_env_free(&env);

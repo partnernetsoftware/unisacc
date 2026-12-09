@@ -46,7 +46,7 @@
 #define TP_HEADER_TOTAL 208
 #define TP_IDENT_OFF 28
 #define TP_IDENT_LEN 32
-#define TP_HOST_SLOTS 37
+#define TP_HOST_SLOTS 38
 #define TP_NUM_OPS 72
 
 #define TP_TGT_NONE 0
@@ -139,13 +139,13 @@ static int g_nexports = 0;
 
 static const char *g_sect_tags[6] = {"CODE", "DATA", "BSSZ", "SYMS", "RELO", "HOST"};
 
-/* Canonical 37 hoststub slots matching tools/tape/facts/hoststub-slots.tsv */
+/* Canonical OS slots followed by VM-only extensions. */
 static const char *g_host_names[TP_HOST_SLOTS] = {
     "exit", "read", "write", "mmap", "munmap", "open", "close", "mprotect",
     "fstat", "stat", "lseek", "pread", "spawn", "wait", "pipe", "dup2",
     "kill", "getpid", "clock", "sleep", "getenvblock", "selfpath", "getcwd", "rename",
     "unlink", "mkdir", "readdir", "ftruncate", "fsync", "chmod", "readlink", "dlopen",
-    "dlsym", "dlcall", "sigset", "sigret", "isatty"
+    "dlsym", "dlcall", "sigset", "sigret", "isatty", "token_scan"
 };
 
 /* Canonical 72-opcode table (0..71), 1:1 with cx/compiler/tapeshape.cx ts_names[72] */
@@ -1666,8 +1666,7 @@ int main(int argc, char **argv) {
         return refuse("read-input-failed");
     }
 
-    /* Append synthetic Tape VM builtin stubs (slots 11..15).
-     * Unreferenced stubs are pruned by reachability DCE. */
+    /* Keep the previous stub set byte-identical for source that does not use token_scan. */
     {
         static const char mem_builtins[] =
             "\n__tape_mem_copy:\n  .sys pread, r0, r1, r2\n  ret\n"
@@ -1675,14 +1674,19 @@ int main(int argc, char **argv) {
             "__tape_mem_chr:\n  .sys wait, r0, r1, r2\n  ret\n"
             "__tape_mem_set:\n  .sys pipe, r0, r1, r2\n  ret\n"
             "__tape_sha256:\n  .sys dup2, r0, r1, r2\n  ret\n";
-        long blen = (long)(sizeof(mem_builtins) - 1);
+        static const char token_builtin[] = "__tape_token_scan:\n  .sys token_scan, r0, r1, r2\n  ret\n";
+        long old_len = (long)(sizeof(mem_builtins) - 1);
+        long blen = old_len;
+        if (tx_contains((const char *)raw, (long)rn, "__tape_token_scan", 17))
+            blen += (long)(sizeof(token_builtin) - 1);
         unsigned char *raw2 = (unsigned char *)mm_alloc((long)rn + blen + 1);
         if (!raw2) {
             mm_free(raw);
             return refuse("oom-builtins");
         }
         mm_copy(raw2, (long)rn + blen + 1, raw, (long)rn);
-        mm_copy(raw2 + rn, blen + 1, mem_builtins, blen);
+        mm_copy(raw2 + rn, blen, mem_builtins, old_len);
+        if (blen > old_len) mm_copy(raw2 + rn + old_len, blen - old_len, token_builtin, blen - old_len);
         raw2[rn + blen] = 0;
         mm_free(raw);
         raw = raw2;

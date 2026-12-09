@@ -8,6 +8,9 @@
 #if defined(NATK_TIME) && !defined(NATK_PROFILE)
 #error NATK_TIME_requires_NATK_PROFILE
 #endif
+#if defined(NATK_DIAG) && (defined(NATK_COUNT) || defined(NATK_PROFILE))
+#error NATK_DIAG_requires_its_own_variant
+#endif
 #ifdef __APPLE__
 #define CSYM1(x) _##x
 #define CSYM(x) CSYM1(x)
@@ -74,7 +77,9 @@ CSYM(core_run):
     pushq %r13
     pushq %r14
     pushq %r15
-#if defined(NATK_PROFILE) || defined(NATK_COUNT)
+#if defined(NATK_DIAG)
+#define NATK_FRAME 440
+#elif defined(NATK_PROFILE) || defined(NATK_COUNT)
 #ifdef NATK_TIME
 #define NATK_FRAME 392
 #else
@@ -134,6 +139,10 @@ CSYM(core_run):
     leaq M_FRAMES(%r12),%rdi
     leaq 288(%rsp),%rsi
     call CSYM(core_frame_push)
+#ifdef NATK_DIAG
+    movq $0,360(%rsp) /* a structurally matched descriptor rejected its content */
+    movq $0,368(%rsp) /* jumps into translated code */
+#endif
     call Lnat_find
     movq %rax,352(%rsp)
 #ifdef NATK_COUNT
@@ -190,7 +199,7 @@ Lnp_skip:
     movq %rdx,%r15
     movq %rdi,%rbp
     movq FRAME_CURSOR(%rdi),%rbx
-#if defined(NATK_COUNT) && !defined(NATK_COUNT_INTERP)
+#if defined(NATK_DIAG) || (defined(NATK_COUNT) && !defined(NATK_COUNT_INTERP))
     incq 368(%rsp)
 #endif
     jmp *%rax
@@ -562,6 +571,38 @@ Lxrmissing:
 Lxrtransitionbad:
     movl $2,M_STATUS(%r12)
 Lxrfinished:
+#ifdef NATK_DIAG
+    cmpl $0,CM_ISNET(%rbx)
+    je Lnd_done
+    movabsq $0x00002f6b74616e00,%rax /* "\0natk/\0\0" */
+    movq %rax,376(%rsp)
+    movl CM_NS(%rbx),%eax
+    movl %eax,384(%rsp)
+    movl CM_NQ(%rbx),%eax
+    movl %eax,388(%rsp)
+    movl CM_NRG(%rbx),%eax
+    movl %eax,392(%rsp)
+    movl CM_START(%rbx),%eax
+    movl %eax,396(%rsp)
+    movq 360(%rsp),%rax
+    cmpq $0,352(%rsp)
+    je Lnd_kind
+    movq $2,%rax
+    cmpq $0,368(%rsp)
+    je Lnd_kind
+    movq $3,%rax
+Lnd_kind:
+    movq %rax,400(%rsp)
+    movq 368(%rsp),%rax
+    movq %rax,408(%rsp)
+    movq %r14,416(%rsp)
+    leaq 376(%rsp),%rdi
+    movl $48,%esi
+    leaq 424(%rsp),%rdx
+    leaq 432(%rsp),%rcx
+    call CSYM(core_host_fetch)
+Lnd_done:
+#endif
 #ifdef NATK_COUNT
     /* append {ns,nq,nrg,start (int32 each), entries, steps (int64 each)} = 32 bytes, for every run of a network model */
     cmpl $0,CM_ISNET(%rbx)
@@ -1157,6 +1198,12 @@ Lnf_out:
     popq %r13
     popq %r12
     popq %rbp
+#ifdef NATK_DIAG
+    testq %rax,%rax
+    jne Lnd_matched
+    movq $1,360(%r12)
+Lnd_matched:
+#endif
     ret
 #include "native_x86_64.inc"
 .p2align 2

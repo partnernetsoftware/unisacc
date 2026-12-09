@@ -8,13 +8,21 @@ on:
         required: true
         type: string
       asset_tag:
-        description: Private draft tag starting with probe-
+        description: Private draft v0.2.19 holding unisacc.com
         required: true
         type: string
       ape_sha256:
         description: SHA256 of the draft's unisacc.com
         required: true
         type: string
+      intel_run_ab:
+        description: Intel-only default -run and smoke cache A/B
+        type: boolean
+        default: false
+      intel_run_routes:
+        description: Intel-only source, route and public-floor comparison
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,11 +31,7 @@ jobs:
   probe:
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { runner: macos-15-intel, cell: osx-x86_64, host: Darwin/x86_64 }
-          - { runner: macos-15, cell: osx-arm64, host: Darwin/arm64 }
-          - { runner: ubuntu-24.04-arm, cell: lnx-arm64, host: Linux/aarch64 }
+      matrix: ${{ fromJSON((inputs.intel_run_ab || inputs.intel_run_routes) && '{"include":[{"runner":"macos-15-intel","cell":"intel-ab-1","host":"Darwin/x86_64"},{"runner":"macos-15-intel","cell":"intel-ab-2","host":"Darwin/x86_64"},{"runner":"macos-15-intel","cell":"intel-ab-3","host":"Darwin/x86_64"}]}' || '{"include":[{"runner":"macos-15-intel","cell":"osx-x86_64","host":"Darwin/x86_64"},{"runner":"macos-15","cell":"osx-arm64","host":"Darwin/arm64"},{"runner":"ubuntu-24.04-arm","cell":"lnx-arm64","host":"Linux/aarch64"}]}') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 5
     # Draft metadata is visible only with contents:write. Bind the token to the
@@ -49,11 +53,22 @@ jobs:
           APE_SHA: ${{ inputs.ape_sha256 }}
         run: |
           set -euo pipefail
-          [[ "$ASSET_TAG" =~ ^probe-[a-zA-Z0-9._-]+$ && "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$APE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$ASSET_TAG" == v0.2.19 && "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$APE_SHA" =~ ^[0-9a-f]{64}$ ]]
           test "$(gh release view "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
           install -d -m 700 "$RUNNER_TEMP/phase-asset"
           gh release download "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --pattern unisacc.com --dir "$RUNNER_TEMP/phase-asset"
           printf '%s  %s\n' "$APE_SHA" "$RUNNER_TEMP/phase-asset/unisacc.com" | shasum -a 256 -c -
+      - name: Fetch and verify the published floor APE
+        if: inputs.intel_run_routes && matrix.cell == 'intel-ab-3'
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          floor="$RUNNER_TEMP/phase-asset/unisacc-0.2.16.com"
+          curl --fail --silent --show-error --location --max-time 45 \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.2.16/unisacc.com" -o "$floor"
+          printf '%s  %s\n' 1173ad640ca9c6038ae1993bcc061b2c492efd9122702ada7289ca973dd7ae76 "$floor" | shasum -a 256 -c -
+          chmod 0700 "$floor"
       - name: Measure startup, compile and execution
         timeout-minutes: 4
         shell: bash
@@ -62,6 +77,8 @@ jobs:
           HOST: ${{ matrix.host }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           APE_SHA: ${{ inputs.ape_sha256 }}
+          INTEL_RUN_AB: ${{ inputs.intel_run_ab }}
+          INTEL_RUN_ROUTES: ${{ inputs.intel_run_routes }}
         run: |
           set -euo pipefail
           test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
@@ -72,22 +89,18 @@ jobs:
           chmod 0700 "$APE"
           work=$(mktemp -d "$RUNNER_TEMP/native-hello.XXXXXXXX")
           evidence="$RUNNER_TEMP/phase-evidence"
-          mkdir -m 700 "$evidence" "$work/home" "$work/xdg" "$work/tmp" "$work/model-cache"
+          mkdir -m 700 "$evidence" "$work/home" "$work/xdg" "$work/tmp"
           export HOME="$work/home" XDG_CACHE_HOME="$work/xdg" TMPDIR="$work/tmp" LC_ALL=C
-          export UNISACC_CACHE_DIR="$work/model-cache" UNISACC_RUN_CACHE=0 UNISACC_JOBS=1 UNISA_JOBS=1
+          export UNISACC_RUN_CACHE=0 UNISACC_JOBS=1 UNISA_JOBS=1
           export UNISACC_TAPE_EXECUTOR_TRACE=1 UNISACC_RR_TIME=1
           unset UNISACC_APE_SELF UNISACC_APE_PRIVATE UNISA_CONTAINER UNISACC_CONTAINER UNISACC_BOUND_DEADLINE_MONO
+          unset UNISACC_CACHE_DIR UNISACC_E3CACHE
           printf 'candidate\t%s\nape_sha256\t%s\ncell\t%s\nhost\t%s\nworkflow_sha\t%s\nrun_id\t%s\nattempt\t%s\n' \
             "$CANDIDATE_SHA" "$APE_SHA" "$CELL" "$HOST" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$evidence/identity.tsv"
           uname -a > "$evidence/uname.txt"
           printf 'phase\tbound_s\trc\n' > "$evidence/status.tsv"
           # Initialize only the watchdog before measuring. Never warm the candidate here.
           sh tools/bound --helper >/dev/null
-          cd "$work"
-          printf '%s\n' '#include <stdio.h>' 'int main(void){printf("hi %d\n",42);return 0;}' > hello.c
-          printf '%s\n' 'int f(int x){return x*2;}' 'int main(void){return f(21)-42;}' > plain.c
-          printf 'hi 42\n' > expected.txt
-          shasum -a 256 hello.c plain.c > "$evidence/source.sha256"
           measure() {
             local phase="$1" bound="$2" rc=0
             shift 2
@@ -97,23 +110,99 @@ jobs:
             printf '%s\t%s\t%s\n' "$phase" "$bound" "$rc" | tee -a "$evidence/status.tsv"
             return "$rc"
           }
+          if [[ "$INTEL_RUN_AB" == true || "$INTEL_RUN_ROUTES" == true ]]; then
+            cd "$GITHUB_WORKSPACE"
+            cp "$APE" ./unisacc.com
+            install -d -m 700 "$TMPDIR/candidate-qualify-ab"
+            rp="$TMPDIR/candidate-qualify-ab/run.cx"
+            printf '%s\n' 'int main(void){puts("candidate-run");return 0;}' > "$rp"
+            unset UNISACC_JOBS UNISA_JOBS UNISACC_TAPE_EXECUTOR_TRACE UNISACC_RR_TIME
+            if [[ "$INTEL_RUN_ROUTES" == true ]]; then
+              unset UNISACC_RUN_CACHE
+              case "$CELL" in
+                intel-ab-1)
+                  { printf '%s\n' '#include <stdio.h>'; cat "$rp"; } > "${rp%.cx}.c"
+                  if measure cx-file-build 55 sh ./unisacc.com -o "$work/run-native" "$rp"; then
+                    measure cx-file-execute 55 "$work/run-native" || true
+                  else
+                    printf 'cx-file-execute\t55\tNOT_RUN\n' >> "$evidence/status.tsv"
+                  fi
+                  measure c-default-run 55 sh ./unisacc.com "${rp%.cx}.c" || true
+                  ;;
+                intel-ab-2)
+                  measure cx-explicit-run 55 sh ./unisacc.com -run "$rp" || true
+                  measure cx-run-separator 55 sh ./unisacc.com "$rp" -- || true
+                  measure cx-traced-run 55 env UNISACC_RR_TIME=1 UNISACC_PROFILE=1 \
+                    UNISACC_TAPE_EXECUTOR_TRACE=1 sh -x ./unisacc.com "$rp" || true
+                  ;;
+                intel-ab-3)
+                  floor="$RUNNER_TEMP/phase-asset/unisacc-0.2.16.com"
+                  shasum -a 256 "$floor" > "$evidence/floor.sha256"
+                  measure floor-version 15 sh "$floor" --version || true
+                  measure floor-run 55 sh "$floor" "$rp" || true
+                  measure floor-smoke 55 sh "$floor" tests/run.cx -- --smoke || true
+                  ;;
+              esac
+              exit 0
+            fi
+            printf 'candidate-run\n' > "$work/run.expected"
+            modes=(default off)
+            if [[ "$CELL" == intel-ab-2 ]]; then modes=(off default); fi
+            for mode in "${modes[@]}"; do
+              if [[ "$mode" == default ]]; then unset UNISACC_RUN_CACHE; else export UNISACC_RUN_CACHE=0; fi
+              measure "$mode-run" 55 sh ./unisacc.com "$rp" || true
+              measure "$mode-smoke" 55 sh ./unisacc.com tests/run.cx -- --smoke || true
+              cmp -s "$work/run.expected" "$evidence/$mode-run.stdout" && run_match=yes || run_match=no
+              grep -q $'^SMOKE\tassertions=16\tfailed=0\t' "$evidence/$mode-smoke.stdout" && smoke_match=yes || smoke_match=no
+              printf 'A/B\t%s\trun_stdout_match=%s\tsmoke_marker=%s\n' "$mode" "$run_match" "$smoke_match" |
+                tee -a "$evidence/ab-assertions.tsv"
+            done
+            exit 0
+          fi
+          cd "$work"
+          printf '%s\n' '#include <stdio.h>' 'int main(void){printf("hi %d\n",42);return 0;}' > hello.c
+          printf '%s\n' 'int f(int x){return x*2;}' 'int main(void){return f(21)-42;}' > plain.c
+          printf 'hi 42\n' > expected.txt
+          shasum -a 256 hello.c plain.c > "$evidence/source.sha256"
           measure version-cold 15 sh "$APE" --version
           measure version-warm 15 sh "$APE" --version
           cmp "$evidence/version-cold.stdout" "$evidence/version-warm.stdout"
-          if [ -d "$XDG_CACHE_HOME/unisacc" ]; then
-            find "$XDG_CACHE_HOME/unisacc" -type f -print > "$evidence/ape-cache-files.txt"
-          else
-            printf 'UNMEASURED reason=no-persistent-ape-cache\n' > "$evidence/ape-cache-files.txt"
-          fi
-          # Each -o emits the actual RR_TIME model/inference/output records. Its wall includes launcher cost.
           failed=0
-          if measure hello-compile-cold-model 55 sh "$APE" -O0 -o hello.cold hello.c; then
-            measure hello-first-exec 20 ./hello.cold && cmp expected.txt "$evidence/hello-first-exec.stdout" || failed=1
-            measure hello-repeat-exec 20 ./hello.cold && cmp expected.txt "$evidence/hello-repeat-exec.stdout" || failed=1
+          shopt -s nullglob
+          extracted=("$XDG_CACHE_HOME"/unisacc/unisacc-????????????????)
+          if [[ ${#extracted[@]} == 1 && -x "${extracted[0]}" ]]; then
+            measure version-direct 15 env UNISACC_CONTAINER="$APE" UNISA_CONTAINER="$APE" UNISACC_APE_SELF="$APE" "${extracted[0]}" --version &&
+              cmp "$evidence/version-cold.stdout" "$evidence/version-direct.stdout" || failed=1
+          else
+            printf 'UNMEASURED reason=no-unique-executable-extraction count=%s\n' "${#extracted[@]}" > "$evidence/version-direct.txt"
+          fi
+          inventory() {
+            local phase="$1"
+            {
+              for d in "$XDG_CACHE_HOME/unisacc" "$HOME/.cache/unisacc"; do
+                if [[ -d "$d" ]]; then find "$d" -type f -print; fi
+              done
+            } | LC_ALL=C sort > "$evidence/$phase.cache-files.txt"
+            find "$TMPDIR" -type d \( -name 'unisacc-run.*' -o -name 'unisacc-run-*' \) -print > "$evidence/$phase.run-dirs.txt"
+            printf '%s\t%s\t%s\t%s\n' "$phase" \
+              "$(grep -c '/e3cache/' "$evidence/$phase.cache-files.txt" || true)" \
+              "$(wc -l < "$evidence/$phase.cache-files.txt" | tr -d ' ')" \
+              "$(wc -l < "$evidence/$phase.run-dirs.txt" | tr -d ' ')" >> "$evidence/cache.tsv"
+          }
+          printf 'phase\te3_files\tall_cache_files\ttmp_run_dirs\n' > "$evidence/cache.tsv"
+          inventory after-version
+          # Each -o emits the actual RR_TIME model/inference/output records. Its wall includes launcher cost.
+          export UNISACC_RUN_CACHE=1
+          if measure hello-compile-first 55 sh "$APE" -O0 -o hello hello.c; then
+            inventory after-compile-first
+            measure hello-first-exec 20 ./hello && cmp expected.txt "$evidence/hello-first-exec.stdout" || failed=1
+            measure hello-repeat-exec 20 ./hello && cmp expected.txt "$evidence/hello-repeat-exec.stdout" || failed=1
           else
             failed=1
           fi
-          measure hello-compile-warm-model 55 sh "$APE" -O0 -o hello.warm hello.c || failed=1
+          measure hello-compile-repeat 55 sh "$APE" -O0 -o hello hello.c || failed=1
+          inventory after-compile-repeat
+          export UNISACC_RUN_CACHE=0
           measure plain-reference 20 sh "$APE" -O0 -o plain plain.c || failed=1
           if [[ "$HOST" == Darwin/* ]] && command -v sample >/dev/null; then
             # A separate replicate: sampling must not perturb the baseline compile elapsed times.
@@ -131,7 +220,8 @@ jobs:
             ' sampled "$APE" "$evidence" || failed=1
           fi
           for f in "$evidence"/*.time; do printf '\n%s\n' "${f##*/}"; cat "$f"; done
-          grep -hE '^RR_TIME|^TAPE_EXECUTOR' "$evidence"/*.stderr || true
+          grep -hE '^RR_TIME|^TAPE_EXECUTOR|CACHE_RETAIN.*FALLBACK' "$evidence"/*.stderr || true
+          cat "$evidence/cache.tsv"
           exit "$failed"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

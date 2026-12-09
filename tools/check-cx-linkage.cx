@@ -1,0 +1,131 @@
+/* Compare a provider object's externally visible definitions to its ABI facts.
+ * Usage: check-cx-linkage TARGET OWNER OBJECT; OWNER is the repository-relative assembly source.
+ * Both the ELF sidecar and Darwin's UNIKERN1 input are constructed as ELF on Linux.
+ * Without arguments, build and check both Tape VM formats and their renamed-symbol controls. */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use text.text
+
+static int fail(const char *reason, const char *owner, const char *name) {
+    fprintf(stderr, "CX_LINKAGE_REFUSE reason=%s owner=%s symbol=%s\n", reason, owner, name);
+    return 1;
+}
+static int check_object(const char *target, const char *owner, const char *object) {
+    const char *cmd[] = {"nm", "--extern-only", "--defined-only", "--format=posix", "--", object, 0};
+    size_t n = 0;
+    char *symbols = 0;
+    int rc = cx_runv_timeout(cmd, 5, &symbols, &n);
+    if (rc != 0 || !symbols) {
+        if (symbols) { fputs(symbols, stderr); free(symbols); }
+        return fail("nm", owner, object);
+    }
+    size_t bytes = 0;
+    char *facts = cx_read("exec/facts/cx-linkage.tsv", &bytes);
+    if (!facts) { free(symbols); return fail("facts-missing", owner, "-"); }
+    int count = 0, bad = 0;
+    for (char *line = facts; *line;) {
+        char *end = strchr(line, '\n');
+        if (end) *end = 0;
+        if (strncmp(line, "asm\t", 4) == 0) {
+            char *f[7]; f[0] = line;
+            int fields = 1;
+            while (fields < 7) {
+                char *tab = strchr(f[fields - 1], '\t');
+                if (!tab) break;
+                *tab = 0; f[fields++] = tab + 1;
+            }
+            if (fields != 7 || strchr(f[6], '\t')) { bad = fail("facts-columns", owner, "-"); break; }
+            if (tx_eqz(f[1], owner) && (tx_eqz(f[3], target) || tx_eqz(f[3], "*"))) {
+                if (!tx_eqz(f[4], "abi-fixed")) { bad = fail("not-abi-fixed", owner, f[2]); break; }
+                size_t len = strlen(f[2]);
+                int hit = 0;
+                for (char *s = symbols; *s;) {
+                    char *nl = strchr(s, '\n');
+                    char *space = strchr(s, ' ');
+                    if (space && (!nl || space < nl) && space - s == (long)len && !memcmp(s, f[2], len)) {
+                        /* Consume the row so duplicate facts cannot hide unregistered exports. */
+                        *s = ' ';
+                        hit = 1;
+                        break;
+                    }
+                    if (!nl) break;
+                    s = nl + 1;
+                }
+                if (!hit) { bad = fail("missing-fixed-symbol", owner, f[2]); break; }
+                count++;
+            }
+        }
+        if (!end) break;
+        line = end + 1;
+    }
+    if (!bad && !count) bad = fail("no-fixed-symbols", owner, "-");
+    if (!bad) {
+        for (char *s = symbols; *s;) {
+            char *nl = strchr(s, '\n');
+            if (*s != ' ') {
+                char *space = strchr(s, ' ');
+                if (space && (!nl || space < nl)) *space = 0;
+                bad = fail("unregistered-export", owner, s);
+                break;
+            }
+            if (!nl) break;
+            s = nl + 1;
+        }
+    }
+    free(symbols);
+    free(facts);
+    if (!bad) printf("CX_LINKAGE_SYMBOLS target=%s owner=%s fixed=%d\n", target, owner, count);
+    return bad;
+}
+
+typedef struct {
+    const char *target, *owner, *format, *rename;
+} Fixture;
+
+static int fixture(const Fixture *f, const char *dir) {
+    char object[640];
+    if (cx_path_join(object, sizeof object, dir, "abi.o")) return 1;
+    const char *cmd[10] = {"cc", "-c", "-fPIC", f->owner, "-o", object, 0};
+    int at = 6;
+    if (f->format) cmd[at++] = f->format;
+    if (f->rename) cmd[at++] = f->rename;
+    cmd[at] = 0;
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(cmd, 8, &out, &n);
+    if (rc != 0) {
+        if (out) fputs(out, stderr);
+        free(out);
+        return fail("assemble", f->owner, "-");
+    }
+    free(out);
+    rc = check_object(f->target, f->owner, object);
+    if (sy_unlink(object) != 0) return fail("unlink-fixture", f->owner, "-");
+    if (rc != (f->rename != 0)) return fail("fixture-verdict", f->owner, f->rename ? f->rename : "-");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4) return check_object(argv[1], argv[2], argv[3]);
+    if (argc != 1) return fail("usage: [TARGET OWNER OBJECT]", "-", "-");
+    static const char tape[] = "tools/tape/asm/tape_x86_64.S";
+    static const char host[] = "tools/tape/asm/hoststub_lnx_x86_64.S";
+    static const Fixture fixtures[] = {
+        {"lnx/x86_64", tape, 0, 0},
+        {"osx/x86_64", tape, "-DTAPE_KERNEL_L0", 0},
+        {"lnx/x86_64", host, 0, 0},
+        {"osx/x86_64", tape, "-DTAPE_KERNEL_L0", "-D_kernel_entry=module7__kernel_entry"},
+        {"lnx/x86_64", host, 0, "-Dhoststub_lnx_x86_64_map_access=module7__map_access"}
+    };
+    char dir[512];
+    if (sy_mkdtemp(sy_tmpdir(), "unisacc-session-cx-linkage-", dir, sizeof dir)) return 1;
+    int bad = 0;
+    for (int i = 0; i < (int)(sizeof fixtures / sizeof fixtures[0]); i++) {
+        const Fixture *f = &fixtures[i];
+        if (fixture(f, dir)) bad++;
+        else printf("PASS\tcx-linkage target=%s owner=%s rename=%s\n", f->target, f->owner, f->rename ? f->rename : "-");
+    }
+    if (sy_rmdir(dir) != 0) bad++;
+    printf("CHECK_CX_LINKAGE\tfixtures=%d\tfailed=%d\n", (int)(sizeof fixtures / sizeof fixtures[0]), bad);
+    return bad ? 1 : 0;
+}

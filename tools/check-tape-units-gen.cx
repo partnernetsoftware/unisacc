@@ -274,14 +274,30 @@ int main(int argc, char **argv) {
     }
 
     /* 1. Generator --check (zero drift + build/chain-facts.tsv S3 sync) and --emit-chain-rows */
+    int fact_units = 0, want_routes = 0;
+    {
+        size_t fn = 0; char *fb = cx_read("exec/facts/tape-units.tsv", &fn);
+        if (fb) {
+            long at = 0;
+            while (at < (long)fn) {
+                long e = tx_chr(fb + at, (long)fn - at, '\n'), l = e < 0 ? (long)fn - at : e;
+                if (l > 0 && fb[at] != '#' && !tx_prefix(fb + at, l, "unit\t", 5)) fact_units++;
+                at += l + 1;
+            }
+            mm_free(fb);
+        }
+        want_routes = fact_units * 6;
+    }
     {
         char *av1[] = {gen, "--check", 0};
         char *av2[] = {gen, "--emit-chain-rows", 0};
         pr_result r1, r2;
         int rc1 = gen_case("tug-check", av1, 25, &r1);
         int rc2 = gen_case("tug-emit", av2, 25, &r2);
-        static const char marker[] = "TAPE_UNITS\tPASS\tunits=18\troutes=108";
-        int ok1 = (rc1 == 0 && r1.rc == 0 && r1.out && tx_find(r1.out, (long)r1.outn, marker, sizeof marker - 1) >= 0);
+        char marker[96];
+        cx_fmt(marker, sizeof marker, "TAPE_UNITS\tPASS\tunits=%d\troutes=%d", fact_units, want_routes);
+        long mlen = tx_len(marker, sizeof marker);
+        int ok1 = (fact_units > 0 && rc1 == 0 && r1.rc == 0 && r1.out && tx_find(r1.out, (long)r1.outn, marker, mlen) >= 0);
         int ok2 = (rc2 == 0 && r2.rc == 0 && r2.out &&
                    tx_find(r2.out, (long)r2.outn, "root_target\tlnx/x86_64:bind.o\tsrc/bind_m1.cx", 44) >= 0 &&
                    tx_find(r2.out, (long)r2.outn, "tape_unit\tlnx/x86_64:bind.o\tbind", 32) >= 0 &&
@@ -309,8 +325,10 @@ int main(int argc, char **argv) {
         };
         static const unsigned long long max_ret_dom[6] = {1ULL, 255ULL, 20ULL, 1ULL, 6ULL, 1ULL};
         int x64_ok = 1, a64_ok = 1, s2_ok = 1, u, t;
-        ctug_ok(tape_unit_route_count() == 108 && tape_unit_route("nosuch", "bind") == 0,
+        ctug_ok(fact_units > 0 && tape_unit_route_count() == want_routes && tape_unit_route("nosuch", "bind") == 0,
                 "check-tape-units-gen.route-count-and-unknown-refuse");
+        ctug_ok(tape_unit_route_count() != (fact_units + 1) * 6 && tape_unit_route("lnx-x86_64", "unrouted_extra") == 0,
+                "check-tape-units-gen.extra-row-without-route-refuses");
         for (u = 0; u < 6; u++) {
             const TapeUnitRoute *ra = tape_unit_route("lnx-arm64", units[u]);
             const TapeUnitRoute *rx = tape_unit_route("lnx-x86_64", units[u]);
@@ -323,12 +341,13 @@ int main(int argc, char **argv) {
                 !tx_eqz(rx->mf_key, "tape/lnx-x86_64/manifest.tsv")) x64_ok = 0;
             for (t = 0; t < 4; t++) {
                 const TapeUnitRoute *rs = tape_unit_route(s2_tgts[t], units[u]);
-                if (!rs || (!tx_eqz(rs->stage, "S2") && !tx_eqz(rs->stage, lnx_stage[u])) || !tx_eqz(rs->executor, "portable")) s2_ok = 0;
+                if (!rs || (!tx_eqz(rs->stage, "S2") && !tx_eqz(rs->stage, lnx_stage[u])) ||
+                    !tx_eqz(rs->executor, "portable")) s2_ok = 0;
             }
         }
         ctug_ok(a64_ok, "check-tape-units-gen.lnx-arm64-per-unit-stage-table-portable-guest-pinned");
         ctug_ok(x64_ok, "check-tape-units-gen.lnx-x86_64-per-unit-stage-table-asm-guest-pinned");
-        ctug_ok(s2_ok, "check-tape-units-gen.osx-win-all-six-units-s2-portable");
+        ctug_ok(s2_ok, "check-tape-units-gen.osx-win-all-six-units-executor-contract");
         {
             static const char *all_tgts[6] = {"lnx-x86_64", "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"};
             int dom_ok = 1;

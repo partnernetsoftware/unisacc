@@ -63,15 +63,22 @@ static int sha_file(const char *p, char hex[65], long *bytes_out) {
     return 0;
 }
 
-static int write_repacked_manifest(const char *dir, const char *so_p, const char *s1, const char *s2) {
-    char mf_p[700], so_sha[65], body[512];
-    long so_bytes = 0;
-    if (sha_file(so_p, so_sha, &so_bytes) != 0) return -1;
-    if (cx_fmt(mf_p, sizeof mf_p, "%s/manifest.tsv", dir)) return -1;
-    if (cx_fmt(body, sizeof body,
-               "# tape-sidecar-manifest-v1 target=lnx/x86_64 src_tape=%s src_hoststub=%s\ntapemode.so\t%s\t%ld\n",
-               s1, s2, so_sha, so_bytes)) return -1;
-    return cx_write(mf_p, body, (size_t)tx_len(body, sizeof body));
+static int write_repacked_manifest(const char *dir, const char *so_p, const char *original) {
+    char mf_p[700], so_sha[65], body[12544];
+    long so_bytes = 0, at = 0;
+    size_t n = 0;
+    if (sha_file(so_p, so_sha, &so_bytes) || cx_fmt(mf_p, sizeof mf_p, "%s/manifest.tsv", dir)) return -1;
+    char *old = cx_read(original, &n);
+    if (!old) return -1;
+    while (at < (long)n && old[at] == '#') {
+        long e = tx_chr(old + at, n - (size_t)at, '\n');
+        if (e < 0) break;
+        at += e + 1;
+    }
+    int bad = at == 0 || mm_copy(body, sizeof body, old, at) ||
+              cx_fmt(body + at, sizeof body - (size_t)at, "tapemode.so\t%s\t%ld\n", so_sha, so_bytes);
+    mm_free(old);
+    return bad ? -1 : cx_write(mf_p, body, (size_t)tx_len(body, sizeof body));
 }
 
 static void mk_macho(const char *p, unsigned long cpu, int tag) {
@@ -101,13 +108,11 @@ int main(void) {
     char tmp[512], out_dir[600], skip_dir[600], so_p[700], mf_p[700], sym_dir[600], sym_so[700];
     char pair_dir[600], pair_mf[700], pair_so[700];
     char bad_dir[600], bad_so[700];
-    char s1[65], s2[65], out[8192];
+    char out[8192];
     const char *td = sy_tmpdir();
     int rc;
 
     if (sy_mkdtemp(td && td[0] ? td : "/tmp", "check-tsb", tmp, sizeof tmp) != 0) return 2;
-    if (sha_file("tools/tape/asm/tape_x86_64.S", s1, 0) != 0 ||
-        sha_file("tools/tape/asm/hoststub_lnx_x86_64.S", s2, 0) != 0) return 2;
     if (cx_fmt(out_dir, sizeof out_dir, "%s/tape", tmp) ||
         cx_fmt(skip_dir, sizeof skip_dir, "%s/skip", tmp) ||
         cx_fmt(so_p, sizeof so_p, "%s/tapemode.so", out_dir) ||
@@ -131,6 +136,25 @@ int main(void) {
         char *av[] = {"sh", "./unisacc.com", "tools/tape-sidecar-build.cx", "--", "--check", ".", out_dir, 0}; /* lint:allow R1-product checks tape-sidecar-build via checkout product */
         rc = run_tool(av, out, (int)sizeof out);
         ck(rc == 0 && strstr(out, "TAPE_SIDECAR_BUILD\tCHECK_OK\ttarget=lnx/x86_64") != 0, "check-built-ok", out);
+    }
+
+    /* Preserve object bytes while changing one compiler identity field. */
+    {
+        size_t n = 0;
+        char *meta = cx_read(mf_p, &n);
+        const char *key = "# cc-binary-sha256\t";
+        long at = meta ? tx_find(meta, n, key, strlen(key)) : -1;
+        if (at < 0 || (size_t)at + strlen(key) >= n) return 2;
+        at += (long)strlen(key);
+        char saved = meta[at];
+        meta[at] = saved == '0' ? '1' : '0';
+        if (cx_write(mf_p, meta, n)) return 2;
+        char *av[] = {"sh", "./unisacc.com", "tools/tape-sidecar-build.cx", "--", "--check", ".", out_dir, 0}; /* lint:allow R1-product checks compiler identity via checkout product */
+        rc = run_tool(av, out, (int)sizeof out);
+        meta[at] = saved;
+        if (cx_write(mf_p, meta, n)) return 2;
+        mm_free(meta);
+        ck(rc == 1 && strstr(out, "manifest-mismatch") != 0, "neg-compiler-sha-mismatch", out);
     }
 
     /* 3. End-to-end execution: tapemode-run --so <built_so> --self-test returns exit_code=42 */
@@ -220,7 +244,7 @@ int main(void) {
         char *ccv[] = {"cc", "-shared", "-fPIC", "-nostdlib", "-O2", "-Wl,--hash-style=sysv", "-Wl,-z,norelro",
                        "-o", bad_so, "tools/tape/asm/tape_x86_64.S", "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
         rc = run_tool(ccv, out, (int)sizeof out);
-        int mw = (rc == 0) ? write_repacked_manifest(bad_dir, bad_so, s1, s2) : -1;
+        int mw = (rc == 0) ? write_repacked_manifest(bad_dir, bad_so, mf_p) : -1;
         char *av[] = {"sh", "./unisacc.com", "tools/tape-sidecar-build.cx", "--", "--check", ".", bad_dir, 0}; /* lint:allow R1-product tests reloc refusal via checkout product */
         rc = (mw == 0) ? run_tool(av, out, (int)sizeof out) : -1;
         ck(rc == 1 && strstr(out, "so-has-relocations") != 0, "neg-repacked-reloc-so-refused", out);
@@ -232,7 +256,7 @@ int main(void) {
         char *ccv[] = {"cc", "-shared", "-fPIC", "-nostdlib", "-O2", "-Wl,-Bsymbolic", "-Wl,--hash-style=sysv", "-Wl,-z,norelro",
                        "-Wl,--no-as-needed", "-o", bad_so, "tools/tape/asm/tape_x86_64.S", "tools/tape/asm/hoststub_lnx_x86_64.S", "-lc", 0};
         rc = run_tool(ccv, out, (int)sizeof out);
-        int mw = (rc == 0) ? write_repacked_manifest(bad_dir, bad_so, s1, s2) : -1;
+        int mw = (rc == 0) ? write_repacked_manifest(bad_dir, bad_so, mf_p) : -1;
         char *av[] = {"sh", "./unisacc.com", "tools/tape-sidecar-build.cx", "--", "--check", ".", bad_dir, 0}; /* lint:allow R1-product tests needed refusal via checkout product */
         rc = (mw == 0) ? run_tool(av, out, (int)sizeof out) : -1;
         ck(rc == 1 && strstr(out, "so-has-needed") != 0, "neg-repacked-needed-so-refused", out);
@@ -254,7 +278,7 @@ int main(void) {
             (void)cx_write(bad_so, b, n);
             mm_free(b);
         }
-        int mw = write_repacked_manifest(bad_dir, bad_so, s1, s2);
+        int mw = write_repacked_manifest(bad_dir, bad_so, mf_p);
         char *av[] = {"sh", "./unisacc.com", "tools/tape-sidecar-build.cx", "--", "--check", ".", bad_dir, 0}; /* lint:allow R1-product tests wx refusal via checkout product */
         rc = (mw == 0) ? run_tool(av, out, (int)sizeof out) : -1;
         ck(rc == 1 && strstr(out, "so-wx-segment") != 0, "neg-repacked-wx-so-refused", out);
@@ -288,7 +312,7 @@ int main(void) {
             (void)cx_write(bad_so, b, n);
             mm_free(b);
         }
-        int mw = write_repacked_manifest(bad_dir, bad_so, s1, s2);
+        int mw = write_repacked_manifest(bad_dir, bad_so, mf_p);
         char *av[] = {"sh", "./unisacc.com", "tools/tape-sidecar-build.cx", "--", "--check", ".", bad_dir, 0}; /* lint:allow R1-product tests DT_RELR refusal via checkout product */
         rc = (mw == 0) ? run_tool(av, out, (int)sizeof out) : -1;
         ck(rc == 1 && strstr(out, "so-has-relocations") != 0, "neg-repacked-relr-so-refused", out);
@@ -304,7 +328,7 @@ int main(void) {
             char *ccv[] = {"cc", "-shared", "-fPIC", "-nostdlib", "-O2", "-Wl,-Bsymbolic", "-Wl,--hash-style=sysv", "-Wl,-z,norelro",
                            "-o", bad_so, mini_s, 0};
             rc = run_tool(ccv, out, (int)sizeof out);
-            int mw = (rc == 0) ? write_repacked_manifest(bad_dir, bad_so, s1, s2) : -1;
+            int mw = (rc == 0) ? write_repacked_manifest(bad_dir, bad_so, mf_p) : -1;
             char *av[] = {"sh", "./unisacc.com", "tools/tape-sidecar-build.cx", "--", "--check", ".", bad_dir, 0}; /* lint:allow R1-product tests missing sym refusal via checkout product */
             rc = (mw == 0) ? run_tool(av, out, (int)sizeof out) : -1;
             ck(rc == 1 && strstr(out, "so-missing-symbols") != 0, "neg-repacked-missing-sym-refused", out);

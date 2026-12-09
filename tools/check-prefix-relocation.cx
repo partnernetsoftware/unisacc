@@ -1,0 +1,168 @@
+/* Exercise project tools below an enclosing Git root (not a worktree or submodule). */
+#pragma cx use cxlib.privrepo
+#pragma cx use cxlib.ckrun
+#pragma cx use sysx.process
+#pragma cx use cxlib.projectroot
+#pragma cx use cxlib.repoidentity
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use text.text
+
+static char *commit[] = {"-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                         "commit", "-qm", "fixture", 0};
+
+static int put(const char *dir, const char *rel, const char *body) {
+    char path[4600];
+    return cx_fmt(path, sizeof path, "%s/%s", dir, rel) ||
+        sy_write_file(path, body, tx_len(body, 2048), 0600);
+}
+
+static int mkdir_under(const char *dir, const char *rel) {
+    char path[4600];
+    return cx_fmt(path, sizeof path, "%s/%s", dir, rel) || sy_mkdir(path, 0700);
+}
+
+static int fixture_run(const char *cwd, char **av, np_result *r) {
+    char why[300];
+    if (np_run(av, cwd, 0, 20, r, why, sizeof why)) {
+        sy_eprintf("check-prefix-relocation: %s\n", why);
+        return 2;
+    }
+    return r->rc;
+}
+
+static int verdict(int ok, const char *name, const np_result *r) {
+    if (!ok) sy_eprintf("%s: rc=%d stdout=%s\nstderr=%s\n", name, r->rc, r->out ? r->out : "", r->err ? r->err : "");
+    return ckk_ok(ok, name);
+}
+
+static int copy_input(const char *src, const char *dst, const char *rel) {
+    char from[4600], to[4600];
+    size_t n = 0;
+    if (cx_fmt(from, sizeof from, "%s/%s", src, rel) ||
+        cx_fmt(to, sizeof to, "%s/%s", dst, rel)) return 1;
+    char *body = cx_read(from, &n);
+    if (!body) return 1;
+    int rc = cx_write(to, body, n);
+    mm_free(body);
+    return rc;
+}
+
+static int repo_identity(const char *src, const char *parent, const char *project, char *launcher) {
+    char checker[4600], why[512];
+    const char *workflow = ".github/workflows/probe.yml";
+    char *av[] = {"sh", launcher, checker, "--", "--cached", 0};
+    char *stage[] = {"add", "--", ".github/workflows/host-only.yml",
+                     "unisacc/.github/workflows/probe.yml", "unisacc/release/evidence/receipt.tsv", 0};
+    char *stage_workflow[] = {"add", "--", "unisacc/.github/workflows/probe.yml", 0};
+    np_result r = {0};
+    if (cx_fmt(checker, sizeof checker, "%s/tools/check-repo-identity.cx", src) ||
+        mkdir_under(parent, ".github") || mkdir_under(parent, ".github/workflows") ||
+        mkdir_under(project, ".github") || mkdir_under(project, ".github/workflows") ||
+        mkdir_under(project, "tools") || mkdir_under(project, "release") || mkdir_under(project, "release/evidence") ||
+        copy_input(src, project, "build/repo-identity.tsv") ||
+        copy_input(src, project, "build/repo-identity-scope.tsv") ||
+        copy_input(src, project, "tools/repo-identity.sh") ||
+        put(parent, ".github/workflows/host-only.yml", ri_slug()) ||
+        put(project, "release/evidence/receipt.tsv", ri_legacy_asset_slug()) ||
+        put(project, workflow, "name: fixture\n") ||
+        pr_git(parent, stage, why, sizeof why, 10)) return !ckk_ok(0, "repo-identity-prefix-fixture");
+    int rc = fixture_run(project, av, &r);
+    int fail = !verdict(!rc && r.out && strstr(r.out, "CHECK_REPO_IDENTITY"), "repo-identity-ignores-parent-and-historical-receipt", &r);
+    np_free(&r);
+    if (put(project, workflow, ri_slug()) ||
+        pr_git(parent, stage_workflow, why, sizeof why, 10)) return !ckk_ok(0, "repo-identity-stage-active-workflow");
+    rc = fixture_run(project, av, &r);
+    fail |= !verdict(rc == 1 && r.err && strstr(r.err, ".github/workflows/probe.yml:") &&
+                     strstr(r.err, "REPO_IDENTITY\tHARDCODED") && !strstr(r.err, "host-only.yml") &&
+                     !strstr(r.err, "receipt.tsv"), "repo-identity-refuses-prefixed-active-workflow", &r);
+    np_free(&r);
+    return fail;
+}
+
+static int large_package(const char *project, char *launcher, char *layer) {
+    const char *table = "gx.many\t1.0.0\tPENDING\tmany\t-\t-\tfixture\n";
+    char path[64];
+    char *av[] = {"sh", launcher, layer, "--", "--freeze", "gx.many", "--product", launcher, 0};
+    np_result before = {0}, after = {0};
+    if (mkdir_under(project, "many") || put(project, "build/tlib-packages.tsv", table)) return 0;
+    for (int i = 0; i < 130; i++) {
+        if (cx_fmt(path, sizeof path, "many/u%03d.cx", i) || put(project, path, "/* unit */\n")) return 0;
+    }
+    int ok = fixture_run(project, av, &before) == 0 && before.out && strstr(before.out, "\tfrozen=") &&
+             !put(project, path, "/* changed final unit */\n") &&
+             fixture_run(project, av, &after) == 0 && after.out && strstr(after.out, "\tfrozen=") &&
+             !tx_eqz(before.out, after.out);
+    np_free(&before);
+    np_free(&after);
+    return ok;
+}
+
+int main(void) {
+    char src[4400], launcher[4500], fixture[4400], project[4500];
+    char bump[4500], doc[4500], layer[4500], nested[4600], store[4600], found[4600];
+    int fail = 0, rc = 2;
+    np_result r = {0};
+    if (project_root(".", src, sizeof src) || cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", src) ||
+        cx_fmt(bump, sizeof bump, "%s/tools/bump.cx", src) ||
+        cx_fmt(doc, sizeof doc, "%s/tools/doc-links-gen.cx", src) ||
+        cx_fmt(layer, sizeof layer, "%s/tools/layer-api.cx", src) || pr_make(fixture, sizeof fixture)) return 2;
+    if (cx_fmt(project, sizeof project, "%s/unisacc", fixture) ||
+        cx_fmt(nested, sizeof nested, "%s/unit", project) ||
+        cx_fmt(store, sizeof store, "%s/reservations", fixture)) goto done;
+    if (mkdir_under(fixture, "unisacc") || mkdir_under(fixture, "reservations") ||
+        mkdir_under(project, "build") || mkdir_under(project, "unit") ||
+        put(fixture, "cxroot.tsv", "CXROOT1\n") ||
+        put(project, "cxroot.tsv", "CXROOT1\n") ||
+        put(project, "build/ext-package-pins.tsv", "# fixture\n") ||
+        put(project, "build/tlib-packages.tsv", "gx.a\t1.0.0\tPENDING\tunit\t-\t-\tfixture\n") ||
+        put(project, "unit/one.cx", "#pragma cx module one\nint gx_one(void) { return 1; }\n") ||
+        put(project, "sample.md", "Read `tracked.md` and `untracked.md`.\n") ||
+        put(project, "tracked.md", "# Tracked\n")) goto done;
+    {
+        char *stage[] = {"add", "--", "cxroot.tsv", "unisacc", 0};
+        if (pr_git(fixture, stage, found, sizeof found, 10) || pr_git(fixture, commit, found, sizeof found, 10)) {
+            sy_eprintf("check-prefix-relocation: %s\n", found);
+            goto done;
+        }
+    }
+    if (put(project, "untracked.md", "# Local only\n")) goto done;
+    /* Tests can run under a pre-commit hook; isolate its Git view from our private repo. */
+    sy_unsetenv("GIT_DIR");
+    sy_unsetenv("GIT_WORK_TREE");
+    sy_unsetenv("GIT_INDEX_FILE");
+    {
+        char *q[] = {"sh", launcher, bump, "--", "--query", "gx.a", "1.0.1", "--dir", store, "--owner", "fixture", 0};
+        char *d[] = {"sh", launcher, doc, "--", "--print", 0};
+        char *l[] = {"sh", launcher, layer, "--", "--bump", "gx.a", "--product", launcher, 0};
+        char *stage_unit[] = {"add", "--", "unisacc/unit/one.cx", 0};
+        fail |= !ckk_ok(project_root(fixture, found, sizeof found) == 1, "host-cxroot-is-not-unisacc");
+        rc = fixture_run(nested, q, &r);
+        fail |= !verdict(!rc && r.out && strstr(r.out, "HEAD=1.0.0\tNEXT=1.0.1\tVERDICT=next"), "nested-bump-reads-project-head", &r);
+        np_free(&r);
+        rc = fixture_run(project, d, &r);
+        fail |= !verdict(!rc && r.out && strstr(r.out, "\ttracked.md\t") && !strstr(r.out, "\tuntracked.md\t"), "doc-links-respect-prefix-index", &r);
+        np_free(&r);
+        if (put(project, "unit/one.cx", "#pragma cx module one\nint gx_one(void) { return 2; }\n")) { rc = 2; goto done; }
+        rc = fixture_run(project, l, &r);
+        fail |= !verdict(rc == 2 && r.out && strstr(r.out, "dirty-package-path\tunit/one.cx"), "layer-api-refuses-unstaged-prefix-unit", &r);
+        np_free(&r);
+        if (pr_git(fixture, stage_unit, found, sizeof found, 10)) { rc = 2; goto done; }
+        rc = fixture_run(project, l, &r);
+        fail |= !verdict(!rc && r.out && strstr(r.out, "BUMP\tgx.a\tadopt\t"), "layer-api-exports-staged-prefix-unit", &r);
+        np_free(&r);
+        fail |= !ckk_ok(large_package(project, launcher, layer), "layer-api-freeze-includes-unit-past-127");
+        fail |= repo_identity(src, fixture, project, launcher);
+        int bad = 0;
+        int checks = ckk_okcount(&bad);
+        sy_printf("CHECK_PREFIX_RELOCATION\tchecks=%d\tfailed=%d\n", checks, bad);
+    }
+    rc = fail ? 1 : 0;
+done:
+    np_free(&r);
+    sy_remove_all(fixture);
+    return rc;
+}

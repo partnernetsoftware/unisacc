@@ -28,10 +28,14 @@ static int bindings(void) {
         }
         for (i = 0; i < (int)(sizeof own / sizeof own[0]); i++)
             if (l99_fwdsym(own[i], tx_len(own[i], 32), targets[c])) return fail("legacy-own-binding");
-        sym = l99_fwdsym("clock_gettime", 13, targets[c]);
-        if (c == 2 || c == 3) {
-            if (!sym || !tx_eqz(sym, "clock_gettime")) return fail("darwin-clock-binding");
-        } else if (sym) return fail("clock-shim-not-host-export");
+        if (l99_fwdsym("clock_gettime", 13, targets[c])) return fail("clock-wrapper-not-export");
+        const char *wrapped[] = {"utimes", "dlopen", "dlsym", "dlclose", "getaddrinfo", "freeaddrinfo", "gai_strerror", "dlerror", "statfs"};
+        for (int j = 0; j < (int)(sizeof wrapped / sizeof wrapped[0]); j++) {
+            sym = l99_fwdsym(wrapped[j], tx_len(wrapped[j], 32), targets[c]);
+            int external = (c < 2 && !tx_eqz(wrapped[j], "statfs")) ||
+                           (c >= 4 && (tx_eqz(wrapped[j], "getaddrinfo") || tx_eqz(wrapped[j], "freeaddrinfo")));
+            if (external ? (!sym || !tx_eqz(sym, wrapped[j])) : sym != 0) return fail("darwin-libsystem-binding");
+        }
     }
     if (l99_fwdsym("clock_gettime", 13, "osx/arm64-extra")
         || l99_fwdsym("open", 4, "unknown") || l99_fwdsym("fcntl", 5, "lnx/x86_64"))
@@ -125,6 +129,47 @@ static int own_in_decls(void) {
     return 0;
 }
 
+static int darwin_split(void) {
+    char work[] = "/tmp/libc99posix-darwin-XXXXXX";
+    char obj[256], image[256];
+    char *targets[] = {"osx/x86_64", "osx/arm64"};
+    int failed = 0;
+    if (!mkdtemp(work)) return fail("darwin-temp");
+    if (cx_fmt(obj, sizeof obj, "%s/time.o", work) ||
+        cx_fmt(image, sizeof image, "%s/time.macho", work)) {
+        cx_rmtree(work);
+        return fail("darwin-path");
+    }
+    for (int i = 0; i < 2; i++) {
+        char *out = 0;
+        size_t n = 0;
+        char *cc[] = {"sh", "./unisacc.com", "-b", targets[i], "-I", "./include", "-c",
+                      "-funit", "tests/fixtures/darwin-libc.c", "-o", obj, 0};
+        char *ld[] = {"sh", "./unisacc.com", "-b", targets[i], obj, "-o", image, 0};
+        int rc = cx_runv_timeout(cc, 8, &out, &n);
+        if (!rc) {
+            free(out);
+            out = 0;
+            rc = cx_runv_timeout(ld, 8, &out, &n);
+        }
+        unsigned char magic[8];
+        const unsigned char *want = i ? (const unsigned char *)"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
+                                      : (const unsigned char *)"\xcf\xfa\xed\xfe\x07\x00\x00\x01";
+        int fd = sy_open_read(image);
+        int valid = fd >= 0 && !sy_read_full(fd, magic, sizeof magic) && !memcmp(magic, want, sizeof magic);
+        if (fd >= 0) sy_close(fd);
+        if (rc || !valid) {
+            sy_eprintf("check-libc99posix\tTARGET\t%s\trc=%d\n%s", targets[i], rc, out ? out : "");
+            failed = fail("darwin-libsystem-object-link");
+        }
+        free(out);
+        if (sy_exists(obj) == 1) sy_unlink(obj);
+        if (sy_exists(image) == 1) sy_unlink(image);
+    }
+    if (cx_rmtree(work)) return fail("darwin-cleanup");
+    return failed;
+}
+
 int main(void) {
     char *out;
     size_t n = 0;
@@ -143,6 +188,7 @@ int main(void) {
     if (bindings()) return 1;
     if (own_in_decls()) return 1;
     if (public_surface()) return 1;
+    if (darwin_split()) return 1;
     if (!bad) sy_printf("LIBC99POSIX\tok=1\tfailed=0\n");
     return bad;
 }

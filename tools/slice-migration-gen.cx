@@ -2,21 +2,38 @@
 #pragma unisa use sys.fs
 #pragma unisa use text.text
 #pragma unisa use cxlib.genkit
+#pragma cx use mem.heap
+#pragma cx use cxlib.receipt
+#pragma cx use sys.sha
 /* M10a: exec/facts/nn-migration-baseline/unit-text.tsv + exec/facts/nn-migration-baseline/slice-units.tsv -> plans/slice-nn-migration.md
    sh ./unisacc.com tools/slice-migration-gen.cx -- --write   regenerate the document
    sh ./unisacc.com tools/slice-migration-gen.cx -- --check   keys of both tables agree 1:1,
         every source file exists, and the document on disk equals the regenerated text.
+   --summary prints fact-derived progress without reading or writing the generated plan.
    Rules (data -> columns): thin layer = kind host | source under cx/sys, cx/mem, cx/text |
    cx/driver/{input,output}.cx | override 留切片.  Else UNBOUNDED->迁VM字节码, FINITE/TRANSFORM->迁表,
    MIXED/SYS-IO->先拆分后迁; override wins.  Batch: 迁表 1 (<=10KB, no sys use) else 2;
    先拆分后迁 2 (<10KB, no sys use, heap 0) else 3; VM 4.  Risk: 无界结构|递归|IO. */
 #define UNIT_TSV "exec/facts/nn-migration-baseline/unit-text.tsv"
 #define FACT_TSV "exec/facts/nn-migration-baseline/slice-units.tsv"
+#define TAPE_TSV "exec/facts/tape-units.tsv"
+#define PROGRESS_TSV "build/slice-progress.tsv"
+#define CHAIN_TSV "build/chain-facts.tsv"
+#define RECEIPTS_TSV "build/slice-receipts.tsv"
+#define GENERATORS_TSV "build/slice-receipt-generators.tsv"
 #define OUT_MD "plans/slice-nn-migration.md"
 #define MAXU 128
 #define STR 48
 #define USES 256
 #define DOC (1 << 18)
+
+enum { UNMEASURED, STAY, S3_GUEST, TABLE_MIGRATED, VM_BYTECODE, SPLIT_PENDING, STATUS_COUNT };
+static const char *STATUS_NAME[] = {"unmeasured", "stay", "s3-guest", "table-migrated", "vm-bytecode", "split-pending"};
+static int status_units[STATUS_COUNT];
+static int s3_units;
+static long status_bytes[STATUS_COUNT];
+static const char *TARGETS[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+enum { ALL_TARGETS = 63 };
 
 typedef struct {
     char key[STR], kind[STR], path[STR], mig[STR], sym[STR];
@@ -25,11 +42,18 @@ typedef struct {
     int lines, heap, rec;
     int thin, dest, batch, risks;      /* dest 0 留切片 1 迁表 2 迁VM字节码 3 先拆分后迁 */
     long score;
+    int status, tape_line, progress_line;
+    char evidence[256];
+    char tape_unit[STR], shell[160], guest[160], generator[160], rev[80];
+    int roots, tapes, seen, r1, r2, r3, r5, completion;
+    int guest_only;
+    char shell_sha[65], guest_sha[65];
 } U;
 static U u[MAXU];
 static int nu, nfact;
 static char doc[DOC];
 static int dn;
+static int input_line;
 static const char *DEST[4] = {"留切片", "迁表", "迁VM字节码", "先拆分后迁"};
 
 static int fail(const char *w, const char *k) { sy_eprintf("slice-migration-gen\tFAIL\t%s\t%s\n", w, k ? k : "-"); return 1; }
@@ -50,19 +74,22 @@ static int has_sys_use(const U *x) { return tx_find(x->uses, tx_len(x->uses, USE
 static int load(const char *path, int want, int (*row)(const char **, int *)) {
     size_t n = 0, i = 0;
     char *b = cx_read(path, &n);
-    const char *f[12]; int len[12];
+    const char *f[15]; int len[15], rc = 0;
     if (!b) return fail("read", path);
+    input_line = 0;
     while (i < n) {
         size_t e = i;
         while (e < n && b[e] != '\n') e++;
         b[e] = 0;
+        input_line++;
         if (e > i && b[i] != '#') {
-            if (split(b + i, (int)(e - i), f, len, want)) return fail("fields", path);
-            if (row(f, len)) return 1;
+            if (split(b + i, (int)(e - i), f, len, want)) { rc = fail("fields", path); break; }
+            if (row(f, len)) { rc = 1; break; }
         }
         i = e + 1;
     }
-    return 0;
+    mm_free(b);
+    return rc;
 }
 static int unit_row(const char **f, int *len) {
     U *x;
@@ -91,6 +118,184 @@ static int fact_row(const char **f, int *len) {
     if (sy_access(x->src, 0) != 0) return fail("source-missing", x->src);
     nfact++;
     return 0;
+}
+
+static int tape_row(const char **f, int *len) {
+    char key[STR];
+    if (input_line == 1 && tx_same(f[1], len[1], "root_key", 8)) return 0;
+    if (df_cpy(key, STR, f[1], len[1])) return fail("tape-key", TAPE_TSV);
+    int i = find(key);
+    if (i < 0) return 0; /* New guests need not be present in the frozen .text baseline. */
+    if (u[i].tape_line) return fail("tape-duplicate", key);
+    u[i].tape_line = -input_line;
+    for (int j = 9; j < 15; j++) if (!tx_same(f[j], len[j], "S3", 2)) return 0;
+    u[i].tape_line = input_line;
+    if (df_cpy(u[i].tape_unit, STR, f[0], len[0]) ||
+        df_cpy(u[i].shell, sizeof u[i].shell, f[2], len[2]) ||
+        df_cpy(u[i].guest, sizeof u[i].guest, f[3], len[3])) return fail("tape-path", key);
+    return 0;
+}
+
+static int progress_row(const char **f, int *len) {
+    char key[STR];
+    if (df_cpy(key, STR, f[0], len[0])) return fail("progress-key", PROGRESS_TSV);
+    int i = find(key);
+    if (i < 0 || u[i].thin || u[i].progress_line) return fail("progress-unit", key);
+    if (!tx_same(f[1], len[1], "split-pending", 13)) return fail("completion-requires-receipt", key);
+    U *x = &u[i];
+    if (!len[2] || f[2][0] == '/' || df_cpy(x->evidence, sizeof x->evidence, f[2], len[2]) ||
+        tx_find(x->evidence, len[2], "..", 2) >= 0 || sy_exists(x->evidence) != 1)
+        return fail("progress-evidence", key);
+    x->status = SPLIT_PENDING;
+    x->progress_line = input_line;
+    return 0;
+}
+
+static int target_of(const char *s, int n) {
+    for (int i = 0; i < 6; i++) if (tx_same(s, n, TARGETS[i], tx_len(TARGETS[i], 16))) return i;
+    return -1;
+}
+
+static int chain_row(const char **f, int *len) {
+    int root = tx_same(f[0], len[0], "root_target", 11);
+    if (!root && !tx_same(f[0], len[0], "tape_unit", 9)) return 0;
+    int n = (int)tx_chr(f[1], len[1], ':');
+    char key[STR];
+    if (n < 0 || df_cpy(key, STR, f[1] + n + 1, len[1] - n - 1)) return 0;
+    int i = find(key), t = target_of(f[1], n);
+    if (i < 0 || t < 0 || u[i].tape_line <= 0) return 0;
+    U *x = &u[i];
+    const char *want = root ? x->shell : x->tape_unit;
+    int *mask = root ? &x->roots : &x->tapes;
+    if (!tx_same(f[2], len[2], want, tx_len(want, 160)) || (*mask & (1 << t)))
+        return fail("conflicting-chain-root", key);
+    *mask |= 1 << t;
+    return 0;
+}
+
+static int generator_row(const char **f, int *len) {
+    char key[STR];
+    if (df_cpy(key, STR, f[0], len[0])) return fail("generator-key", GENERATORS_TSV);
+    int i = find(key);
+    if (i < 0 || u[i].tape_line <= 0 || u[i].generator[0] ||
+        !tx_prefix(f[1], len[1], "tools/", 6) || tx_find(f[1], len[1], "..", 2) >= 0 ||
+        df_cpy(u[i].generator, sizeof u[i].generator, f[1], len[1])) return fail("generator-row", key);
+    if (tx_same(f[2], len[2], "--guest-only", 12)) u[i].guest_only = 1;
+    else if (!tx_same(f[2], len[2], "-", 1)) return fail("generator-check-scope", key);
+    return 0;
+}
+
+static int source_hash(const char *path, char hex[65]) {
+    size_t n = 0;
+    char *b = cx_read(path, &n);
+    int rc = !b || sy_sha256_hex(b, (long)n, hex);
+    mm_free(b);
+    return rc;
+}
+
+static void check_generator(U *x) {
+    size_t n = 0;
+    char *b = cx_read(x->guest, &n), marker[192], *report = 0;
+    long e = b ? tx_chr(b, (long)n, '\n') : -1;
+    if (e > 0 && !cx_fmt(marker, sizeof marker, "/* generated by %s; do not edit. */", x->generator) &&
+        tx_same(b, e, marker, tx_len(marker, sizeof marker))) {
+        char *av[] = {"sh", "./unisacc.com", x->generator, "--", "--check",
+                      x->guest_only ? "--guest-only" : 0, 0};
+        x->r2 = cx_runv_timeout(av, 30, &report, &n) == 0;
+    }
+    mm_free(report);
+    mm_free(b);
+}
+
+static int receipt_row(const char **f, int *len) {
+    char cell[10][512];
+    for (int j = 0; j < 10; j++) if (df_cpy(cell[j], sizeof cell[j], f[j], len[j]) || !len[j])
+        return fail("receipt-field", RECEIPTS_TSV);
+    int i = find(cell[0]), t = target_of(cell[1], len[1]);
+    if (i < 0 || t < 0 || u[i].thin || u[i].tape_line <= 0) return fail("receipt-unit-target", cell[0]);
+    U *x = &u[i];
+    int st = tx_eqz(cell[2], "table-migrated") ? TABLE_MIGRATED : tx_eqz(cell[2], "vm-bytecode") ? VM_BYTECODE : 0;
+    int bit = 1 << t;
+    long now = len[7] <= 10 ? num(cell[7], len[7]) : -1;
+    if (!st || (x->completion && x->completion != st) || (x->seen & bit) || now <= 0 ||
+        (x->rev[0] && !tx_eqz(x->rev, cell[3])) || df_cpy(x->rev, sizeof x->rev, cell[3], len[3]))
+        return fail("receipt-duplicate-or-mixed-identity", cell[0]);
+    x->completion = st;
+    x->seen |= bit;
+    if ((!x->shell_sha[0] && source_hash(x->shell, x->shell_sha)) ||
+        (!x->guest_sha[0] && source_hash(x->guest, x->guest_sha))) return 0;
+    rc_expect_t expect = {0};
+    rc_verified_t verified = {0};
+    expect.unit = cell[0]; expect.target = cell[1]; expect.rev = cell[3]; expect.run_id = cell[4];
+    expect.candidate_sha = cell[5]; expect.inputs_sha = cell[6]; expect.now_ts = now;
+    expect.output_path = cell[9]; expect.producer = "slice-native-verify"; expect.purpose = "slice-nn";
+    expect.max_age_s = 86400; expect.expect_verdict = "PASS";
+    if (!rc_verify_out(cell[8], &expect, &verified)) {
+        const char *val[6]; int width[6];
+        char *out = (char *)verified.output_bytes;
+        long n = verified.output_len;
+        if (n > 0 && out[n - 1] == '\n') n--;
+        if (n > 0 && n < 512 && tx_chr(out, n, '\n') < 0 && !split(out, (int)n, val, width, 6) &&
+            tx_same(val[0], width[0], x->shell_sha, 64) && tx_same(val[1], width[1], x->guest_sha, 64)) {
+            if (tx_same(val[2], width[2], "0", 1)) x->r1 |= bit;
+            long cases = width[3] <= 9 ? num(val[3], width[3]) : -1;
+            if (cases > 0 && tx_same(val[3], width[3], val[4], width[4])) x->r3 |= bit;
+            if (tx_same(val[5], width[5], "PASS", 4)) x->r5 |= bit;
+        }
+    }
+    rc_verified_free(&verified);
+    return 0;
+}
+
+static void receipt_missing(const U *x, char out[24]) {
+    cx_fmt(out, 24, "%s%s%s%s",
+        x->roots == ALL_TARGETS && x->tapes == ALL_TARGETS && x->r1 == ALL_TARGETS ? "" : " R1",
+        x->r2 ? "" : " R2", x->r3 == ALL_TARGETS ? "" : " R3", x->r5 == ALL_TARGETS ? "" : " R5");
+}
+
+static void count_status(void) {
+    for (int i = 0; i < nu; i++) {
+        U *x = &u[i];
+        if (!x->thin && x->tape_line > 0) s3_units++;
+        if (!x->progress_line) x->status = x->thin ? STAY : x->tape_line > 0 ? S3_GUEST : UNMEASURED;
+        if (!x->thin && x->seen == ALL_TARGETS) {
+            char missing[24];
+            receipt_missing(x, missing);
+            if (!missing[0]) x->status = x->completion;
+        }
+        status_units[x->status]++;
+        status_bytes[x->status] += x->text;
+    }
+}
+
+static void summary(void) {
+    long baseline = 0;
+    for (int i = 0; i < nu; i++) if (!u[i].thin) baseline += u[i].text;
+    sy_printf("SLICE_NN units=%d/%d s3=%d table=%d vm=%d bytes_migrated=%ld/%ld unmeasured=%d\n",
+        status_units[TABLE_MIGRATED] + status_units[VM_BYTECODE], nu - status_units[STAY],
+        s3_units, status_units[TABLE_MIGRATED], status_units[VM_BYTECODE],
+        status_bytes[TABLE_MIGRATED] + status_bytes[VM_BYTECODE], baseline, status_units[UNMEASURED]);
+}
+
+static void put_status(const U *x) {
+    put(" | "); put(STATUS_NAME[x->status]); put(" | ");
+    if (x->status == TABLE_MIGRATED || x->status == VM_BYTECODE) {
+        put("`slice-receipts.tsv` 同键六目标");
+    } else if (x->progress_line) {
+        put("`slice-progress.tsv:"); putn(x->progress_line); put("` `"); put(x->evidence); put("`");
+    } else if (x->status == S3_GUEST) {
+        put("`tape-units.tsv:"); putn(x->tape_line); put("`");
+    } else if (x->status == STAY) {
+        put("`unit-text.tsv` / `slice-units.tsv` 同键留切片");
+    } else {
+        put("`slice-progress.tsv` 无证明；无六目标 S3 记录");
+    }
+    if (!x->thin && x->status != TABLE_MIGRATED && x->status != VM_BYTECODE) {
+        char missing[24];
+        receipt_missing(x, missing);
+        put("；缺"); put(missing);
+    }
+    put(" |\n");
 }
 
 static void classify(U *x) {
@@ -158,7 +363,7 @@ static void gen(void) {
     int i, j, cnt[4] = {0, 0, 0, 0}, bcnt[5] = {0, 0, 0, 0, 0}; long tsum[4] = {0, 0, 0, 0}, total = 0;
     int order[MAXU];
     dn = 0; doc[0] = 0;
-    for (i = 0; i < nu; i++) { classify(&u[i]); cnt[u[i].dest]++; tsum[u[i].dest] += u[i].text; total += u[i].text; bcnt[u[i].batch]++; }
+    for (i = 0; i < nu; i++) { cnt[u[i].dest]++; tsum[u[i].dest] += u[i].text; total += u[i].text; bcnt[u[i].batch]++; }
     put("# 切片逻辑 NN 化迁移清单(M10a)\n\n");
     put("生成物:`sh ./unisacc.com tools/slice-migration-gen.cx -- --write`;校验 `--check`。输入 `exec/facts/nn-migration-baseline/unit-text.tsv`(.text 估量,切片 lnx/x86_64)+ `exec/facts/nn-migration-baseline/slice-units.tsv`(源文件、use 依赖、堆/递归事实、显式覆盖)。手改本文件会被 `--check` 拒绝;改事实表再生成。\n\n");
     put("方向(项目所有者 2026-11-07):六个 ISA 切片全部保留;切片内逻辑迁为 NN(事实表→生成器→网/执行器字节码);切片只留 FFI/dl/host syscall/ABI 薄层。体积下降是结果不是手段。\n\n");
@@ -166,6 +371,13 @@ static void gen(void) {
     put("合计:"); putn(nu); put(" 单元,.text "); putn(total); put(" 字节。");
     for (i = 0; i < 4; i++) { put(i ? ";" : "");  put(DEST[i]); put(" "); putn(cnt[i]); put(" 单元/"); putn(tsum[i]); put(" 字节"); }
     put("。批次 1/2/3/4 = "); putn(bcnt[1]); put("/"); putn(bcnt[2]); put("/"); putn(bcnt[3]); put("/"); putn(bcnt[4]); put("。\n\n");
+    put("### 事实状态\n\nS3 运行位置不计作完成。`slice-receipts.tsv` 的六目标证据须通过 R1 链片只留壳、R2 guest 生成校验、R3 金标全通过、R5 资源门；每行列出未通过的门。尺寸不设门槛，下表字节仅为基线归属。\n\n");
+    put("| 状态 | 单元 | 基线 .text 字节 |\n|---|---:|---:|\n");
+    for (i = 0; i < STATUS_COUNT; i++) {
+        put("| "); put(STATUS_NAME[i]); put(" | "); putn(status_units[i]);
+        put(" | "); putn(status_bytes[i]); put(" |\n");
+    }
+    put("\n");
     {
         long old_u = 81, old_t = 1845680, du = nu - old_u, dt = total - old_t;
         put("对照(2026-11-07 旧基线 `88f265cc17` 的历史路径 `plans/unit-text.tsv`):");
@@ -175,16 +387,18 @@ static void gen(void) {
         if (dt >= 0) put("+"); putn(dt); put(" 字节)。\n\n");
     }
 
-    put("## 1. 薄层边界清单(留切片)\n\n| 单元 | 源文件 | 现 .text | 分类 | 说明 |\n|---|---|---:|---|---|\n");
+    put("## 1. 薄层边界清单(留切片)\n\n| 单元 | 源文件 | 现 .text | 分类 | 说明 | 状态 | 证据 |\n|---|---|---:|---|---|---|---|\n");
     for (i = 0; i < nu; i++) if (u[i].thin) {
-        put("| "); put(u[i].key); put(" | `"); put(u[i].src); put("` | "); putn(u[i].text); put(" | "); put(u[i].mig); put(" | "); put(u[i].note); put(" |\n");
+        put("| "); put(u[i].key); put(" | `"); put(u[i].src); put("` | "); putn(u[i].text); put(" | "); put(u[i].mig); put(" | "); put(u[i].note);
+        put_status(&u[i]);
     }
     put("\n薄层终态合同:sy_*/mm_*/tx_* 原语签名表 + 六目标实现状态,见 `cx/sys/README.md`;冻结后新增原语只走 L0。`cx/driver/sys`、`cx/driver/mem` 为指向 `cx/sys`、`cx/mem` 的目录软链,没有物理副本;L1 边界收敛(trace/net/reaper 移出 L0)是本清单的前置清理。\n\n");
 
-    put("## 2. 迁移清单(非薄层)\n\n| 单元 | 现 .text | 分类 | 建议去向 | 依赖(前三) | 风险 | 批次 | 备注 |\n|---|---:|---|---|---|---|---:|---|\n");
+    put("## 2. 迁移清单(非薄层)\n\n| 单元 | 现 .text | 分类 | 建议去向 | 依赖(前三) | 风险 | 批次 | 备注 | 状态 | 证据 |\n|---|---:|---|---|---|---|---:|---|---|---|\n");
     for (i = 0; i < nu; i++) if (!u[i].thin) {
         put("| "); put(u[i].key); put(" `"); put(u[i].src); put("` | "); putn(u[i].text); put(" | "); put(u[i].mig); put(" | "); put(DEST[u[i].dest]);
-        put(" | "); put_deps(&u[i]); put(" | "); put_risk(&u[i]); put(" | "); putn(u[i].batch); put(" | "); put(u[i].note); put(" |\n");
+        put(" | "); put_deps(&u[i]); put(" | "); put_risk(&u[i]); put(" | "); putn(u[i].batch); put(" | "); put(u[i].note);
+        put_status(&u[i]);
     }
 
     put("\n## 3. 前 10 个最适合先迁的单元(收益/风险)\n\n评分 = .text ÷ (1 + 2×风险项数),仅计「迁表」「先拆分后迁」且批次 ≤2;m14 为 M10c 试点钉首位。\n\n| # | 单元 | .text | 去向 | 风险 | 最小验收 |\n|---|---|---:|---|---|---|\n");
@@ -203,7 +417,7 @@ static void gen(void) {
     put("- CX→执行器字节码编译路线(VM):UNBOUNDED 单元(asmtext/cxmod/source_frame/tapegate/tapelink/runcache 等)需要把 CX 子集编成执行器程序;缺:稀疏内存上的结构体/数组寻址、调用约定、字符串原语映射到 tx_*。M10e 只出备忘与一个有界子程序实测。\n");
     put("- 执行器资源合同(见 §5):具名可恢复 OOM、输入长度/属性乘加溢出拒绝、动作/字节预算与取消点。\n");
     put("- 壳/逻辑拆分接口表:MIXED 单元拆成 IO 壳(留切片)与纯子程序,接口(参数/返回/所有权)以事实表固定并由生成器出两侧桩。\n");
-    put("- 度量:每单元迁移收据需 6 片 .text 减量、pkg 增量、APE 总字节、E2·stream 墙时冷/热各 ≥3 样本;缺项标 UNMEASURED(现 tools 无逐单元收据生成器)。\n");
+    put("- 度量:记录候选六片 .text、pkg、APE 总字节及冷/热墙时可辅助优化；不按尺寸决定是否迁移。\n");
 
     put("\n## 5. 与 M10b(执行器资源合同门)的依赖\n\n");
     put("- 批次 1(迁表,FINITE/小 TRANSFORM)不依赖 M10b:网为有界一热查表,不触发执行器动态分配增长;但验收仍要跑在现执行器上,OOM 退出为 panic 时失败不可区分,收据须记「执行器合同未门禁」。\n");
@@ -216,12 +430,20 @@ static void gen(void) {
 int main(int argc, char **argv) {
     int write = argc == 2 && tx_eqz(argv[1], "--write"), check = argc == 2 && tx_eqz(argv[1], "--check");
     int i;
-    if (!write && !check) { sy_eprintf("slice-migration-gen\tusage\t--check|--write\n"); return 2; }
+    int show = argc == 2 && tx_eqz(argv[1], "--summary");
+    if (!write && !check && !show) { sy_eprintf("slice-migration-gen\tusage\t--check|--write|--summary\n"); return 2; }
     if (load(UNIT_TSV, 7, unit_row)) return 1;
     if (load(FACT_TSV, 9, fact_row)) return 1;
     if (!nu) return fail("row-count", UNIT_TSV);
     for (i = 0; i < nu; i++) if (!u[i].src[0]) return fail("unit-without-fact", u[i].key);
     if (nfact != nu) return fail("fact-count", FACT_TSV);
+    for (i = 0; i < nu; i++) classify(&u[i]);
+    if (load(TAPE_TSV, 15, tape_row) || load(PROGRESS_TSV, 3, progress_row)) return 1;
+    if (load(CHAIN_TSV, 3, chain_row) || load(GENERATORS_TSV, 3, generator_row) ||
+        load(RECEIPTS_TSV, 10, receipt_row)) return 1;
+    for (i = 0; i < nu; i++) if (u[i].generator[0]) check_generator(&u[i]);
+    count_status();
+    if (show) { summary(); return 0; }
     gen();
     if (write) {
         if (cx_write(OUT_MD, doc, (size_t)dn)) return fail("write", OUT_MD);
