@@ -1,0 +1,113 @@
+/* tools/check-cxmod-deps-same.cx -- 4-case falsifier for cxm_deps_same package-root fallback.
+ * Compiles src/cxmod.c with -DCXM_HOST_REALPATH and tests cxm_deps_same() directly on:
+ *   (1) sysx.poll + sys.net (tools/sysx/poll.cx vs cx/sys/poll.cx) -> 1 (PASS)
+ *   (2) sys.poll + sysx.net (cx/sys/poll.cx vs ext/sysx/poll.cx) -> 1 (PASS)
+ *   (3) both spellings in one unit (tools/sys/poll.cx vs tools/sysx/poll.cx) -> 1 (PASS)
+ *   (4) two lexical entries with genuinely different dep resolution (d1/m.cx vs d2/m.cx) -> 0 (REFUSE 'two lexical entries')
+ */
+#pragma cx use cxlib.netpack
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+static int g_fail;
+static void ck(int ok, const char *name) {
+    sy_printf("%s\tcheck-cxmod-deps-same.%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) g_fail++;
+}
+
+int main(void) {
+    char dir[4400], hsrc[4400], hbin[4400], cmd[8192], why[256];
+    if (cx_fmt(dir, sizeof dir, "/tmp/ck-cxm-deps-%d", (int)sy_pid())) return 2;
+    (void)cx_fmt(cmd, sizeof cmd, "rm -rf '%s' && mkdir -p '%s/d1' '%s/d2'", dir, dir, dir);
+    { char *av[] = {"sh", "-c", cmd, 0}; np_result r = {0}; (void)np_run(av, 0, 0, 15, &r, why, sizeof why); np_free(&r); }
+
+    (void)cx_fmt(hsrc, sizeof hsrc, "%s/harness.c", dir);
+    (void)cx_fmt(hbin, sizeof hbin, "%s/harness", dir);
+    const char *hc =
+        "#include <stdio.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "#include <unistd.h>\n"
+        "#include <fcntl.h>\n"
+        "#include <sys/stat.h>\n"
+        "int cxm_say(int fd, char *s, int n) { return (int)write(fd, s, (size_t)n); }\n"
+        "int cxm_rd(char *p, char *b, int cap) {\n"
+        "  int fd = open(p, O_RDONLY); if (fd < 0) return -1;\n"
+        "  int n = 0, r; while (n < cap && (r = (int)read(fd, b + n, (size_t)(cap - n))) > 0) n += r;\n"
+        "  close(fd); return r < 0 ? -3 : n;\n"
+        "}\n"
+        "int cxm_wr(char *p, char *b, int n) { (void)p; (void)b; (void)n; return 0; }\n"
+        "#include \"src/cxmod.c\"\n"
+        "int main(int argc, char **argv) {\n"
+        "  if (argc < 3) return 2;\n"
+        "  int same = cxm_deps_same(argv[1], argv[2]);\n"
+        "  printf(\"DEPS_SAME=%d\\n\", same);\n"
+        "  return same ? 0 : 1;\n"
+        "}\n";
+    if (sy_write_atomic(hsrc, hc, tx_len(hc, 4096), 0644)) return 2;
+    {
+        char *av[] = {"cc", "-DCXM_HOST_REALPATH", "-I.", "-Isrc", hsrc, "-o", hbin, 0};
+        np_result r = {0};
+        int tr = np_run(av, ".", 0, 30, &r, why, sizeof why);
+        int ok = !tr && r.rc == 0;
+        if (!ok && r.err) sy_eprintf("%s\n", r.err);
+        np_free(&r);
+        if (!ok) { sy_eprintf("check-cxmod-deps-same: harness build failed\n"); return 2; }
+    }
+
+    /* Case 1: sysx.poll + sys.net -> tools/sysx/poll.cx vs cx/sys/poll.cx */
+    {
+        char *av[] = {hbin, "tools/sysx/poll.cx", "cx/sys/poll.cx", 0};
+        np_result r = {0};
+        int tr = np_run(av, ".", 0, 10, &r, why, sizeof why);
+        ck(!tr && r.rc == 0 && r.out && strstr(r.out, "DEPS_SAME=1") != 0, "sysx-poll-plus-sys-net");
+        np_free(&r);
+    }
+    /* Case 2: sys.poll + sysx.net -> cx/sys/poll.cx vs ext/sysx/poll.cx */
+    {
+        char *av[] = {hbin, "cx/sys/poll.cx", "ext/sysx/poll.cx", 0};
+        np_result r = {0};
+        int tr = np_run(av, ".", 0, 10, &r, why, sizeof why);
+        ck(!tr && r.rc == 0 && r.out && strstr(r.out, "DEPS_SAME=1") != 0, "sys-poll-plus-sysx-net");
+        np_free(&r);
+    }
+    /* Case 3: both spellings in one unit -> tools/sys/poll.cx vs tools/sysx/poll.cx */
+    {
+        char *av[] = {hbin, "tools/sys/poll.cx", "tools/sysx/poll.cx", 0};
+        np_result r = {0};
+        int tr = np_run(av, ".", 0, 10, &r, why, sizeof why);
+        ck(!tr && r.rc == 0 && r.out && strstr(r.out, "DEPS_SAME=1") != 0, "both-spellings-in-one-unit");
+        np_free(&r);
+    }
+    /* Case 4: two lexical entries pointing to same symlinked file whose relative dep differs -> MUST REFUSE (DEPS_SAME=0) */
+    {
+        char f_real[4400], f_dep1[4400], f_dep2[4400], f_link[4400];
+        (void)cx_fmt(f_real, sizeof f_real, "%s/d1/m.cx", dir);
+        (void)cx_fmt(f_dep1, sizeof f_dep1, "%s/d1/dep.cx", dir);
+        (void)cx_fmt(f_dep2, sizeof f_dep2, "%s/d2/dep.cx", dir);
+        (void)cx_fmt(f_link, sizeof f_link, "%s/d2/m.cx", dir);
+        const char *m_src = "#pragma unisa module m\n#pragma unisa use dep\nint m_fn(void){return dep_v();}\n";
+        const char *d1_src = "#pragma unisa module dep\nint dep_v(void){return 1;}\n";
+        const char *d2_src = "#pragma unisa module dep\nint dep_v(void){return 2;}\n";
+        (void)sy_write_atomic(f_real, m_src, tx_len(m_src, 512), 0644);
+        (void)sy_write_atomic(f_dep1, d1_src, tx_len(d1_src, 512), 0644);
+        (void)sy_write_atomic(f_dep2, d2_src, tx_len(d2_src, 512), 0644);
+        (void)cx_fmt(cmd, sizeof cmd, "ln -s '%s' '%s'", f_real, f_link);
+        { char *av[] = {"sh", "-c", cmd, 0}; np_result r = {0}; (void)np_run(av, 0, 0, 10, &r, why, sizeof why); np_free(&r); }
+        char *av[] = {hbin, f_real, f_link, 0};
+        np_result r = {0};
+        int tr = np_run(av, dir, 0, 10, &r, why, sizeof why);
+        ck(!tr && r.rc == 1 && r.out && strstr(r.out, "DEPS_SAME=0") != 0, "differing-dep-still-refused");
+        np_free(&r);
+    }
+
+    (void)cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", dir);
+    { char *av[] = {"sh", "-c", cmd, 0}; np_result r = {0}; (void)np_run(av, 0, 0, 15, &r, why, sizeof why); np_free(&r); }
+    sy_printf("check-cxmod-deps-same failed=%d\n", g_fail);
+    if (g_fail) return 1;
+    sy_printf("CHECK_CXMOD_DEPS_SAME_OK\n");
+    return 0;
+}
