@@ -3,7 +3,7 @@
  *   sh ./unisacc.com tools/check-m1-bootstrap-dag.cx --
  *
  * Verifies:
- *   (1) release-build p3 --embed-tape DIR injects the 3 deterministic tape/lnx-x86_64/* F records
+ *   (1) release-build p3 --embed-tape DIR injects the fact-derived set of tape F records
  *       (codec=0, rawlen==len, real IEEE CRC32) into the single sealed P4 package without touching
  *       coexisting non-tape resources;
  *   (2) Fail-closed refusals: missing one tape file, manifest SHA mismatch, and P3 downgrade
@@ -61,6 +61,128 @@ static int run_cmd(char **v, char *out, long cap) {
     return rc;
 }
 
+typedef struct {
+    char name[128];
+    int seen;
+} TapeKey;
+
+/* At most two new keys per route row, plus the x86_64 engine. */
+static int expect_key(TapeKey *keys, int *n, const char *name) {
+    for (int i = 0; i < *n; i++) if (tx_eqz(keys[i].name, name)) return 0;
+    if (tx_copy(keys[*n].name, sizeof keys[*n].name, name, strlen(name) + 1)) return -1;
+    (*n)++;
+    return 0;
+}
+
+static int expect_tape(TapeKey *keys, int *n) {
+    char key[128];
+    if (!cf_tu_count_for("lnx/x86_64") || expect_key(keys, n, "tape/lnx-x86_64/tapemode.so")) return -1;
+    for (int i = 0; i < cf_tu_count(); i++) {
+        const char *target = cf_tu_target(i), *unit = cf_tu_unit(i);
+        const char *slash = target ? strchr(target, '/') : 0;
+        if (!slash || !unit ||
+            cx_fmt(key, sizeof key, "tape/%.*s-%s/manifest.tsv", (int)(slash - target), target, slash + 1) ||
+            expect_key(keys, n, key) ||
+            cx_fmt(key, sizeof key, "tape/common/%s.tapeslice", unit) ||
+            expect_key(keys, n, key)) return -1;
+    }
+    return 0;
+}
+
+static int tape_input(const char *dir, const char *bad, const TapeKey *keys, int n) {
+    const char so[] = "ELF-fake-tapemode-body-g2", slice[] = "UTAPEBIN-fake-slice-body-g2";
+    char p[700], row[256], so_sha[65], slice_sha[65];
+    if (sy_sha256_hex(so, sizeof so - 1, so_sha) || sy_sha256_hex(slice, sizeof slice - 1, slice_sha) ||
+        cx_fmt(p, sizeof p, "%s/tapemode.so", dir) || cx_write(p, so, sizeof so - 1) ||
+        cx_fmt(p, sizeof p, "%s/tapemode.so", bad) || cx_write(p, so, sizeof so - 1) ||
+        cx_fmt(p, sizeof p, "%s/manifest.tsv", dir)) return -1;
+    int fd = sy_open_new(p, 0600);
+    if (fd < 0) return -1;
+    int err = cx_fmt(row, sizeof row, "tapemode.so\t%s\t%ld\n", so_sha, (long)sizeof so - 1) ||
+              sy_write_all(fd, row, strlen(row));
+    for (int k = 0; !err && k < n; k++) {
+        if (!tx_prefix(keys[k].name, strlen(keys[k].name), "tape/common/", 12)) continue;
+        const char *leaf = keys[k].name + 12;
+        err = cx_fmt(p, sizeof p, "%s/%s", dir, leaf) || cx_write(p, slice, sizeof slice - 1);
+        if (!err && !tx_eqz(leaf, "m53.tapeslice"))
+            err = cx_fmt(p, sizeof p, "%s/%s", bad, leaf) || cx_write(p, slice, sizeof slice - 1);
+    }
+    for (int i = 0; !err && i < cf_tu_count(); i++) {
+        if (!tx_eqz(cf_tu_target(i), "lnx/x86_64")) continue;
+        err = cx_fmt(row, sizeof row, "%s.tapeslice\t%s\t%ld\n",
+                     cf_tu_unit(i), slice_sha, (long)sizeof slice - 1) || sy_write_all(fd, row, strlen(row));
+    }
+    if (sy_close(fd)) err = 1;
+    if (err || cx_fmt(p, sizeof p, "%s/manifest.tsv", dir)) return -1;
+    size_t len = 0;
+    char *manifest = cx_read(p, &len);
+    err = !manifest || cx_fmt(p, sizeof p, "%s/manifest.tsv", bad) || cx_write(p, manifest, len);
+    mm_free(manifest);
+    return err ? -1 : 0;
+}
+
+static int tape_exact(const char *path, TapeKey *keys, int n, int require_keep, const char *dir) {
+    size_t len = 0;
+    char *blob = cx_read(path, &len);
+    PackageFooter pf;
+    CxPackageDecode dec = {0};
+    int ok = 0, keep = 0;
+    if (!blob || !packagefooter_locate_bytes((const unsigned char *)blob, (long)len, &pf)) goto done;
+    const unsigned char *pb = (const unsigned char *)blob + pf.package_offset;
+    dec.allocate = pk_alloc;
+    dec.release = pk_free;
+    if (cxpk_decode(&dec, pb, pf.package_length)) goto done;
+    if (dec.package.ver != 4) goto release;
+    for (int k = 0; k < n; k++) keys[k].seen = 0;
+    for (int i = 0; i < dec.package.nr; i++) {
+        const CxPackageResource *r = &dec.package.res[i];
+        const char *name = (const char *)(pb + r->name);
+        if (tx_same(name, r->n, "keep", 4)) keep = 1;
+        if (!tx_prefix(name, r->n, "tape/", 5) || tx_prefix(name, r->n, "tape/executor/", 14)) continue;
+        int k;
+        for (k = 0; k < n; k++) if (tx_same(name, r->n, keys[k].name, strlen(keys[k].name))) break;
+        if (k == n || keys[k].seen || r->codec != 0 || r->len <= 0 || r->rawlen != r->len ||
+            crc32_of((const char *)(pb + r->data), r->len) != r->crc) {
+            sy_eprintf("m1-bootstrap-dag: REFUSE unexpected, duplicate or invalid F key=%.*s\n", r->n, name);
+            goto release;
+        }
+        keys[k].seen = 1;
+        /* The optional directory is the flat x86_64 input. Portable manifests
+         * may have been synthesized by the packer and are checked above. */
+        if (dir && dir[0] && (tx_prefix(name, r->n, "tape/lnx-x86_64/", 16) ||
+                             tx_prefix(name, r->n, "tape/common/", 12))) {
+            char p[700];
+            size_t size = 0;
+            const char *leaf = strrchr(keys[k].name, '/') + 1;
+            char *bytes = cx_fmt(p, sizeof p, "%s/%s", dir, leaf) ? 0 : cx_read(p, &size);
+            int same = bytes && size == (size_t)r->len && mm_same(bytes, pb + r->data, r->len);
+            mm_free(bytes);
+            if (!same) {
+                sy_eprintf("m1-bootstrap-dag: REFUSE fixture bytes differ for F key=%s\n", keys[k].name);
+                goto release;
+            }
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        if (keys[k].seen) continue;
+        sy_eprintf("m1-bootstrap-dag: REFUSE missing F key=%s\n", keys[k].name);
+        goto release;
+    }
+    ok = !require_keep || keep;
+release:
+    cxpl_release(&dec.package, pk_free);
+done:
+    mm_free(blob);
+    return ok;
+}
+
+static int setup_fail(TapeKey *keys, const char *tmp, const char *reason) {
+    mm_free(keys);
+    if (tmp) (void)sy_remove_all(tmp);
+    sy_eprintf("m1-bootstrap-dag: REFUSE fixture-setup reason=%s\n", reason);
+    return 2;
+}
+
 int main(int argc, char **argv) {
     const char *verify_ape = 0, *expect_tape_dir = 0;
     for (int ai = 1; ai < argc; ai++) {
@@ -69,12 +191,12 @@ int main(int argc, char **argv) {
     }
     char tmp[512], fxroot[600], inc[640], tdir[640], tbad[640], p[700];
     char src_p3[640], out_p4[640], out_bad[640], ape_a[640], ape_b[640], out[16384];
-    char so_sha[65], sl_sha[65], mf[512];
-    const char *so_body = "ELF-fake-tapemode-body-g2";
-    const char *sl_body = "UTAPEBIN-fake-m53-body-g2";
+    int nkeys = 0;
+    TapeKey *keys = mm_alloc((2L * cf_tu_count() + 1) * sizeof *keys);
+    if (!keys || expect_tape(keys, &nkeys)) return setup_fail(keys, 0, "tape-facts");
     const char *flat_body = "/* fixture cx-flat.h */\n";
     const char *bare_p3 = "P 3 1 1 1\nD r s in out 0\nM 1 1 1 0\nAF 4 5\nkeephello";
-    if (sy_mkdtemp(sy_tmpdir(), "m1-g2-", tmp, sizeof tmp) != 0) return 2;
+    if (sy_mkdtemp(sy_tmpdir(), "m1-g2-", tmp, sizeof tmp)) return setup_fail(keys, 0, "temp-dir");
     if (cx_fmt(fxroot, sizeof fxroot, "%s/root", tmp) ||
         cx_fmt(inc, sizeof inc, "%s/include", fxroot) ||
         cx_fmt(tdir, sizeof tdir, "%s/tape-ok", tmp) ||
@@ -83,115 +205,46 @@ int main(int argc, char **argv) {
         cx_fmt(out_p4, sizeof out_p4, "%s/out.p4", tmp) ||
         cx_fmt(out_bad, sizeof out_bad, "%s/out.bad", tmp) ||
         cx_fmt(ape_a, sizeof ape_a, "%s/chain.ape", tmp) ||
-        cx_fmt(ape_b, sizeof ape_b, "%s/packed.ape", tmp)) return 2;
-    if (sy_mkdir_all(inc, 0755) || sy_mkdir_all(tdir, 0755) || sy_mkdir_all(tbad, 0755)) return 2;
+        cx_fmt(ape_b, sizeof ape_b, "%s/packed.ape", tmp)) return setup_fail(keys, tmp, "path");
+    if (sy_mkdir_all(inc, 0755) || sy_mkdir_all(tdir, 0755) || sy_mkdir_all(tbad, 0755))
+        return setup_fail(keys, tmp, "fixture-dirs");
     {
         char fxb[640], fxcf[700];
         size_t cfn = 0; char *cfb = cx_read("build/chain-facts.tsv", &cfn);
         if (!cfb || !cfn || cx_fmt(fxb, sizeof fxb, "%s/build", fxroot) ||
             cx_fmt(fxcf, sizeof fxcf, "%s/chain-facts.tsv", fxb) ||
-            sy_mkdir_all(fxb, 0755) || cx_write(fxcf, cfb, cfn)) { if (cfb) mm_free(cfb); return 2; }
+            sy_mkdir_all(fxb, 0755) || cx_write(fxcf, cfb, cfn)) {
+            mm_free(cfb);
+            return setup_fail(keys, tmp, "chain-facts");
+        }
         mm_free(cfb);
     }
-    if (cx_fmt(p, sizeof p, "%s/cx-flat.h", inc) || cx_write(p, flat_body, (size_t)tx_len(flat_body, 128))) return 2;
-    if (cx_write(src_p3, bare_p3, (size_t)tx_len(bare_p3, 256))) return 2;
-
-    (void)sy_sha256_hex(so_body, tx_len(so_body, 128), so_sha);
-    (void)sy_sha256_hex(sl_body, tx_len(sl_body, 128), sl_sha);
-    {
-        long mpos = 0;
-        char row[256];
-        if (cx_fmt(row, sizeof row, "tapemode.so\t%s\t%ld\n", so_sha, tx_len(so_body, 128))) return 2;
-        long rl = tx_len(row, sizeof row);
-        if (mm_copy(mf + mpos, (long)sizeof mf - mpos, row, rl)) return 2;
-        mpos += rl;
-        for (int ti = 0; ti < cf_tu_count(); ti++) {
-            const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
-            if (!tgt || !u || !tx_eqz(tgt, "lnx/x86_64")) continue;
-            if (cx_fmt(row, sizeof row, "%s.tapeslice\t%s\t%ld\n", u, sl_sha, tx_len(sl_body, 128))) return 2;
-            rl = tx_len(row, sizeof row);
-            if (mm_copy(mf + mpos, (long)sizeof mf - mpos, row, rl)) return 2;
-            mpos += rl;
-            if (cx_fmt(p, sizeof p, "%s/%s.tapeslice", tdir, u) || cx_write(p, sl_body, (size_t)tx_len(sl_body, 128))) return 2;
-            if (!tx_eqz(u, "m53")) {
-                if (cx_fmt(p, sizeof p, "%s/%s.tapeslice", tbad, u) || cx_write(p, sl_body, (size_t)tx_len(sl_body, 128))) return 2;
-            }
-        }
-        mf[mpos] = 0;
-    }
-    if (cx_fmt(p, sizeof p, "%s/manifest.tsv", tdir) || cx_write(p, mf, (size_t)tx_len(mf, sizeof mf))) return 2;
-    if (cx_fmt(p, sizeof p, "%s/tapemode.so", tdir) || cx_write(p, so_body, (size_t)tx_len(so_body, 128))) return 2;
+    if (cx_fmt(p, sizeof p, "%s/cx-flat.h", inc) || cx_write(p, flat_body, strlen(flat_body)) ||
+        cx_write(src_p3, bare_p3, strlen(bare_p3))) return setup_fail(keys, tmp, "p3-input");
+    if (tape_input(tdir, tbad, keys, nkeys)) return setup_fail(keys, tmp, "tape-input");
 
     /* (1) Positive: release-build p3 --embed-tape injects all authoritative records with codec=0 and real IEEE CRC32 */
     {
         char *v[] = {"sh", "./unisacc.com", "tools/release-build.cx", "--",
                      "p3", fxroot, src_p3, out_p4, "--embed-tape", tdir, 0};
         int rc = run_cmd(v, out, sizeof out);
-        size_t zn = 0; char *blob = cx_read(out_p4, &zn);
-        PackageFooter pf; CxPackageDecode dec; int ok = 0;
-        if (rc == 0 && blob && packagefooter_locate_bytes((const unsigned char *)blob, (long)zn, &pf)) {
-            mm_fill(&dec, (long)sizeof dec, 0, (long)sizeof dec);
-            dec.allocate = pk_alloc; dec.release = pk_free;
-            if (cxpk_decode(&dec, (const unsigned char *)blob + pf.package_offset, pf.package_length) == 0 &&
-                dec.package.ver == 4) {
-                int want_n = 2, seen[24], unknown = 0, keep_ok = 0;
-                char want_keys[24][96];
-                if (cx_fmt(want_keys[0], 96, "tape/lnx-x86_64/manifest.tsv") ||
-                    cx_fmt(want_keys[1], 96, "tape/lnx-x86_64/tapemode.so")) return 2;
-                for (int ti = 0; ti < cf_tu_count(); ti++) {
-                    const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
-                    if (!tgt || !u || !tx_eqz(tgt, "lnx/x86_64")) continue;
-                    if (want_n >= 24 || cx_fmt(want_keys[want_n++], 96, "tape/lnx-x86_64/%s.tapeslice", u)) return 2;
-                }
-                if (cf_tu_count_for("lnx/arm64") > 0) {
-                    if (want_n >= 24 || cx_fmt(want_keys[want_n++], 96, "tape/lnx-arm64/manifest.tsv")) return 2;
-                    for (int ti = 0; ti < cf_tu_count(); ti++) {
-                        const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
-                        if (!tgt || !u || !tx_eqz(tgt, "lnx/arm64")) continue;
-                        if (want_n >= 24 || cx_fmt(want_keys[want_n++], 96, "tape/lnx-arm64/%s.tapeslice", u)) return 2;
-                    }
-                }
-                for (int k = 0; k < want_n; k++) seen[k] = 0;
-                const unsigned char *pb = (const unsigned char *)blob + pf.package_offset;
-                for (int i = 0; i < dec.package.nr; i++) {
-                    const CxPackageResource *r = &dec.package.res[i];
-                    if (r->n == 4 && tx_same((const char *)(pb + r->name), 4, "keep", 4)) keep_ok = 1;
-                    if ((r->n > 16 && tx_prefix((const char *)(pb + r->name), r->n, "tape/lnx-x86_64/", 16)) ||
-                        (r->n > 15 && tx_prefix((const char *)(pb + r->name), r->n, "tape/lnx-arm64/", 15))) {
-                        unsigned want = crc32_of((const char *)(pb + r->data), r->len);
-                        int matched = -1;
-                        for (int k = 0; k < want_n; k++) {
-                            long kl = tx_len(want_keys[k], 96);
-                            if (r->n == (int)kl && tx_same((const char *)(pb + r->name), r->n, want_keys[k], kl)) {
-                                matched = k; break;
-                            }
-                        }
-                        if (matched >= 0 && r->codec == 0 && r->rawlen == r->len && r->len > 0 && r->crc == want) seen[matched]++;
-                        else unknown++;
-                    }
-                }
-                int all_exact = (unknown == 0);
-                for (int k = 0; k < want_n; k++) if (seen[k] != 1) all_exact = 0;
-                ok = (all_exact && keep_ok == 1);
-                cxpl_release(&dec.package, pk_free);
-            }
-        }
-        if (blob) mm_free(blob);
+        int ok = rc == 0 && tape_exact(out_p4, keys, nkeys, 1, 0);
+        if (!ok && rc) sy_eprintf("m1-bootstrap-dag: p3 embed rc=%d\n%s", rc, out);
         ck(ok, "T2-p3-embed-tape-3-records-crc32-and-keep");
     }
 
     /* (2a) Fail-closed: missing m53.tapeslice in --embed-tape dir refused */
-    if (cx_fmt(p, sizeof p, "%s/manifest.tsv", tbad) || cx_write(p, mf, (size_t)tx_len(mf, sizeof mf))) return 2;
-    if (cx_fmt(p, sizeof p, "%s/tapemode.so", tbad) || cx_write(p, so_body, (size_t)tx_len(so_body, 128))) return 2;
     {
         char *v[] = {"sh", "./unisacc.com", "tools/release-build.cx", "--",
                      "p3", fxroot, src_p3, out_bad, "--embed-tape", tbad, 0};
         int rc = run_cmd(v, out, sizeof out);
-        ck(rc != 0 && strstr(out, "embed-tape") != 0, "T2-refuse-incomplete-embed-dir");
+        ck(rc != 0 && strstr(out, "embed-tape missing or non-regular file") != 0,
+           "T2-refuse-incomplete-embed-dir");
     }
 
     /* (2b) Fail-closed: manifest sha mismatch refused */
-    if (cx_fmt(p, sizeof p, "%s/m53.tapeslice", tbad) || cx_write(p, "tampered-slice", 14)) return 2;
+    if (cx_fmt(p, sizeof p, "%s/m53.tapeslice", tbad) || cx_write(p, "tampered-slice", 14))
+        return setup_fail(keys, tmp, "tamper-slice");
     {
         char *v[] = {"sh", "./unisacc.com", "tools/release-build.cx", "--",
                      "p3", fxroot, src_p3, out_bad, "--embed-tape", tbad, 0};
@@ -241,11 +294,12 @@ int main(int argc, char **argv) {
         /* Red-first: release-models --require-m1-tape refuses a P4 package lacking tape records */
         char bare_p4[640], rm_out[640];
         if (cx_fmt(bare_p4, sizeof bare_p4, "%s/bare.p4", tmp) ||
-            cx_fmt(rm_out, sizeof rm_out, "%s/rm.p4", tmp)) return 2;
+            cx_fmt(rm_out, sizeof rm_out, "%s/rm.p4", tmp)) return setup_fail(keys, tmp, "release-models-paths");
         const char *bare_body = "P 4 1 1 0\nD r s in out 0\nM 1 1 0 3554254475\nA";
         size_t bl = (size_t)tx_len(bare_body, 128);
         unsigned char full[160];
-        if (bl + 16 > sizeof full || mm_copy(full, (long)sizeof full, bare_body, (long)bl)) return 2;
+        if (bl + 16 > sizeof full || mm_copy(full, (long)sizeof full, bare_body, (long)bl))
+            return setup_fail(keys, tmp, "bare-p4");
         const char *magic = "UNIPKG1\n";
         for (int k = 0; k < 8; k++) full[bl + (size_t)k] = (unsigned char)magic[k];
         unsigned long long ubl = (unsigned long long)bl;
@@ -259,48 +313,9 @@ int main(int argc, char **argv) {
     }
 
     /* (5) Final APE gate (--verify-final-ape PATH [--expect-tape-dir DIR]):
-     *     decode P4, verify exact 3 F keys + codec=0 + rawlen==len + IEEE CRC32 + optional sha match vs DIR,
-     *     then run e2 -> e1 -> e3 as 3 separate checked steps (no shell pipe masking exit codes) and assert e3 output > 0. */
+     *     verify the exact tape record set and CRC32, then run each stream step separately. */
     if (verify_ape && verify_ape[0]) {
-        size_t zn = 0; char *blob = cx_read(verify_ape, &zn);
-        PackageFooter pf; CxPackageDecode dec; int f_ok = 0;
-        if (blob && packagefooter_locate_bytes((const unsigned char *)blob, (long)zn, &pf)) {
-            mm_fill(&dec, (long)sizeof dec, 0, (long)sizeof dec);
-            dec.allocate = pk_alloc; dec.release = pk_free;
-            if (cxpk_decode(&dec, (const unsigned char *)blob + pf.package_offset, pf.package_length) == 0 &&
-                dec.package.ver == 4) {
-                static const char *keys[3] = {
-                    "tape/lnx-x86_64/manifest.tsv",
-                    "tape/lnx-x86_64/tapemode.so",
-                    "tape/lnx-x86_64/m53.tapeslice"
-                };
-                static const char *leaves[3] = { "manifest.tsv", "tapemode.so", "m53.tapeslice" };
-                int hits = 0, match_dir = 1;
-                const unsigned char *pb = (const unsigned char *)blob + pf.package_offset;
-                for (int i = 0; i < dec.package.nr; i++) {
-                    const CxPackageResource *r = &dec.package.res[i];
-                    for (int k = 0; k < 3; k++) {
-                        long kl = tx_len(keys[k], 64);
-                        if (r->n == (int)kl && tx_same((const char *)(pb + r->name), r->n, keys[k], kl)) {
-                            unsigned want = crc32_of((const char *)(pb + r->data), r->len);
-                            if (r->codec == 0 && r->rawlen == r->len && r->len > 0 && r->crc == want) {
-                                hits++;
-                                if (expect_tape_dir && expect_tape_dir[0]) {
-                                    char ep[700]; size_t en = 0; char *eb = 0;
-                                    if (cx_fmt(ep, sizeof ep, "%s/%s", expect_tape_dir, leaves[k]) ||
-                                        !(eb = cx_read(ep, &en)) || (long)en != (long)r->len ||
-                                        !mm_same(eb, pb + r->data, (long)r->len)) match_dir = 0;
-                                    if (eb) mm_free(eb);
-                                }
-                            }
-                        }
-                    }
-                }
-                f_ok = (hits == 3 && match_dir == 1);
-                cxpl_release(&dec.package, pk_free);
-            }
-        }
-        if (blob) mm_free(blob);
+        int f_ok = tape_exact(verify_ape, keys, nkeys, 0, expect_tape_dir);
         ck(f_ok, "T3a-final-ape-p4-has-3-tape-records");
 
         char c1[640], f2[640], f1[640], f3[640], shcmd[1600];
@@ -330,6 +345,7 @@ int main(int argc, char **argv) {
         ck(e3_ok, "T3b-final-ape-stream-e3-ok");
     }
 
+    mm_free(keys);
     (void)sy_remove_all(tmp);
     sy_printf("CHECK_M1_BOOTSTRAP_DAG\tfailed=%d\n", failed);
     return failed ? 1 : 0;
