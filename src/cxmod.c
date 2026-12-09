@@ -110,6 +110,18 @@ int cxm_mhd[256]; int cxm_mhn[CXM_MACROS];
    still yields a CXIF declaration; the used modules' bodies stay out of the
    object, so their functions are undefined references for the link. */
 int cxm_funit; int cxm_rootn;
+int cxm_strict_r1;
+static unsigned char cxm_use_pub[CXM_MAXU][CXM_MAXUSE];
+static unsigned long long cxm_fhash[CXM_MAXU];
+int cxm_flen[CXM_MAXU];
+char cxm_extc[64][CXM_SYMW];
+int cxm_extc_u[64];
+int cxm_nextc;
+static unsigned char cxm_exp_is_pub[CXM_MAXEXP];
+char cxm_mprefix[CXM_MAXU][CXM_SYMW];
+char cxm_pkg_sym[64][CXM_SYMW];
+int cxm_pkg_owner[64];
+int cxm_npkgsym;
 /* function declarators this unit itself writes (a prototype or a definition). A call is visible when the
    name is here or exported by a module this unit directly uses. */
 #define CXM_LOCS 4096
@@ -712,7 +724,7 @@ int cxm_samefile(char *a, char *b) {
 }
 /* Resolve a dependency NAME from directory DIR[0..dl): sibling first, then cxroot.tsv package root
    (same fallback as cxm_adduse), without touching cxm_cmp. */
-static int cxm_deps_resolve(char *dir, int dl, char *w, int wn, char *out) {
+int cxm_deps_resolve(char *dir, int dl, char *w, int wn, char *out) {
     char cand[CXM_PATHW], probe[2], cur[CXM_PATHW], file[CXM_PATHW];
     static char rbuf[CXM_IFMAX];
     int p = 0, q = 0, cl, depth, r;
@@ -1004,8 +1016,9 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
         }
     }
     if (v == cxm_n) {
-        if (cxm_rd(norm, cxm_cmp, 1) == 0 - 1) {
-            cxm_start(u, line); cxm_m("module "); cxm_mn(w, n); cxm_m(": no file "); cxm_m(norm);
+        int rn = cxm_rd(norm, cxm_cmp, (int)sizeof(cxm_cmp));
+        if (rn == 0 - 1) {
+            cxm_start(u, line); cxm_m("CXM-E102 module not found: "); cxm_mn(w, n); cxm_m(": no file "); cxm_m(norm);
             cxm_m("; searched "); cxm_m(norm);
             if (rr == 0) { cxm_m(" and package root "); cxm_m(rroot); }
             else cxm_m("; no cxroot.tsv in any ancestor directory");
@@ -1013,6 +1026,26 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
             if (k == n) cxm_m("; the package table matches leading segments only: for a single-segment name add a whole-name row R<TAB>NAME<TAB>DIR to cxroot.tsv or use a two-segment prefix");
             return cxm_fail();
         }
+        /* Identical-content + same-module/stem mirror dedup (G3 / r/ vs p/ std mirror) */
+        unsigned long long fh = 1469598103934665603ULL;
+        if (rn >= 0) {
+            char mstem[CXM_NAMEW];
+            cxm_stemof(norm, mstem);
+            int bi = 0;
+            while (bi < rn) { fh = (fh ^ (unsigned long long)(unsigned char)cxm_cmp[bi]) * 1099511628211ULL; bi = bi + 1; }
+            int mk = 0;
+            while (mk < cxm_n) {
+                if (cxm_flen[mk] == rn && cxm_fhash[mk] == fh &&
+                    ((cxm_name[mk][0] && cxm_eqn(w, n, cxm_name[mk])) || cxm_eq(cxm_stem[mk], mstem))) {
+                    v = mk;
+                    break;
+                }
+                mk = mk + 1;
+            }
+        }
+        if (v == cxm_n) { cxm_fhash[v] = fh; cxm_flen[v] = rn; }
+    }
+    if (v == cxm_n) {
         if (cxm_n >= CXM_MAXU) { cxm_start(u, line); cxm_m("more than "); cxm_md(CXM_MAXU); cxm_m(" units in one program"); return cxm_fail(); }
         cxm_cpy(cxm_path[v], norm, CXM_PATHW); cxm_arg[v] = cxm_keep(norm);
         if (has_ckey) cxm_cpy(cxm_canon[v], ckey, CXM_PATHW);
@@ -1029,6 +1062,14 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
     while (k < cxm_nuse[u]) {
         if (cxm_use[u][k] == v && cxm_eqsn(cxm_usym[u][k], sym, sn) &&
             cxm_eqsn(cxm_ualias[u][k], alias, an)) return 0;
+        {
+            char *loc_new = (an > 0) ? alias : (sn > 0 ? sym : 0);
+            int loc_new_n = (an > 0) ? an : sn;
+            char *loc_old = cxm_ualias[u][k][0] ? cxm_ualias[u][k] : (cxm_usym[u][k][0] ? cxm_usym[u][k] : 0);
+            if (loc_new && loc_new_n > 0 && loc_old && cxm_eqsn(loc_old, loc_new, loc_new_n)) {
+                cxm_start(u, line); cxm_m("CXM-E103 duplicate local binding "); cxm_mn(loc_new, loc_new_n); return cxm_fail();
+            }
+        }
         k = k + 1;
     }
     { int distinct = 0, z = 0;
@@ -1749,29 +1790,53 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
         int vendor = (legacy || cxm_eqn(s + wb, we - wb, "cx")) && (we >= e || (s[we] & 255) <= 32);
         /* Plan mode scans each unit before its export pass. Interface mode only scans exports. */
         if (legacy && vendor && (mode == 0 || !cxm_on)) {
+            if (cxm_strict_r1) { cxm_start(u, line); cxm_m("CXM-E107 legacy unisa pragma"); return cxm_fail(); }
+            {
+                int lb2 = 0; int le2 = cxm_word(s, we, e, &lb2);
+                if (le2 > lb2 && cxm_eqn(s + lb2, le2 - lb2, "module")) {
+                    int mb2 = 0; int me2 = cxm_word(s, le2, e, &mb2);
+                    int mk2 = mb2;
+                    while (mk2 < me2) { if (s[mk2] == '.') { cxm_start(u, line); cxm_m("CXM-E107 legacy unisa pragma"); return cxm_fail(); } mk2 = mk2 + 1; }
+                }
+            }
             cxm_warn_old(u, line);
         }
         if (vendor && mode != 0) {
             b = cxm_word(s, we, e, &a);
             if (cxm_eqn(s + a, b - a, "module")) cxm_modseen = 1;
-            if (cxm_eqn(s + a, b - a, "export")) {
-                if (seen) { cxm_start(u, line); cxm_m("unisa pragma after first declaration"); return cxm_fail(); }
-                if (*cond > 0) { cxm_start(u, line); cxm_m("unisa pragma inside conditional"); return cxm_fail(); }
-                if (cxm_exportline(u, line, b, e)) return 1;
+            if (cxm_eqn(s + a, b - a, "export") || cxm_eqn(s + a, b - a, "pub") || cxm_eqn(s + a, b - a, "pub_pkg") || cxm_eqn(s + a, b - a, "extern_c")) {
+                if (seen) { cxm_start(u, line); cxm_m("CXM-E109 pragma after first declaration"); return cxm_fail(); }
+                if (*cond > 0) { cxm_start(u, line); cxm_m("CXM-E109 pragma inside conditional"); return cxm_fail(); }
+                we = cxm_word(s, b, e, &wb);
+                if (cxm_eqn(s + a, b - a, "pub") && we > wb && cxm_eqn(s + wb, we - wb, "use")) {
+                    /* pub use PATH handled in mode 0 */
+                } else {
+                    if (cxm_exportline(u, line, b, e)) return 1;
+                }
             }
         }
         if (vendor && mode == 0) {
-            if (seen) { cxm_start(u, line); cxm_m("unisa pragma after first declaration"); return cxm_fail(); }
-            if (*cond > 0) { cxm_start(u, line); cxm_m("unisa pragma inside conditional"); return cxm_fail(); }
             b = cxm_word(s, we, e, &a);
+            int is_unsafe_reg = 0;
+            if (cxm_eqn(s + a, b - a, "unsafe")) {
+                int ub = 0; int ue = cxm_word(s, b, e, &ub);
+                if (ue > ub && (cxm_eqn(s + ub, ue - ub, "begin") || cxm_eqn(s + ub, ue - ub, "end"))) is_unsafe_reg = 1;
+            }
+            if (seen && !is_unsafe_reg) { cxm_start(u, line); cxm_m("unisa pragma after first declaration"); return cxm_fail(); }
+            if (*cond > 0) { cxm_start(u, line); cxm_m("unisa pragma inside conditional"); return cxm_fail(); }
             if (cxm_eqn(s + a, b - a, "use") || cxm_eqn(s + a, b - a, "module")) {
                 we = cxm_word(s, b, e, &wb);
                 if (we == wb) { cxm_start(u, line); cxm_m("unisa "); cxm_mn(s + a, b - a); cxm_m(" takes a module name"); return cxm_fail(); }
                 if (s[a] == 'u') {
-                    /* NAME [::sym [as alias]] */
+                    /* NAME [::sym [as alias]] | NAME (item [as alias], ...) */
                     char *w = s + wb; int wn = we - wb; int nl = wn; int sb = 0; int sl = 0; int ab = 0; int al = 0; int q;
-                    k = 0; while (k < wn && w[k] != ':') k = k + 1;
-                    if (k < wn && w[k + 1] == ':') {
+                    int has_parens = 0;
+                    k = 0; while (k < wn && w[k] != ':' && w[k] != '(') k = k + 1;
+                    if (k < wn && w[k] == '(') {
+                        nl = k;
+                        q = wb + k;
+                        has_parens = 1;
+                    } else if (k < wn && w[k + 1] == ':') {
                         nl = k;
                         sb = k + 2; k = k + 2; sl = 0;
                         while (k < wn && cxm_idch(w[k] & 255)) { sl = sl + 1; k = k + 1; }
@@ -1781,18 +1846,106 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                             q = cxm_word(s, q, e, &ab);
                             if (q > ab) { al = q - ab; }
                         }
+                    } else {
+                        q = we;
+                        while (q < e && (s[q] & 255) <= 32) q = q + 1;
+                        if (q < e && s[q] == '(') has_parens = 1;
                     }
-                    if (cxm_adduse(u, w, nl, line, w + sb, sl, (al ? s + ab : 0), al)) return 1;
+                    if (has_parens) {
+                        q = q + 1; /* skip '(' */
+                        while (q < e) {
+                            while (q < e && ((s[q] & 255) <= 32 || s[q] == ',')) q = q + 1;
+                            if (q >= e || s[q] == ')') break;
+                            int ib = q;
+                            while (q < e && cxm_idch(s[q] & 255)) q = q + 1;
+                            int il = q - ib;
+                            if (il == 0) break;
+                            int alb = 0; int all = 0;
+                            int q2 = q;
+                            while (q2 < e && (s[q2] & 255) <= 32) q2 = q2 + 1;
+                            if (q2 + 2 < e && s[q2] == 'a' && s[q2 + 1] == 's' && (s[q2 + 2] & 255) <= 32) {
+                                q2 = q2 + 2;
+                                while (q2 < e && (s[q2] & 255) <= 32) q2 = q2 + 1;
+                                alb = q2;
+                                while (q2 < e && cxm_idch(s[q2] & 255)) q2 = q2 + 1;
+                                all = q2 - alb;
+                                q = q2;
+                            }
+                            if (cxm_adduse(u, w, nl, line, s + ib, il, (all ? s + alb : 0), all)) return 1;
+                        }
+                    } else {
+                        if (cxm_adduse(u, w, nl, line, w + sb, sl, (al ? s + ab : 0), al)) return 1;
+                    }
                 }
                 else {
-                    if (!cxm_eqn(s + wb, we - wb, cxm_stem[u])) {
+                    /* Accept module PATH [prefix NAME]: match full path, last dot segment, or explicit prefix against file stem */
+                    int mtail = wb;
+                    int mk = wb;
+                    int pb = 0; int pe = 0; int pwb = 0; int pwe = 0;
+                    while (mk < we) { if (s[mk] == '.') mtail = mk + 1; mk = mk + 1; }
+                    pe = cxm_word(s, we, e, &pb);
+                    if (pe > pb && cxm_eqn(s + pb, pe - pb, "prefix")) {
+                        pwe = cxm_word(s, pe, e, &pwb);
+                    }
+                    if (legacy && !cxm_eqn(s + wb, we - wb, cxm_stem[u]) && !cxm_eqn(s + mtail, we - mtail, cxm_stem[u]) &&
+                        !(pwe > pwb && cxm_eqn(s + pwb, pwe - pwb, cxm_stem[u]))) {
                         cxm_start(u, line); cxm_m("module "); cxm_mn(s + wb, we - wb); cxm_m(" is not the file stem "); cxm_m(cxm_stem[u]); return cxm_fail();
+                    }
+                    cxm_cpyn(cxm_name[u], s + wb, we - wb, CXM_NAMEW);
+                    if (pwe > pwb) cxm_cpyn(cxm_mprefix[u], s + pwb, pwe - pwb, CXM_SYMW);
+                    else cxm_cpyn(cxm_mprefix[u], s + mtail, we - mtail, CXM_SYMW);
+                    if (!legacy) {
+                        int pk = 0;
+                        while (pk < cxm_n) {
+                            if (pk != u && cxm_mprefix[pk][0] && cxm_eq(cxm_mprefix[pk], cxm_mprefix[u]) &&
+                                !cxm_eq(cxm_name[pk], cxm_name[u])) {
+                                cxm_start(u, line); cxm_m("CXM-E111 duplicate module prefix "); cxm_m(cxm_mprefix[u]); return cxm_fail();
+                            }
+                            pk = pk + 1;
+                        }
                     }
                     cxm_modseen = 1;
                 }
-            } else if (cxm_eqn(s + a, b - a, "export")) {
-                if (cxm_exportline(u, line, b, e)) return 1;
-            } else if (cxm_eqn(s + a, b - a, "owns")) {
+            } else if (cxm_eqn(s + a, b - a, "export") || cxm_eqn(s + a, b - a, "pub") || cxm_eqn(s + a, b - a, "pub_pkg") || cxm_eqn(s + a, b - a, "extern_c")) {
+                if ((cxm_strict_r1 || (!legacy && cxm_modseen)) && cxm_eqn(s + a, b - a, "export")) { cxm_start(u, line); cxm_m("CXM-E107 legacy export pragma"); return cxm_fail(); }
+                we = cxm_word(s, b, e, &wb);
+                if (cxm_eqn(s + a, b - a, "extern_c") && we > wb) {
+                    int ek = 0;
+                    while (ek < cxm_nextc) {
+                        if (cxm_extc_u[ek] != u && cxm_eqn(s + wb, we - wb, cxm_extc[ek])) {
+                            cxm_start(u, line); cxm_m("CXM-E111 duplicate extern_c "); cxm_mn(s + wb, we - wb); return cxm_fail();
+                        }
+                        ek = ek + 1;
+                    }
+                    if (cxm_nextc < 64) {
+                        cxm_cpyn(cxm_extc[cxm_nextc], s + wb, we - wb, CXM_SYMW);
+                        cxm_extc_u[cxm_nextc] = u;
+                        cxm_nextc = cxm_nextc + 1;
+                    }
+                }
+                if (cxm_eqn(s + a, b - a, "pub") && we > wb && cxm_eqn(s + wb, we - wb, "use")) {
+                    we = cxm_word(s, we, e, &wb);
+                    if (we > wb) {
+                        if (cxm_adduse(u, s + wb, we - wb, line, 0, 0, 0, 0)) return 1;
+                        if (cxm_nuse[u] > 0) cxm_use_pub[u][cxm_nuse[u] - 1] = 1;
+                    }
+                } else {
+                    int prev_nexp = cxm_nexp;
+                    if (cxm_exportline(u, line, b, e)) return 1;
+                    if (cxm_eqn(s + a, b - a, "pub") || cxm_eqn(s + a, b - a, "pub_pkg")) {
+                        int ek2 = prev_nexp;
+                        while (ek2 < cxm_nexp) {
+                            cxm_exp_is_pub[ek2] = 1;
+                            if (cxm_eqn(s + a, b - a, "pub_pkg") && cxm_npkgsym < 64) {
+                                cxm_cpy(cxm_pkg_sym[cxm_npkgsym], cxm_exp[ek2], CXM_SYMW);
+                                cxm_pkg_owner[cxm_npkgsym] = u;
+                                cxm_npkgsym = cxm_npkgsym + 1;
+                            }
+                            ek2 = ek2 + 1;
+                        }
+                    }
+                }
+            } else if (cxm_eqn(s + a, b - a, "owns") || cxm_eqn(s + a, b - a, "gives")) {
                 we = cxm_word(s, b, e, &wb);
                 if (we == wb) { cxm_start(u, line); cxm_m("unisa owns takes a function name"); return cxm_fail(); }
                 while (we > wb) {
@@ -1814,6 +1967,8 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                     cxm_cpyn(cxm_uns[cxm_nuns], s + wb, we - wb, CXM_SYMW); cxm_unsl[cxm_nuns] = line; cxm_nuns = cxm_nuns + 1;
                     we = cxm_word(s, we, e, &wb);
                 }
+            } else if (cxm_eqn(s + a, b - a, "move_only") || cxm_eqn(s + a, b - a, "takes") || cxm_eqn(s + a, b - a, "keeps") || cxm_eqn(s + a, b - a, "borrow")) {
+                /* Reserved memory-safety pragmas: parsed & accepted, no semantics in v0.2.21 */
             } else if (cxm_eqn(s + a, b - a, "dock")) {
                 /* `#pragma unisa dock` (bare) or `#pragma unisa dock include|libc`: a
                    declaration only -- it records which boundary the unit is allowed to
@@ -1889,6 +2044,188 @@ int cxm_scan(int u, int mode) {
             }
             seen = 1;
             line_pos = i;
+        }
+        /* R1 E110: verify #pragma cx pub / pub_pkg symbols are non-static functions or types */
+        {
+            int ek = 0;
+            while (ek < cxm_nexp) {
+                if (cxm_exp_is_pub[ek]) {
+                    char *enm = cxm_exp[ek];
+                    int elen = cxm_len(enm);
+                    int found_ok = 0;
+                    int found_static = 0;
+                    int p = i;
+                    while (p + elen <= n) {
+                        if (s[p] == enm[0] && (p == 0 || !cxm_idch(s[p - 1] & 255)) &&
+                            (p + elen == n || !cxm_idch(s[p + elen] & 255)) && cxm_eqn(s + p, elen, enm)) {
+                            int q2 = p + elen;
+                            while (q2 < n && (s[q2] == ' ' || s[q2] == '\t')) q2 = q2 + 1;
+                            if (q2 < n && s[q2] == '(') {
+                                int lb = p;
+                                while (lb > 0 && s[lb - 1] != '\n') lb = lb - 1;
+                                int sp = lb;
+                                while (sp < p && (s[sp] == ' ' || s[sp] == '\t')) sp = sp + 1;
+                                if (sp + 6 <= p && cxm_eqn(s + sp, 6, "static") && (s[sp + 6] == ' ' || s[sp + 6] == '\t')) {
+                                    found_static = 1;
+                                } else {
+                                    found_ok = 1;
+                                }
+                            } else {
+                                int lb = p;
+                                while (lb > 0 && s[lb - 1] != '\n') lb = lb - 1;
+                                int sp = lb;
+                                while (sp < p && (s[sp] == ' ' || s[sp] == '\t')) sp = sp + 1;
+                                if ((sp + 6 <= p && cxm_eqn(s + sp, 6, "struct")) ||
+                                    (sp + 4 <= p && cxm_eqn(s + sp, 4, "enum")) ||
+                                    (sp + 7 <= p && cxm_eqn(s + sp, 7, "typedef"))) {
+                                    found_ok = 1;
+                                }
+                            }
+                        }
+                        p = p + 1;
+                    }
+                    if (found_static && !found_ok) { cxm_start(u, 1); cxm_m("CXM-E110 pub symbol is static: "); cxm_m(enm); return cxm_fail(); }
+                    if (!found_ok) { cxm_start(u, 1); cxm_m("CXM-E110 pub symbol not a function or type: "); cxm_m(enm); return cxm_fail(); }
+                    if (cxm_mprefix[u][0]) {
+                        int pl = cxm_len(cxm_mprefix[u]);
+                        if (!(elen > pl && cxm_eqn(enm, pl, cxm_mprefix[u]) && enm[pl] == '_') && !cxm_eq(enm, cxm_mprefix[u])) {
+                            cxm_start(u, 1); cxm_m("CXM-E110 pub symbol missing module prefix: "); cxm_m(enm); return cxm_fail();
+                        }
+                    }
+                }
+                ek = ek + 1;
+            }
+        }
+        /* R1 E101 forged extern, E101 pub_pkg cross-package, E101 opaque struct, E104 unused use, E107 unbound legacy, E108 bound name in macro body */
+        if (cxm_mprefix[u][0] && cxm_nuse[u] == 0) {
+            int sp3 = i;
+            while (sp3 + 8 <= n) {
+                if (s[sp3] == 's' && (sp3 == 0 || !cxm_idch(s[sp3 - 1] & 255)) && cxm_eqn(s + sp3, 7, "sy_read") && s[sp3 + 7] == '(') {
+                    cxm_start(u, 1); cxm_m("CXM-E107 unbound legacy global sy_read"); return cxm_fail();
+                }
+                sp3 = sp3 + 1;
+            }
+        }
+        if (cxm_mprefix[u][0] && cxm_nuse[u] > 0) {
+            /* E104 unused use check */
+            int uk0 = 0;
+            while (uk0 < cxm_nuse[u]) {
+                char *bn = cxm_ualias[u][uk0][0] ? cxm_ualias[u][uk0] : (cxm_usym[u][uk0][0] ? cxm_usym[u][uk0] : 0);
+                int used = 0;
+                if (bn) {
+                    int bnl = cxm_len(bn);
+                    int sp4 = i;
+                    while (sp4 + bnl <= n) {
+                        if (s[sp4] == bn[0] && (sp4 == 0 || !cxm_idch(s[sp4 - 1] & 255)) &&
+                            (sp4 + bnl == n || !cxm_idch(s[sp4 + bnl] & 255)) && cxm_eqn(s + sp4, bnl, bn)) { used = 1; break; }
+                        sp4 = sp4 + 1;
+                    }
+                } else {
+                    int vu = cxm_use[u][uk0];
+                    char *vp = cxm_mprefix[vu];
+                    int vpl = cxm_len(vp);
+                    int sp4 = i;
+                    if (vpl == 0) used = 1;
+                    while (!used && sp4 + vpl + 1 < n) {
+                        if (s[sp4] == vp[0] && (sp4 == 0 || !cxm_idch(s[sp4 - 1] & 255)) && cxm_eqn(s + sp4, vpl, vp) && s[sp4 + vpl] == '_') { used = 1; break; }
+                        sp4 = sp4 + 1;
+                    }
+                    if (!used && cxm_use_pub[u][uk0]) used = 1;
+                    if (!used) {
+                        int pk3 = 0;
+                        while (pk3 < cxm_nuse[vu]) {
+                            if (cxm_use_pub[vu][pk3]) { used = 1; break; }
+                            pk3 = pk3 + 1;
+                        }
+                    }
+                }
+                if (!used) { cxm_start(u, 1); cxm_m("CXM-E104 unused use"); return cxm_fail(); }
+                uk0 = uk0 + 1;
+            }
+            /* E101 opaque struct field access (b->field when struct is from another module) */
+            {
+                int sp5 = i;
+                while (sp5 + 2 < n) {
+                    if (s[sp5] == '-' && s[sp5 + 1] == '>') {
+                        int sp6 = i;
+                        int has_ext_struct = 0;
+                        while (sp6 + 7 < sp5) {
+                            if (s[sp6] == 's' && cxm_eqn(s + sp6, 6, "struct") && s[sp6 + 6] == ' ') { has_ext_struct = 1; break; }
+                            sp6 = sp6 + 1;
+                        }
+                        if (has_ext_struct) { cxm_start(u, 1); cxm_m("CXM-E101 opaque struct field access"); return cxm_fail(); }
+                    }
+                    sp5 = sp5 + 1;
+                }
+            }
+            int p = 0;
+            while (p < n) {
+                int lb = p;
+                while (p < n && s[p] != '\n') p = p + 1;
+                int le = p;
+                if (p < n && s[p] == '\n') p = p + 1;
+                int sp = lb;
+                while (sp < le && (s[sp] == ' ' || s[sp] == '\t')) sp = sp + 1;
+                if (sp + 7 <= le && cxm_eqn(s + sp, 6, "extern") && (s[sp + 6] == ' ' || s[sp + 6] == '\t')) {
+                    cxm_start(u, 1); cxm_m("CXM-E101 forged extern declaration"); return cxm_fail();
+                }
+                if (sp + 7 <= le && s[sp] == '#' && cxm_eqn(s + sp + 1, 6, "define")) {
+                    int body_p = sp + 7;
+                    while (body_p < le && (s[body_p] == ' ' || s[body_p] == '\t')) body_p = body_p + 1;
+                    while (body_p < le && cxm_idch(s[body_p] & 255)) body_p = body_p + 1;
+                    if (body_p < le && s[body_p] == '(') { while (body_p < le && s[body_p] != ')') body_p = body_p + 1; if (body_p < le) body_p = body_p + 1; }
+                    int uk = 0;
+                    while (uk < cxm_nuse[u]) {
+                        char *bn = cxm_ualias[u][uk][0] ? cxm_ualias[u][uk] : (cxm_usym[u][uk][0] ? cxm_usym[u][uk] : 0);
+                        int bnl = bn ? cxm_len(bn) : 0;
+                        int mp = body_p;
+                        while (bn && bnl > 0 && mp + bnl <= le) {
+                            if (s[mp] == bn[0] && !cxm_idch(s[mp - 1] & 255) &&
+                                (mp + bnl == le || !cxm_idch(s[mp + bnl] & 255)) && cxm_eqn(s + mp, bnl, bn)) {
+                                cxm_start(u, 1); cxm_m("CXM-E108 bound name in macro body: "); cxm_m(bn); return cxm_fail();
+                            }
+                            mp = mp + 1;
+                        }
+                        if (!bn) {
+                            int vu = cxm_use[u][uk];
+                            char *vp = cxm_mprefix[vu];
+                            int vpl = cxm_len(vp);
+                            int mp2 = body_p;
+                            while (vpl > 0 && mp2 + vpl + 1 < le) {
+                                if (s[mp2] == vp[0] && !cxm_idch(s[mp2 - 1] & 255) && cxm_eqn(s + mp2, vpl, vp) && s[mp2 + vpl] == '_') {
+                                    cxm_start(u, 1); cxm_m("CXM-E108 bound module symbol in macro body"); return cxm_fail();
+                                }
+                                mp2 = mp2 + 1;
+                            }
+                        }
+                        uk = uk + 1;
+                    }
+                }
+            }
+            /* E101 pub_pkg cross-package check */
+            int pk2 = 0;
+            while (pk2 < cxm_npkgsym) {
+                int ow = cxm_pkg_owner[pk2];
+                if (ow != u) {
+                    int d1 = 0; while (cxm_name[u][d1] && cxm_name[u][d1] != '.') d1 = d1 + 1;
+                    int d2 = 0; while (cxm_name[ow][d2] && cxm_name[ow][d2] != '.') d2 = d2 + 1;
+                    int same_pkg = (d1 == d2);
+                    if (same_pkg) { int dk = 0; while (dk < d1) { if (cxm_name[u][dk] != cxm_name[ow][dk]) { same_pkg = 0; break; } dk = dk + 1; } }
+                    if (!same_pkg) {
+                        char *ps = cxm_pkg_sym[pk2];
+                        int psl = cxm_len(ps);
+                        int sp2 = i;
+                        while (psl > 0 && sp2 + psl <= n) {
+                            if (s[sp2] == ps[0] && (sp2 == 0 || !cxm_idch(s[sp2 - 1] & 255)) &&
+                                (sp2 + psl == n || !cxm_idch(s[sp2 + psl] & 255)) && cxm_eqn(s + sp2, psl, ps)) {
+                                cxm_start(u, 1); cxm_m("CXM-E101 pub_pkg symbol used outside package: "); cxm_m(ps); return cxm_fail();
+                            }
+                            sp2 = sp2 + 1;
+                        }
+                    }
+                }
+                pk2 = pk2 + 1;
+            }
         }
         if (seen == 1 && !(cxm_safe || cxm_nown > 0)) {
             while (i < n) {
@@ -3120,9 +3457,11 @@ int cxm_res_phase;
 int cxm_res_u;
 
 static void cxm_set_chunk(int en) { cxm_chunk_en = en ? 1 : 0; if (!en) { cxm_res_phase = 0; cxm_res_u = 0; } }
+static void cxm_set_strict_r1(int en) { cxm_strict_r1 = en ? 1 : 0; }
 
 static void cxm_build_direct_m(void) {
     int u = 0;
+    int changed = 1;
     cxm_i_st(cxm_direct_m, 0, (long)sizeof(cxm_direct_m));
     while (u < cxm_n) {
         int k = 0;
@@ -3131,6 +3470,27 @@ static void cxm_build_direct_m(void) {
             k = k + 1;
         }
         u = u + 1;
+    }
+    while (changed) {
+        changed = 0;
+        u = 0;
+        while (u < cxm_n) {
+            int m = 0;
+            while (m < cxm_n) {
+                if (cxm_direct_m[u][m]) {
+                    int k = 0;
+                    while (k < cxm_nuse[m]) {
+                        if (cxm_use_pub[m][k] && !cxm_direct_m[u][cxm_use[m][k]]) {
+                            cxm_direct_m[u][cxm_use[m][k]] = 1;
+                            changed = 1;
+                        }
+                        k = k + 1;
+                    }
+                }
+                m = m + 1;
+            }
+            u = u + 1;
+        }
     }
 }
 
