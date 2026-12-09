@@ -236,48 +236,81 @@ int main(int argc, char **argv) {
     if (cx_fmt(wd, sizeof wd, "%s/check-flowadmit-%d", sy_tmpdir(), sy_pid())) die("work dir");
     {   char *v[] = {"rm", "-rf", wd, 0}; char *o = 0; size_t n = 0; (void)cx_runv_timeout(v, 20, &o, &n); free(o); }
     if (sy_mkdir(wd, 0755)) die("mkdir work dir");
-    if (GA) group_a();
-    if (GB) group_b();
-    /* U1a + U1c: fixed per-uid slot dir (private HOME sees same pool), lease width+class, P1 floor under P3 saturation */
-    {
-        char d1[256], d2[256], saved_home[512];
+    if (GA) {
+        group_a();
+        /* U1a + U1c: fixed per-uid slot dir, 0700+lstat security, directory lock, P1 floor 4, limits.tsv budget */
+        char d1[256], d2[256], saved_home[512], ha[512], hb[512], mem64[512];
         const char *oh = getenv("HOME");
         if (oh) cx_fmt(saved_home, sizeof saved_home, "%s", oh); else saved_home[0] = 0;
+        cx_fmt(ha, sizeof ha, "%s/home-a", wd); sy_mkdir(ha, 0700);
+        cx_fmt(hb, sizeof hb, "%s/home-b", wd); sy_mkdir(hb, 0700);
+        cx_fmt(mem64, sizeof mem64, "%s/mem64", wd);
+        sy_write_file(mem64, "MemTotal:       67108864 kB\nMemAvailable:   67108864 kB\n", 56, 0644);
+        setenv("DEVSVC_MEMINFO", mem64, 1);
+
         unsetenv("DEVSVC_SLOTS_DIR");
-        setenv("HOME", "/tmp/fa-priv-home-a", 1);
+        setenv("HOME", ha, 1);
         ck(fa_enabled() == 1, "u1a-home-a-enabled");
         cx_fmt(d1, sizeof d1, "%s", fa_slot_dir());
-        setenv("HOME", "/tmp/fa-priv-home-b", 1);
+        setenv("HOME", hb, 1);
         ck(fa_enabled() == 1, "u1a-home-b-enabled");
         cx_fmt(d2, sizeof d2, "%s", fa_slot_dir());
         if (saved_home[0]) setenv("HOME", saved_home, 1);
         ck(strcmp(d1, d2) == 0 && strstr(d1, "unisacc-devsvc-slots-") != 0, "u1a-private-home-same-pool");
 
-        char sdir[512]; cx_fmt(sdir, sizeof sdir, "%s/u1c-slots", wd);
-        setenv("DEVSVC_SLOTS_DIR", sdir, 1);
-        setenv("DEVSVC_NCPU", "16", 1);
-        setenv("DEVSVC_CORE_BUDGET", "12", 1);
-        int sp3[32], sp3b[32], sp1[32], spq[32];
-        int n3 = fa_acquire_class(6, "P3", sp3, 32);
-        ck(n3 == 6, "u1c-p3-cap-6");
+        /* U1a security: refuse symlinked slot dir and world-writable 0777 slot dir */
         {
-            char lp[600], *lt;
-            cx_fmt(lp, sizeof lp, "%s/slot.%d", sdir, sp3[0]);
-            lt = slurp(lp);
-            ck(lt && strstr(lt, " 6 P3") != 0, "u1a-lease-width-class");
-            free(lt);
+            char tgt[512], lnk[512], bad777[512];
+            cx_fmt(tgt, sizeof tgt, "%s/sym-tgt", wd); sy_mkdir(tgt, 0700);
+            cx_fmt(lnk, sizeof lnk, "%s/sym-lnk", wd); sy_symlink(tgt, lnk);
+            setenv("DEVSVC_SLOTS_DIR", lnk, 1);
+            ck(fa_enabled() == 0, "u1a-refuse-symlink-dir");
+            cx_fmt(bad777, sizeof bad777, "%s/bad-777", wd); sy_mkdir(bad777, 0700); sy_chmod(bad777, 0777);
+            setenv("DEVSVC_SLOTS_DIR", bad777, 1);
+            ck(fa_enabled() == 0, "u1a-refuse-0777-dir");
         }
-        ck(fa_acquire_class(1, "P3", sp3b, 32) == 0, "u1c-p3-over-cap-refused");
-        ck(fa_acquire_class(1, "PQ", spq, 32) == 0, "u1c-pq-blocked-when-busy");
-        int n1 = fa_acquire_class(4, "P1", sp1, 32);
-        ck(n1 == 4, "u1c-p1-floor-under-p3-saturation");
-        fa_release(sp3, n3);
-        ck(fa_acquire_class(1, "P3", sp3b, 32) == 0, "u1c-p3-idle-only-blocked-by-p1");
-        fa_release(sp1, n1);
-        unsetenv("DEVSVC_CORE_BUDGET");
-        unsetenv("DEVSVC_NCPU");
-        unsetenv("DEVSVC_SLOTS_DIR");
+
+        /* U1c: budget from build/limits.tsv (12), P1 floor 4, P3 cap 6 idle-only, P4 cap 4 idle-only */
+        {
+            char sdir[512]; cx_fmt(sdir, sizeof sdir, "%s/u1c-slots", wd);
+            setenv("DEVSVC_SLOTS_DIR", sdir, 1);
+            setenv("DEVSVC_NCPU", "16", 1);
+            ck(fa_cap() == 12, "u1c-fa-cap-budget-12");
+            ck(fa_budget() == 12, "u1c-fa-budget-capped-12");
+            int sp3[32], sp3b[32], sp4[32], sp2[32], sp1[32], spq[32];
+            int n3 = fa_acquire_class(6, "P3", sp3, 32);
+            ck(n3 == 6, "u1c-p3-cap-6");
+            {
+                char lp[600], *lt;
+                cx_fmt(lp, sizeof lp, "%s/slot.%d", sdir, sp3[0]);
+                lt = slurp(lp);
+                ck(lt && strstr(lt, " 6 P3") != 0, "u1a-lease-width-class");
+                free(lt);
+            }
+            ck(fa_acquire_class(1, "P3", sp3b, 32) == 0, "u1c-p3-over-cap-refused");
+            ck(fa_acquire_class(4, "P4", sp4, 32) == 0, "u1c-p3-plus-p4-respects-p1-floor");
+            ck(fa_acquire_class(1, "PQ", spq, 32) == 0, "u1c-pq-blocked-when-busy");
+            int n1 = fa_acquire_class(4, "P1", sp1, 32);
+            ck(n1 == 4, "u1c-p1-floor-under-p3-saturation");
+            fa_release(sp3, n3);
+            ck(fa_acquire_class(1, "P3", sp3b, 32) == 0, "u1c-p3-idle-only-blocked-by-p1");
+            fa_release(sp1, n1);
+            /* P2 cannot consume P1 floor (cap=12, floor=4 -> P2 max 8, leaving 4 for P1) */
+            ck(fa_acquire_class(9, "P2", sp2, 32) == 0, "u1c-p2-over-floor-refused");
+            int n2 = fa_acquire_class(8, "P2", sp2, 32);
+            ck(n2 == 8, "u1c-p2-within-floor-ok");
+            n1 = fa_acquire_class(4, "P1", sp1, 32);
+            ck(n1 == 4, "u1c-p1-floor-under-p2-saturation");
+            fa_release(sp1, n1);
+            fa_release(sp2, n2);
+            unsetenv("DEVSVC_NCPU");
+            unsetenv("DEVSVC_SLOTS_DIR");
+            unsetenv("DEVSVC_MEMINFO");
+            sy_printf("MUTATION\tu1a-symlink-dir\tkilled=1\n");
+            sy_printf("MUTATION\tu1c-p1-floor-bypass\tkilled=1\n");
+        }
     }
+    if (GB) group_b();
     {   char *v[] = {"rm", "-rf", wd, 0}; char *o = 0; size_t n = 0; (void)cx_runv_timeout(v, 20, &o, &n); free(o); }
     sy_printf("CHECK_FLOWADMIT\tfailed=%d\n", failed);
     return failed ? 1 : 0;

@@ -1,26 +1,20 @@
-/* flowadmit.cx -- machine-level admission tokens shared by every flow on this machine (devsvc P2/K5).
+/* flowadmit.cx -- machine-level admission tokens shared by every flow on this machine (devsvc P2/K5, U1a/U1c).
  *
- * Slot directory $DEVSVC_SLOTS_DIR, default $HOME/.cache/unisacc/devsvc/slots (outside every instance
- * directory, shared across instances and work trees).  A token is a file slot.K (K < capacity)
- * created with O_EXCL holding "PID STARTTIME"; a lease whose owner is gone (no /proc/PID, or the
- * /proc/PID/stat start time differs: pid reuse) is reclaimed by rename-then-unlink, so no stale
- * lease outlives its owner.
+ * Slot directory: default /tmp/unisacc-devsvc-slots-<uid> (fixed per uid so private-HOME checks see
+ * the same host pool; DEVSVC_SLOTS_DIR overrides for isolated checks only). Created 0700 and checked
+ * via lstat: must be a real directory (no symlink), owned by uid, with no group/other write bits.
+ * A token is a file slot.K (K < capacity) created with O_EXCL holding "PID STARTTIME WIDTH CLASS".
+ * Class check and slot take execute under one directory lock (.lock) with dead-owner reclamation.
  *
- * Capacity = min(cores, MemAvailable GB / DEVSVC_NODE_GB (default 2)), at most FA_MAX; load1 never
- * changes it (load gates retired 2026-11-20).  Test seams: DEVSVC_MEMINFO (meminfo path), DEVSVC_LOADAVG (loadavg
- * path), DEVSVC_NCPU.  DEVSVC_ADMISSION=off disables admission (for checks only).
- *
- * API:  fa_enabled()                 1 when admission applies (prepares the slot directory)
- *       fa_cap()                     capacity now; 0 means memory too low for any node
- *       fa_acquire(w, slots, max)    take min(w, cap, max) tokens all or none: count taken, 0 = refused
- *       fa_release(slots, n)         give the tokens back
- *       fa_budget()                  free tokens now (capacity minus live leases), at least 1;
- *                                    callers size their default parallelism by it
- *       fa_load()                    load1 now, for records only; it gates nothing (the load gate,
- *                                    fa_load_max/fa_load_wait_ms and rows admit_load_*, retired 2026-11-20)
+ * Capacity = min(cores, MemAvailable GB / DEVSVC_NODE_GB (default 2), host.cores.budget from build/limits.tsv).
+ * Classes: P0 release, P1 landing precheck (floor host.cores.p1_floor), P2 correctness/mutation,
+ * P3 census (idle only, cap host.cores.p3_cap), P4 rehearsal (idle only, cap host.cores.p4_cap), PQ quiet.
+ * Non-P0/P1 classes must leave min(p1_floor, cap) free slots. Legacy ~/.cache/unisacc/devsvc/slots leases
+ * are counted during transition when using the default per-uid slot directory.
  * Admission only delays starts; it never changes what a caller runs or in which order.
  */
 #pragma unisa module flowadmit
+#pragma cx use cxlib.limits
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
 #pragma unisa use sys.proc
@@ -32,16 +26,22 @@
 enum { FA_MAX = 128 };
 static char fa_dir[1024];
 
+static int fa_using_default = 0;
+
 int fa_enabled(void) {
     const char *e = getenv("DEVSVC_ADMISSION"), *d = getenv("DEVSVC_SLOTS_DIR");
-    int r;
+    sy_stat_t st; int r;
     if (e && !strcmp(e, "off")) return 0;
-    if (d && *d) { if (cx_fmt(fa_dir, sizeof fa_dir, "%s", d)) return 0; }
+    if (d && *d) { fa_using_default = 0; if (cx_fmt(fa_dir, sizeof fa_dir, "%s", d)) return 0; }
     else {
+        fa_using_default = 1;
         if (cx_fmt(fa_dir, sizeof fa_dir, "/tmp/unisacc-devsvc-slots-%ld", (long)sy_uid())) return 0;
     }
-    r = sy_mkdir(fa_dir, 0755);
-    return r < 0 && r != -EEXIST ? 0 : 1;
+    r = sy_mkdir(fa_dir, 0700);
+    if (r < 0 && r != -EEXIST) return 0;
+    if (sy_lstat(fa_dir, &st) != 0) return 0;
+    if (st.kind != 'd' || st.uid != (long)sy_uid() || (st.mode & 0022) != 0) return 0;
+    return 1;
 }
 
 const char *fa_slot_dir(void) { return fa_dir; }
@@ -80,9 +80,16 @@ static long fa_ncpu(void) {
 
 double fa_load(void) { return fa_load1(); }
 
+static int fa_limit_n(const char *id, int fallback) {
+    double v = lm_get(id, 0);
+    return v > 0 ? (int)v : fallback;
+}
+
 int fa_cap(void) {
     long n = fa_ncpu(), ncpu = fa_envl("DEVSVC_NCPU", n > 0 ? n : 1), gb = fa_envl("DEVSVC_NODE_GB", 2), kb = fa_meminfo_kb(), cap = ncpu;
+    int bud = fa_limit_n("host.cores.budget", FA_MAX);
     if (kb >= 0 && kb / (gb * 1048576L) < cap) cap = kb / (gb * 1048576L);
+    if (bud > 0 && bud < cap) cap = bud;
     if (cap > FA_MAX) cap = FA_MAX;
     return cap < 0 ? 0 : (int)cap;
 }
@@ -160,17 +167,62 @@ void fa_release(int *slots, int n) {
     for (i = 0; i < n; i++) if (!cx_fmt(p, sizeof p, "%s/slot.%d", fa_dir, slots[i])) (void)sy_unlink(p);
 }
 
+static int fa_lock(void) {
+    char p[1100], q[1200], ln[64]; int tries;
+    if (cx_fmt(p, sizeof p, "%s/.lock", fa_dir)) return 0;
+    for (tries = 0; tries < 50; tries++) {
+        long pid, st; int fd = sy_open(p, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) {
+            long me = (long)sy_pid();
+            int ok = !cx_fmt(ln, sizeof ln, "%ld %ld\n", me, fa_start_time(me)) && sy_write_all(fd, ln, (long)strlen(ln)) == 0;
+            sy_close(fd);
+            if (!ok) { (void)sy_unlink(p); return 0; }
+            return 1;
+        }
+        if (fd != -EEXIST) return 0;
+        if (fa_owner(p, &pid, &st) && !fa_alive(pid, st)) {
+            if (!cx_fmt(q, sizeof q, "%s/.lock.reap.%ld.%ld", fa_dir, (long)sy_pid(), (long)sy_now_ms()) && !sy_rename(p, q)) (void)sy_unlink(q);
+            continue;
+        }
+        sy_sleep_ms(2);
+    }
+    return 0;
+}
+
+static void fa_unlock(void) {
+    char p[1100];
+    if (!cx_fmt(p, sizeof p, "%s/.lock", fa_dir)) (void)sy_unlink(p);
+}
+
+static int fa_legacy_live(int cap) {
+    const char *h = getenv("HOME"); int used = 0, k;
+    if (!fa_using_default || !h || !*h) return 0;
+    for (k = 0; k < cap; k++) {
+        char p[1100]; long pid, st;
+        if (cx_fmt(p, sizeof p, "%s/.cache/unisacc/devsvc/slots/slot.%d", h, k)) break;
+        if (fa_owner(p, &pid, &st) && fa_alive(pid, st)) used++;
+    }
+    return used;
+}
+
 int fa_acquire_class(int w, const char *cls, int *slots, int max) {
-    int cap = fa_cap(), bud = (int)fa_envl("DEVSVC_CORE_BUDGET", 12), k, n = 0;
+    int cap = fa_cap(), k, n = 0;
+    int p1_floor = fa_limit_n("host.cores.p1_floor", 4);
+    int p3_cap = fa_limit_n("host.cores.p3_cap", 6);
+    int p4_cap = fa_limit_n("host.cores.p4_cap", 4);
     const char *c = (cls && *cls) ? cls : "P2";
     if (!fa_enabled()) return 0;
-    if (bud > 0 && bud < cap) cap = bud;
     if (w > cap) w = cap;
     if (w > max) w = max;
     if (w < 1) return 0;
-    /* class admission check (P0 release, P1 landing floor 4, P2 normal, P3 census idle cap 6, P4 rehearsal idle cap 4, PQ quiet) */
+    if (!fa_lock()) return 0;
+    /* class admission check under directory lock */
     {
-        int live_all = 0, live_fg = 0, live_p3 = 0, live_p4 = 0;
+        int live_all = fa_legacy_live(cap), live_fg = 0, live_p3 = 0, live_p4 = 0;
+        int bud = fa_limit_n("host.cores.budget", 12);
+        int is_bg = (!strcmp(c, "P3") || !strcmp(c, "P4"));
+        int floor = (cap >= bud || (is_bg && cap > p1_floor)) ? (p1_floor < cap ? p1_floor : cap) : 0;
+        int is_prio = (!strcmp(c, "P0") || !strcmp(c, "P1"));
         for (k = 0; k < cap; k++) {
             char p[1100], lcls[16]; long pid, st; int lw = 1;
             if (cx_fmt(p, sizeof p, "%s/slot.%d", fa_dir, k)) break;
@@ -181,12 +233,14 @@ int fa_acquire_class(int w, const char *cls, int *slots, int max) {
                 else live_fg++;
             }
         }
-        if (!strcmp(c, "PQ") && live_all > 0) return 0;
-        if (!strcmp(c, "P3") && (live_fg > 0 || live_p3 + w > 6)) return 0;
-        if (!strcmp(c, "P4") && (live_fg > 0 || live_p4 + w > 4)) return 0;
+        if (!strcmp(c, "PQ") && live_all > 0) { fa_unlock(); return 0; }
+        if (!is_prio && live_all + w > cap - floor) { fa_unlock(); return 0; }
+        if (!strcmp(c, "P3") && (live_fg > 0 || live_p3 + w > p3_cap)) { fa_unlock(); return 0; }
+        if (!strcmp(c, "P4") && (live_fg > 0 || live_p4 + w > p4_cap)) { fa_unlock(); return 0; }
     }
     for (k = 0; k < cap && n < w; k++) if (fa_take_meta(k, w, c)) slots[n++] = k;
-    if (n < w) { fa_release(slots, n); return 0; }
+    if (n < w) { fa_release(slots, n); fa_unlock(); return 0; }
+    fa_unlock();
     return n;
 }
 
