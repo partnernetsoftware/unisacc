@@ -15,6 +15,10 @@ inputs:
     description: Path of the unisacc.com launcher; the materialize step is skipped while it does not exist
     required: false
     default: ./unisacc.com
+  materializer:
+    description: Optional verified native std-materialize executable; runs directly and copies pinned files
+    required: false
+    default: ''
   require:
     description: When 'true', fail hard on checkout/materialize errors and assert 5 std dirs + manifest digest == pin table col 6
     required: false
@@ -42,18 +46,34 @@ runs:
       continue-on-error: ${{ inputs.require != 'true' }}
       env:
         LAUNCHER: ${{ inputs.launcher }}
+        MATERIALIZER: ${{ inputs.materializer }}
         REQUIRE: ${{ inputs.require }}
       run: |
         set -eu
         if [ ! -d cx-pkgs/.git ]; then echo "std-materialize: cx-pkgs not checked out (token?)"; exit 1; fi
         echo "UNISACC_CXPKGS=$GITHUB_WORKSPACE/cx-pkgs" >> "$GITHUB_ENV"
-        if [ ! -f "$LAUNCHER" ]; then echo "std-materialize: launcher $LAUNCHER not yet available; call again after it exists"; exit 0; fi
-        UNISACC_CXPKGS="$GITHUB_WORKSPACE/cx-pkgs" UNISACC_LAUNCHER="$LAUNCHER" sh tools/std-bootstrap.sh --snapshot
+        if [ -n "$MATERIALIZER" ]; then
+          test -x "$MATERIALIZER"
+          "$MATERIALIZER" materialize --root . --cxpkgs cx-pkgs --copy
+        else
+          if [ ! -f "$LAUNCHER" ]; then
+            echo "std-materialize: launcher $LAUNCHER not yet available"
+            test "$REQUIRE" != "true"
+            exit
+          fi
+          UNISACC_CXPKGS="$GITHUB_WORKSPACE/cx-pkgs" UNISACC_LAUNCHER="$LAUNCHER" sh tools/std-bootstrap.sh --snapshot
+        fi
         if [ "$REQUIRE" = "true" ]; then
           for pkg in core mem stream sys text; do
             test -d "cx/$pkg" || { echo "std-materialize: missing cx/$pkg"; exit 1; }
             want=$(awk -F'\t' -v p="$pkg" '$1==p{print $6}' build/ext-package-pins.tsv)
-            got=$(sha256sum "build/ext-package-files/$pkg.tsv" | awk '{print $1}')
+            manifest="build/ext-package-files/$pkg.tsv"
+            if command -v sha256sum >/dev/null; then
+              digest=$(sha256sum "$manifest")
+            else
+              digest=$(shasum -a 256 "$manifest")
+            fi
+            got=${digest%% *}
             [ -n "$want" ] && [ "$got" = "$want" ] || { echo "std-materialize: manifest digest mismatch for $pkg (want=$want got=$got)"; exit 1; }
           done
         fi

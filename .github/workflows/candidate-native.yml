@@ -20,7 +20,7 @@ on:
         type: string
         required: true
       release_tag:
-        description: 'Private v{version} draft with unisacc.com, pkg.bin, slice-win-arm64, std-materialized.tar and arm64.kernel'
+        description: 'Private v{version} draft with unisacc.com, pkg.bin and slice-win-arm64'
         type: string
         required: true
 permissions:
@@ -38,7 +38,32 @@ env:
   APE_SHA: ${{ inputs.ape_sha256 }}
   COMMIT: ${{ inputs.commit }}
 jobs:
+  workflow-identity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Require identical workflow bytes at the dispatch and test commits
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [ "$GITHUB_SHA" != "$COMMIT" ]; then git fetch --no-tags --depth=1 origin "$COMMIT"; fi
+          for path in .github/workflows/candidate-native.yml .github/actions/std-materialize/action.yml; do
+            actual=$(git rev-parse --verify "$GITHUB_SHA:$path")
+            expected=$(git rev-parse --verify "$COMMIT:$path")
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::workflow input mismatch path=$path dispatch=$actual commit=$expected"
+              exit 1
+            fi
+          done
   ffi-lnx:
+    needs: workflow-identity
     # Reference output for the win FFI probes: the same sources, same candidate, compiled for and run on lnx/x86_64.
     permissions:
       contents: write
@@ -94,6 +119,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   cell-tools:
+    needs: workflow-identity
     # The cell must not itself depend on the default -run, which is the thing under test on osx/win
     # (CI-RUN-1: -run is broken there). The candidate cross-compiles the cell tool for those slices on lnx/x86_64.
     permissions:
@@ -102,7 +128,6 @@ jobs:
     timeout-minutes: 8
     outputs:
       release_version: ${{ steps.release-metadata.outputs.version }}
-      std_sha: ${{ steps.cell-material.outputs.std_sha }}
       arm64_kernel_sha: ${{ steps.cell-material.outputs.arm64_kernel_sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -149,7 +174,6 @@ jobs:
             done
             ls -l "cell-tools/candidate-qualify-$s" "cell-tools/stdio-crossunit-$s" "cell-tools/check-stream-pipe-$s"
           done
-          cat cell-tools/manifest.tsv
           for t in lnx/x86_64 lnx/arm64 osx/x86_64 osx/arm64 win/x86_64 win/arm64; do
             ext=""
             if [ "${t%/*}" = win ]; then ext=".exe"; fi
@@ -157,6 +181,21 @@ jobs:
             timeout 60 sh ./unisacc.com -b "$t" -o "$o" tools/surf-probe.cx
             ls -l "$o"
           done
+          pids=()
+          for t in osx/x86_64 osx/arm64 win/x86_64 win/arm64; do
+            ext=""
+            if [ "${t%/*}" = win ]; then ext=".exe"; fi
+            o="cell-tools/std-materialize-${t%/*}-${t#*/}${ext}"
+            (
+              timeout 60 sh ./unisacc.com -b "$t" -o "$o" tools/std-materialize.cx
+              printf '%s\t%s\t%s\t%s\n' "$APE_SHA" "$COMMIT" "$o" "$(sha256sum "$o" | cut -d' ' -f1)" > "$o.id"
+            ) & pids+=("$!")
+          done
+          rc=0
+          for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
+          test "$rc" = 0
+          cat cell-tools/std-materialize-*.id >> cell-tools/manifest.tsv
+          cat cell-tools/manifest.tsv
       - name: Build the ARM64 core differential from the candidate checkout
         id: cell-material
         shell: bash
@@ -172,13 +211,11 @@ jobs:
           for tool in check-core-run-diff core-run-diff-cx core-run-diff-kernel; do
             timeout 60 sh ./unisacc.com -b osx/arm64 -o "$d/$tool" "tools/$tool.cx"
           done
+          timeout 60 sh ./unisacc.com -b osx/arm64 -o "$d/extract-ape-pkg" tools/check-win-runtime-smoke.cx
+          timeout 60 sh ./unisacc.com -b osx/arm64 -o "$d/p3-explode" tools/p3-explode.cx
           printf '%s\t%s\n' "$COMMIT" "$APE_SHA" > "$d/identity.tsv"
-          sha256sum "$d"/{identity.tsv,check-core-run-diff,core-run-diff-cx,core-run-diff-kernel} > "$d/SHA256SUMS"
-          # Match the deterministic tar prepared from these same pinned std manifests.
-          tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-            -cf "$RUNNER_TEMP/std-materialized.tar" cx/core cx/mem cx/stream cx/sys cx/text ext
-          std_sha=$(sha256sum "$RUNNER_TEMP/std-materialized.tar" | cut -d' ' -f1)
-          printf 'std_sha=%s\narm64_kernel_sha=%s\n' "$std_sha" "$kernel_sha" >> "$GITHUB_OUTPUT"
+          sha256sum "$d"/{identity.tsv,check-core-run-diff,core-run-diff-cx,core-run-diff-kernel,extract-ape-pkg,p3-explode} > "$d/SHA256SUMS"
+          printf 'arm64_kernel_sha=%s\n' "$kernel_sha" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cell-tools
@@ -188,11 +225,17 @@ jobs:
             cell-tools/stdio-crossunit-osx-*
             cell-tools/check-stream-pipe-osx-*
             cell-tools/surf-probe-*
+            cell-tools/std-materialize-osx-x86_64
+            cell-tools/std-materialize-osx-arm64
+            cell-tools/std-materialize-win-x86_64.exe
+            cell-tools/std-materialize-win-arm64.exe
             cell-tools/core-run/identity.tsv
             cell-tools/core-run/SHA256SUMS
             cell-tools/core-run/check-core-run-diff
             cell-tools/core-run/core-run-diff-cx
             cell-tools/core-run/core-run-diff-kernel
+            cell-tools/core-run/extract-ape-pkg
+            cell-tools/core-run/p3-explode
           if-no-files-found: error
           retention-days: 7
   candidate:
@@ -230,41 +273,47 @@ jobs:
         with:
           name: cell-tools
           path: cell-tools
-      - name: Fetch and verify private runner-local cell materials
+      - name: Verify the native std materializer
+        if: matrix.os != 'lnx'
+        id: native-std
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "${TARGET%/*}" = win ]; then ext=".exe"; fi
+          tool="cell-tools/std-materialize-${TARGET%/*}-${TARGET#*/}${ext}"
+          sha=$(awk -F '\t' -v a="$APE_SHA" -v c="$COMMIT" -v p="$tool" \
+            '$1==a && $2==c && $3==p { n++; h=$4 } END { if(n != 1) exit 1; print h }' cell-tools/manifest.tsv)
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+          if command -v sha256sum >/dev/null; then
+            printf '%s  %s\n' "$sha" "$tool" | sha256sum -c -
+          else
+            printf '%s  %s\n' "$sha" "$tool" | shasum -a 256 -c -
+          fi
+          chmod +x "$tool"
+          printf 'path=./%s\n' "$tool" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/std-materialize
+        timeout-minutes: 3
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./candidate/unisacc.com
+          materializer: ${{ steps.native-std.outputs.path }}
+          require: 'true'
+      - name: Fetch the private Windows ARM64 slice and model package
+        if: matrix.native_slice == 'file'
         timeout-minutes: 3
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           GH_TOKEN: ${{ github.token }}
-          STD_SHA: ${{ needs.cell-tools.outputs.std_sha }}
-          KERNEL_SHA: ${{ needs.cell-tools.outputs.arm64_kernel_sha }}
-          TARGET: ${{ matrix.os }}/${{ matrix.arch }}
-          NATIVE_SLICE: ${{ matrix.native_slice }}
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
-          [[ "$STD_SHA" =~ ^[0-9a-f]{64}$ && "$KERNEL_SHA" =~ ^[0-9a-f]{64}$ ]]
-          hash_check() {
-            if command -v sha256sum >/dev/null; then sha256sum -c; else shasum -a 256 -c -; fi
-          }
-          install -d -m 700 candidate/core-run
-          gh release download "$RELEASE_TAG" --pattern std-materialized.tar --repo "$GITHUB_REPOSITORY" --dir candidate
-          printf '%s  candidate/std-materialized.tar\n' "$STD_SHA" | hash_check
-          tar -xf candidate/std-materialized.tar
-          test -f cx/sys/fs.cx
-          case "$TARGET" in
-            lnx/arm64|osx/arm64)
-              gh release download "$RELEASE_TAG" --pattern arm64.kernel --repo "$GITHUB_REPOSITORY" --dir candidate/core-run
-              printf '%s  candidate/core-run/arm64.kernel\n' "$KERNEL_SHA" | hash_check
-              ;;
-          esac
-          if [ "$NATIVE_SLICE" = file ]; then
-            install -d -m 700 slice
-            gh release download "$RELEASE_TAG" --pattern slice-win-arm64 --pattern pkg.bin --repo "$GITHUB_REPOSITORY" --dir slice
-            test -s slice/slice-win-arm64
-            test -s slice/pkg.bin
-          fi
+          install -d -m 700 slice
+          gh release download "$RELEASE_TAG" --pattern slice-win-arm64 --pattern pkg.bin --repo "$GITHUB_REPOSITORY" --dir slice
+          test -s slice/slice-win-arm64
+          test -s slice/pkg.bin
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.os == 'win' && matrix.arch == 'x86_64'
         with:
@@ -421,26 +470,42 @@ jobs:
       - name: Compare reference, unpacked and packed core runs on native ARM64
         if: matrix.arch == 'arm64' && matrix.os != 'win'
         shell: bash
+        env:
+          KERNEL_SHA: ${{ needs.cell-tools.outputs.arm64_kernel_sha }}
         run: |
           set -euo pipefail
           case "$(uname -m)" in aarch64|arm64) ;; *) exit 2 ;; esac
           d=cell-tools/core-run
           [ "$(cat "$d/identity.tsv")" = "$(printf '%s\t%s' "$COMMIT" "$APE_SHA")" ]
           [ "$(git rev-parse HEAD)" = "$COMMIT" ]
+          [[ "$KERNEL_SHA" =~ ^[0-9a-f]{64}$ ]]
           if [ "$TARGET" = osx/arm64 ]; then
             shasum -a 256 -c "$d/SHA256SUMS"
-            kernel_sha=$(shasum -a 256 candidate/core-run/arm64.kernel | cut -d' ' -f1)
-            chmod +x "$d"/{check-core-run-diff,core-run-diff-cx,core-run-diff-kernel}
-            tools/bound 55 "$d/check-core-run-diff" "$PWD" "$PWD/candidate/core-run" --isa arm64 --native \
+            chmod +x "$d"/{check-core-run-diff,core-run-diff-cx,core-run-diff-kernel,extract-ape-pkg,p3-explode}
+            kdir=$(mktemp -d "$RUNNER_TEMP/core-run-arm64.XXXXXX")
+            tools/bound 20 "$d/extract-ape-pkg" --extract-ape-pkg --ape "$PWD/unisacc.com" --out-pkg "$kdir/pkg.bin"
+            tools/bound 20 "$d/p3-explode" "$kdir/pkg.bin" "$kdir/p4"
+            printf '\000kernel/arm64' > "$kdir/arm64.key"
+            count=0
+            for key in "$kdir"/p4/resources/*.key; do
+              if cmp -s "$key" "$kdir/arm64.key"; then kernel="${key%.key}.bin"; count=$((count + 1)); fi
+            done
+            if [ "$count" != 1 ]; then echo "::error::expected one embedded kernel/arm64 record, got $count"; exit 1; fi
+            printf '%s  %s\n' "$KERNEL_SHA" "$kernel" | shasum -a 256 -c -
+            cp "$kernel" "$kdir/arm64.kernel"
+            tools/bound 55 "$d/check-core-run-diff" "$PWD" "$kdir" --isa arm64 --native \
               "$d/core-run-diff-cx" "$d/core-run-diff-kernel" | tee "evidence/core-diff-osx-arm64.log"
           else
             sha256sum -c "$d/SHA256SUMS"
-            kernel_sha=$(sha256sum candidate/core-run/arm64.kernel | cut -d' ' -f1)
-            tools/bound 55 sh ./unisacc.com tools/check-core-run-diff.cx -- "$PWD" "$PWD/candidate/core-run" --isa arm64 |
+            kdir="$RUNNER_TEMP/core-run-arm64"
+            tools/bound 60 sh ./unisacc.com tools/kernel-route.cx -- "$PWD" "$kdir" \
+              --constructor "$PWD/unisacc.com" --constructor-sha "$APE_SHA" --isa arm64
+            printf '%s  %s/arm64.kernel\n' "$KERNEL_SHA" "$kdir" | sha256sum -c -
+            tools/bound 55 sh ./unisacc.com tools/check-core-run-diff.cx -- "$PWD" "$kdir" --isa arm64 |
               tee "evidence/core-diff-lnx-arm64.log"
           fi
           printf 'CORE_DIFF\ttarget=%s\tcommit=%s\tape_sha256=%s\tkernel_sha256=%s\tstatus=PASS\n' \
-            "$TARGET" "$COMMIT" "$APE_SHA" "$kernel_sha" | tee "evidence/core-diff-${{ matrix.os }}-arm64.tsv"
+            "$TARGET" "$COMMIT" "$APE_SHA" "$KERNEL_SHA" | tee "evidence/core-diff-${{ matrix.os }}-arm64.tsv"
       - name: Cleanup APE noexec tmpfs mount (Linux)
         if: always() && matrix.os == 'lnx'
         timeout-minutes: 1
@@ -990,10 +1055,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
   report:
-    needs: candidate
+    needs: [candidate, workflow-identity]
     permissions:
       contents: write
-    if: always()
+    if: always() && needs.workflow-identity.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
