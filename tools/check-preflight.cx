@@ -1,6 +1,8 @@
 /* tools/check-preflight.cx -- tools/preflight.cx against positive and negative fixtures of every rule.
  *
  *   sh ./unisacc.com tools/check-preflight.cx        (from the repo root)
+ *   sh ./unisacc.com tools/check-preflight.cx -- --pack-executor SNAP CHAIN [VERIFIER]
+ *     Replays a completed chain's P3 and final P4 plus executor-identity mutations.
  *
  * Builds fixtures under sy_tmpdir()/check-preflight-PID from the positive/negative example columns of
  * build/preflight-rules.tsv and runs the real tool:
@@ -164,10 +166,89 @@ static int run(const char *boot, const char *ctor, const char *r, const char *b,
     return rc;
 }
 
-int main(void) {
+static void pack_executor_variants(const char *pkg) {
+    static const char key[] = "tape/executor/identity.tsv";
+    static const char v2[] = "# tape-executor-v2 abi=sysv-tape-vm-v1\n";
+    size_t n = 0;
+    char *src = cx_read(pkg, &n);
+    if (!src || n < 100 || memcmp(src, "P 4 ", 4)) die("read release P4");
+    /* Locate the raw record to perturb; the child verifies the full P4 structure. */
+    size_t key_at = 0, prefix = 0;
+    unsigned long kl = 0, len = 0, raw = 0;
+    unsigned codec = 0, old_crc = 0;
+    for (size_t i = 80; i + sizeof key + sizeof v2 < n; i++) {
+        if (memcmp(src + i, key, sizeof key - 1) ||
+            memcmp(src + i + sizeof key - 1, v2, sizeof v2 - 1)) continue;
+        if (key_at) die("duplicate executor identity");
+        key_at = i;
+        for (long j = (long)i - 3; j >= (long)i - 80; j--) {
+            if (src[j] != 'F' || src[j + 1] != ' ') continue;
+            int used = 0;
+            if (sscanf(src + j, "F %lu %lu %lu %u %u%n", &kl, &len, &raw, &codec, &old_crc, &used) == 5 &&
+                (size_t)j + (size_t)used + 1 == i && src[i - 1] == '\n') { prefix = (size_t)j; break; }
+        }
+    }
+    size_t data_at = key_at + sizeof key - 1;
+    if (!prefix || kl != sizeof key - 1 || codec || len != raw ||
+        len <= sizeof v2 || len > n - data_at || cp_crc32(src + data_at, (long)len) != old_crc)
+        die("invalid release executor identity");
+    const char *const names[] = {"identity-body.pkg", "identity-v3.pkg", "identity-crc.pkg"};
+    char *payload = src + data_at;
+    size_t suffix = n - key_at;
+    for (int i = 0; i < 3; i++) {
+        size_t offset = i == 1 ? sizeof "# tape-executor-v" - 1 : len - 2;
+        char before = payload[offset], path[4400];
+        if (i == 0) payload[offset] ^= 1;
+        if (i == 1) payload[offset] = '3';
+        unsigned crc = i == 2 ? old_crc ^ 1U : cp_crc32(payload, (long)len);
+        p(path, names[i]);
+        FILE *f = fopen(path, "wb");
+        if (!f) die("open executor variant");
+        if (fwrite(src, 1, prefix, f) != prefix ||
+            fprintf(f, "F %lu %lu %lu 0 %u\n", kl, len, raw, crc) <= 0 ||
+            fwrite(src + key_at, 1, suffix, f) != suffix || fclose(f)) die("write executor variant");
+        payload[offset] = before;
+    }
+    mm_free(src);
+}
+
+static int check_pack_executor(const char *snap, const char *chain, const char *verifier) {
+    char pre[4400], final[4400], body[4400], v3[4400], crc[4400];
+    if (cx_fmt(pre, sizeof pre, "%s/p3-run/compiler.p4.pkg", chain) ||
+        cx_fmt(final, sizeof final, "%s/compiler.p4.pkg", chain)) die("chain package path");
+    if (sy_mkdtemp(sy_tmpdir(), "check-pack-executor", work, sizeof work)) die("executor fixture dir");
+    p(body, "identity-body.pkg"); p(v3, "identity-v3.pkg"); p(crc, "identity-crc.pkg");
+    pack_executor_variants(final);
+    const char *const cases[] = {"p3-v1", "final-v2", "p3-v2", "final-v1", "final-body", "final-v3", "final-crc"};
+    const char *const packages[] = {pre, final, final, pre, body, v3, crc};
+    for (int i = 0; i < 7; i++) {
+        char why[256] = {0};
+        np_result r = {0};
+        char *av[] = {"sh", "./unisacc.com", (char *)verifier, "--", "--pkg-tape-verify-fixture", /* lint:allow R1-product invokes the checkout product to verify authentic chain P4 resources */
+                      root, (char *)snap, (char *)chain, (char *)packages[i],
+                      i == 0 || i == 2 ? 0 : "--release-models", 0};
+        int rc = np_run(av, root, 0, 25, &r, why, sizeof why) == 0 ? r.rc : -1;
+        const char *want = i == 6 ? "REFUSE embedded tape F record CRC mismatch: tape/executor/identity.tsv" :
+                                   "REFUSE embedded tape F record SHA mismatch vs chain tape build: tape/executor/identity.tsv";
+        int pass = i < 2 ? rc == 0 && r.out && strstr(r.out, "PKG_TAPE_VERIFY\t") :
+                           rc == 2 && r.err && strstr(r.err, want);
+        printf("PACK_EXECUTOR_CASE name=%s rc=%d expect=%d\n", cases[i], rc, i < 2 ? 0 : 2);
+        ck(pass, cases[i]);
+        if (!pass && r.err) fputs(r.err, stderr);
+        np_free(&r);
+    }
+    if (cx_rmtree(work)) die("executor fixture cleanup");
+    printf("CHECK_PREFLIGHT_PACK_EXECUTOR\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
     char head[41], prev[41], json[512], d1[4400], d2[4400], d3[4400];
     int rc, row;
     if (sy_cwd(root, sizeof root) < 0) die("cwd");
+    if ((argc == 4 || argc == 5) && tx_eqz(argv[1], "--pack-executor"))
+        return check_pack_executor(argv[2], argv[3], argc == 5 ? argv[4] : "tools/candidate-chain.cx");
+    if (argc != 1) die("usage: check-preflight [--pack-executor SNAP CHAIN [VERIFIER]]");
     if (cx_fmt(work, sizeof work, "%s/check-preflight-%d", sy_tmpdir(), (int)getpid())) die("work");
     if (sy_exists(work) == 1 && cx_rmtree(work)) die("old work");
     if (sy_mkdir(work, 0700)) die("work mkdir");
