@@ -279,7 +279,6 @@ static void tl_num(TlOut *o, int v) {
  */
 static int tl_state_load(TlState *st, unsigned char *base, long long len, long long cap, int mutable_mode) {
     long long *h;
-    long long i;
     long long ents_bytes;
     long long avail;
     long long max_ents;
@@ -341,15 +340,16 @@ static int tl_state_load(TlState *st, unsigned char *base, long long len, long l
         max_ents = st->nent + slack / 24LL;
         pool_base = TLNK_ST_HDR_SIZE + max_ents * 12LL;
     }
-    /* Move pool up to pool_base (backward copy to handle overlap) */
     if (st->pool_len > 0) {
-        unsigned char *src = base + TLNK_ST_HDR_SIZE + st->nent * 12LL;
-        unsigned char *dst = base + pool_base;
-        if (dst != src) {
-            if (dst >= src + st->pool_len) {
-                __tape_mem_copy(dst, src, (long)st->pool_len);
-            } else {
-                for (i = st->pool_len - 1; i >= 0; i--) dst[i] = src[i];
+        long long compact = TLNK_ST_HDR_SIZE + st->nent * 12LL;
+        long long gap = pool_base - compact;
+        if (gap > 0) {
+            long long left = st->pool_len;
+            /* Each copy is disjoint; move the tail first when shifting up. */
+            while (left > 0) {
+                long long chunk = left < gap ? left : gap;
+                left -= chunk;
+                __tape_mem_copy(base + pool_base + left, base + compact + left, (long)chunk);
             }
         }
     }
@@ -361,15 +361,18 @@ static int tl_state_load(TlState *st, unsigned char *base, long long len, long l
 
 static long long tl_state_save(TlState *st) {
     long long *h = (long long *)st->base;
-    long long i;
     long long ents_bytes = st->nent * 12LL;
     unsigned char *dst_pool = st->base + TLNK_ST_HDR_SIZE + ents_bytes;
     unsigned char *src_pool = (unsigned char *)st->pool;
-    if (st->pool_len > 0 && dst_pool != src_pool) {
-        if (dst_pool + st->pool_len <= src_pool) {
-            __tape_mem_copy(dst_pool, src_pool, (long)st->pool_len);
-        } else {
-            for (i = 0; i < st->pool_len; i++) dst_pool[i] = src_pool[i];
+    long long gap = src_pool - dst_pool;
+    if (gap > 0) {
+        long long at = 0;
+        /* Each copy is disjoint; move the head first when compacting down. */
+        while (at < st->pool_len) {
+            long long left = st->pool_len - at;
+            long long chunk = left < gap ? left : gap;
+            __tape_mem_copy(dst_pool + at, src_pool + at, (long)chunk);
+            at += chunk;
         }
     }
     h[0] = st->source_next;

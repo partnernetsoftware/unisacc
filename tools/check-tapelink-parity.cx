@@ -85,6 +85,7 @@ typedef struct {
     unsigned long long argbuf_off;
     unsigned long long memlimit;
     unsigned long long ibm_cap;
+    unsigned long long steps;
     unsigned char *ma;
     unsigned char *snap;
     unsigned char *ia;
@@ -260,6 +261,7 @@ static int tlp_exec_status(TlpEnv *e, const unsigned char *init_mem,
                    want, fault, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
         return 0;
     }
+    e->steps = ra[2];
     return 1;
 }
 
@@ -402,6 +404,43 @@ static int tlp_run_op(TlpEnv *e, unsigned char *init_mem,
 static void tlp_wr_le(unsigned char *p, int w, unsigned long long v) {
     int i;
     for (i = 0; i < w; i++) { p[i] = (unsigned char)(v & 255ULL); v >>= 8; }
+}
+
+static int tlp_state_block_copy(TlpEnv *e, unsigned char *init_mem) {
+    enum { SLACK = 3072, GAP = (SLACK / 36) * 12, POOL_MAX = 30617 };
+    static const struct { long len, slack, entries; } cases[] = {
+        {0, SLACK, 0}, {1, SLACK, 0}, {GAP - 1, SLACK, 0},
+        {GAP, SLACK, 0}, {GAP + 1, SLACK, 0}, {POOL_MAX, SLACK, 0},
+        /* Only 480 bytes of slack: the 64-entry reservation cannot fit. */
+        {721, 480, 1}
+    };
+    unsigned char expected_header[TLP_ST_HDR_SIZE + 12] = {0};
+    unsigned char *state = (unsigned char *)mm_zalloc(sizeof expected_header + POOL_MAX + SLACK);
+    if (!state) return 0;
+    int ok = 1;
+    for (int i = 0; i < (int)(sizeof cases / sizeof cases[0]); i++) {
+        long n = cases[i].len, nent = cases[i].entries;
+        long head = TLP_ST_HDR_SIZE + nent * 12, len = head + n;
+        long long ret = -1, flags = -1;
+        tlp_wr_le(expected_header + 80, 8, (unsigned long long)nent);
+        tlp_wr_le(expected_header + 88, 8, (unsigned long long)n);
+        tlp_wr_le(expected_header + TLP_ST_HDR_SIZE, 4, 2);
+        tlp_wr_le(expected_header + TLP_ST_HDR_SIZE + 8, 4, 3);
+        mm_copy(state, head, expected_header, head);
+        for (long j = 0; j < n; j++) state[head + j] = (unsigned char)(j * 31 + j / 19);
+        int pass = tlp_run_op(e, init_mem, state, &len, head + n + cases[i].slack,
+                              2, 0, "", 0, 256, 0, &ret, 0, &flags, 0, 0);
+        if (!pass || ret || flags || len != head + n ||
+            !tlp_bytes_eq(state, expected_header, (unsigned long long)head)) ok = 0;
+        for (long j = 0; j < n; j++)
+            if (state[head + j] != (unsigned char)(j * 31 + j / 19)) ok = 0;
+        /* A large overlapping pool must not cost a VM instruction per byte. */
+        sy_printf("STATE_COPY\tpool=%ld\tslack=%ld\tentries=%ld\tsteps=%llu\n",
+                  n, cases[i].slack, nent, e->steps);
+        if (n == POOL_MAX && e->steps >= (unsigned long long)n) ok = 0;
+    }
+    mm_free(state);
+    return ok;
 }
 
 static long tlp_make_elf_obj(unsigned char *dst, long cap, const char *tape, long tlen) {
@@ -807,6 +846,7 @@ int main(void) {
                tx_contains(merged, (long)ex, vt0, (long)tlp_slen(vt0)), "token-register-shaped-local-symbols");
     }
     tlp_ck(tlp_token_bounds(), "token-scan-and-arena-bounds");
+    tlp_ck(tlp_state_block_copy(&env, init_mem), "state-block-copy-overlap-and-step-budget");
 
     mm_free(init_mem);
     tlp_env_free(&env);
