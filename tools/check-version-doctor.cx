@@ -1,0 +1,197 @@
+/* Real-entry checks for the version bookkeeping diagnostics. */
+#pragma cx use cxlib.procrun
+#pragma cx use cxlib.versiongates
+#pragma cx use mem.heap
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use text.conv
+#pragma cx use text.text
+
+#define CAP 4400
+#define EXEMPT "build/check-batch-exemptions.tsv"
+#define HEADER "check\treason\tlane\towner\texpires_utc\n"
+#define TOOL_REGISTRY "tests/tools-compile-sources.tsv"
+#define PUSH_TOOL "tools/push-replay.cx"
+#define PUSH_ROW PUSH_TOOL "\tregular\n"
+#define REGISTRY "tools/check-extra.cx\tregular\ntools/check-main.cx\tregular\n" PUSH_ROW
+#define MARKER "CHECK_VERSION_DOCTOR"
+static char fixture[CAP], launcher[CAP], doctor[CAP];
+static int failed;
+
+static void check(int ok, const char *name) {
+    sy_printf("%s\tversion-doctor.%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) failed++;
+}
+static int put(const char *path, const char *text) {
+    char dest[CAP];
+    return cx_path_join(dest, sizeof dest, fixture, path) || cx_write(dest, text, tx_len(text, 4096));
+}
+static int git(char **args) {
+    pr_result r;
+    int ok = !pr_run("version doctor fixture Git", args, fixture, 0, 5, &r) && !r.rc && !r.residue;
+    if (!ok) pr_echo(&r);
+    pr_free(&r);
+    return ok;
+}
+static int commit_path(const char *path) {
+    char *add[] = {"git", "add", "--", (char *)path, 0};
+    char *commit[] = {"git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                      "commit", "--no-gpg-sign", "-qm", "Record fixture input", "--", (char *)path, 0};
+    return git(add) && git(commit);
+}
+static int remote_tip(const char *value) {
+    char *set[] = {"git", "update-ref", "refs/remotes/origin/v1.2.3", (char *)value, 0};
+    char *del[] = {"git", "update-ref", "-d", "refs/remotes/origin/v1.2.3", 0};
+    return git(value ? set : del);
+}
+static int set_exemption(long expiry) {
+    char row[256];
+    return !cx_fmt(row, sizeof row, HEADER "tools/check-extra.cx\tfrozen package needed\tpackage\tcc\t%ld\n", expiry) && !put(EXEMPT, row);
+}
+static int setup(void) {
+    char path[CAP], roster[256];
+    const char *dirs[] = {"build", "tests/manifests", "plans", "tools", 0};
+    for (int i = 0; dirs[i]; i++)
+        if (cx_path_join(path, sizeof path, fixture, dirs[i]) || sy_mkdir_all(path, 0700)) return 0;
+    char *init[] = {"git", "init", "-q", "--template=", "-b", "main", 0};
+    char *add[] = {"git", "add", "--", "build", "tests", "plans", "tools", 0};
+    char *commit[] = {"git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                      "commit", "--no-gpg-sign", "-qm", "Version doctor fixture", 0};
+    if (!git(init) || cx_fmt(roster, sizeof roster, "version\towners\texpires_utc\tgranted_by\nv1.2.3\talice\t%ld\tcc\n", sy_wall_s() + 3600)) return 0;
+    const char batch[] = "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n"
+        "tools-compile-000\tIMPLEMENTED\tinterfaces\ttests/tools-compile.cx\tSOURCE\tlnx/x86_64\t85\t-\ttests/tools-compile.cx\t{root};{out};0\tshard\trc0:TOOLS_COMPILE\tproduct\tdaily\n"
+        "main\tIMPLEMENTED\tinterfaces\ttools/check-main.cx\tSOURCE\tlnx/x86_64\t85\t-\ttools/check-main.cx\t-\tmain\trc0:CHECK_MAIN\tproduct\tcommit\n";
+    return !put("build/version-integrators.tsv", roster) && !put("build/version-seq.tsv", "1\t1.2.3\tTools\tactive\tfixture\n") &&
+        !put("plans/v1.2.3.md", "planned_units=1\na_class=Tools\na_files_cap=1\n") && !put("tests/batches.tsv", batch) &&
+        !put("tests/coverage.tsv", "id\tlayer\timplementation\texpected_or_gap\tsource\n") &&
+        !put("tests/manifests/tools-compile-000.tsv", "# fixture\n") && !put(TOOL_REGISTRY, REGISTRY) &&
+        !put("tools/check-main.cx", "int main(void) { return 0; }\n") &&
+        !put("tools/check-extra.cx", "int main(void) { return 1; }\n") &&
+        !put(PUSH_TOOL, "int main(void) { return 0; }\n") &&
+        set_exemption(sy_wall_s() + 3600) && git(add) && git(commit) && remote_tip("HEAD");
+}
+static int contains(const pr_result *r, const char *value) {
+    return r->out && tx_contains(r->out, r->outn, value, tx_len(value, 512));
+}
+static int diagnose(const char *owner, int expected_rc, const char *want, const char *other, int *gaps) {
+    pr_result r;
+    char *args[] = {"sh", launcher, doctor, "--", "--repo", fixture, "--version", "v1.2.3", "--owner", (char *)owner, "--since", "HEAD", 0};
+    int ok = !pr_run("version doctor", args, 0, 0, expected_rc == 2 ? 18 : 10, &r) && !r.residue && r.rc == expected_rc &&
+             contains(&r, want) && (!other || contains(&r, other));
+    if (ok && gaps) {
+        long at = tx_find(r.out, r.outn, "\nGAPS=", 6);
+        int64_t n = -1;
+        if (at >= 0) {
+            at += 6;
+            long len = tx_chr(r.out + at, r.outn - at, ' ');
+            ok = len > 0 && !tx_to_i64(r.out + at, len, 10, &n) && n >= 0 && n <= 12;
+        } else ok = 0;
+        if (ok) *gaps = (int)n;
+    }
+    if (!ok) pr_echo(&r);
+    pr_free(&r);
+    return ok;
+}
+static int diagnosis(const char *owner, const char *want, const char *other, int *gaps) {
+    return diagnose(owner, 1, want, other, gaps);
+}
+static void unmeasured_cases(void) {
+    const char passing[] = "case \"$1\" in\n tools/verseq-gen.cx) printf 'VERSEQ_SUMMARY checks=1 fail=0\\n';;\n"
+        " tools/tables-gen.cx) exit 0;;\n tools/derive.cx) exit 0;;\n *) exit 2;;\nesac\n";
+    const char nested_timeout[] = "case \"$1\" in\n tools/verseq-gen.cx) printf 'VERSEQ_SUMMARY checks=1 fail=0\\n';;\n"
+        " tools/tables-gen.cx) exit 124;;\n tools/derive.cx) exit 0;;\n *) exit 2;;\nesac\n";
+    const char slow[] = "case \"$1\" in\n tools/verseq-gen.cx) printf 'VERSEQ_SUMMARY checks=1 fail=0\\n';;\n"
+        " tools/tables-gen.cx) exec sleep 30;;\n tools/derive.cx) exit 0;;\n *) exit 2;;\nesac\n";
+    int ready = !put("unisacc.com", passing);
+    check(ready && diagnose("alice", 0, "DOCTOR\tD8\tOK", "GAPS=0 UNMEASURED=0 LEGACY=0", 0), "bounded-control-completes");
+    check(ready && remote_tip(0) &&
+          diagnose("alice", 2, "DOCTOR\tD3\tUNMEASURED", "GAPS=0 UNMEASURED=1 LEGACY=0", 0),
+          "missing-tracking-ref-is-unmeasured");
+    check(ready && remote_tip("HEAD") && !put("unisacc.com", nested_timeout) &&
+          diagnose("alice", 2, "DOCTOR\tD8\tUNMEASURED", "GAPS=0 UNMEASURED=1 LEGACY=0", 0),
+          "nested-deadline-status-is-unmeasured");
+    check(ready && !put("unisacc.com", slow) &&
+          diagnose("alice", 2, "DOCTOR\tD8\tUNMEASURED", "GAPS=0 UNMEASURED=1 LEGACY=0", 0),
+          "child-deadline-is-unmeasured-not-green");
+    char path[CAP];
+    if (cx_path_join(path, sizeof path, fixture, "unisacc.com") || sy_unlink(path)) check(0, "remove-fixture-launcher");
+}
+static void legacy_cases(int baseline) {
+    const char manifest[] = "tests/manifests/tools-compile-000.tsv";
+    char path[CAP], cutoff[100], oid[41];
+    int current;
+    char *add[] = {"git", "add", "-u", "--", (char *)manifest, 0};
+    char *commit[] = {"git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                      "commit", "--no-gpg-sign", "-qm", "Record historical manifest backlog", 0};
+    int removed = !cx_path_join(path, sizeof path, fixture, manifest) && !sy_unlink(path);
+    check(removed && diagnosis("alice", "DOCTOR_DETAIL\tD5\tMISSING_MANIFEST\ttools-compile-000", "DOCTOR\tD5\tRED", &current) &&
+          current == baseline + 1, "non-legacy-missing-manifest-is-red");
+    int anchored = removed && git(add) && git(commit) && vg_git_commit(fixture, "HEAD", oid) &&
+        !cx_fmt(cutoff, sizeof cutoff, "scope\tbase_commit\ntools-compile\t%s\n", oid) &&
+        !put("build/version-doctor-legacy.tsv", cutoff);
+    check(anchored && diagnosis("alice", "DOCTOR_DETAIL\tD5\tMISSING_MANIFEST\ttools-compile-000", "LEGACY=0", &current),
+          "working-cutoff-cannot-launder-missing-manifest");
+    char *publish[] = {"git", "update-ref", "refs/heads/main", "HEAD", 0};
+    anchored = anchored && commit_path("build/version-doctor-legacy.tsv") && git(publish);
+    check(anchored && diagnosis("alice", "DOCTOR_DETAIL\tD5\tLEGACY_MANIFEST\ttools-compile-000", "DOCTOR\tD5\tLEGACY\tn=1", &current) &&
+          current == baseline + 1, "only-cutoff-backlog-is-legacy");
+    check(anchored && !put(manifest, "# backfilled fixture\n") &&
+          diagnosis("alice", "DOCTOR\tD5\tOK", "LEGACY=0", &current) && current == baseline, "backfill-reduces-legacy-count");
+}
+static void cases(void) {
+    unmeasured_cases();
+    int baseline, current;
+    /* This fixture deliberately has no derive or verseq entry. The same real
+     * unavailable gates remain red while one bookkeeping field changes. */
+    int measured = diagnosis("alice", "DOCTOR_DETAIL\tD6\tEXEMPT\ttools/check-extra.cx", "DOCTOR\tD5\tOK", &baseline);
+    check(measured, "recorded-exemption-identified");
+    check(measured && !put(EXEMPT, HEADER) &&
+          diagnosis("alice", "DOCTOR_DETAIL\tD6\tEXEMPT\ttools/check-extra.cx", "DOCTOR\tD6\tOK", &current) &&
+          current == baseline, "working-exemption-does-not-override-main");
+    check(measured && commit_path(EXEMPT) &&
+          diagnosis("alice", "DOCTOR_DETAIL\tD6\tUNREGISTERED\ttools/check-extra.cx", "DOCTOR\tD6\tRED", &current) &&
+          current == baseline + 1, "removing-exemption-adds-one-gap");
+    check(measured && set_exemption(sy_wall_s() - 120) && commit_path(EXEMPT) &&
+          diagnosis("alice", "DOCTOR_DETAIL\tD6\tEXPIRED\ttools/check-extra.cx", "DOCTOR\tD6\tRED", &current) &&
+          current == baseline + 1, "expired-exemption-adds-one-gap");
+    check(measured && set_exemption(sy_wall_s() + 3600) && commit_path(EXEMPT) &&
+          diagnosis("bob", "DOCTOR\tD3\tRED", "owner-not-listed", &current) &&
+          current == baseline + 1, "unlisted-caller-predicted-refusal");
+    check(measured && !put(TOOL_REGISTRY, "tools/check-extra.cx\tregular\n" PUSH_ROW) &&
+          diagnosis("alice", "DOCTOR_DETAIL\tD4\tMISSING\ttools/check-main.cx", "DOCTOR\tD8\tRED", &current) &&
+          current == baseline + 1, "missing-inventory-key-does-not-short-circuit");
+    char *branch[] = {"git", "switch", "-qc", "v1.2.3", 0};
+    char *add[] = {"git", "add", "-u", "--", PUSH_TOOL, 0};
+    char *commit[] = {"git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                      "commit", "--no-gpg-sign", "-qm", "Change version push tool", 0};
+    check(measured && !put(TOOL_REGISTRY, REGISTRY) &&
+          diagnosis("alice", "DOCTOR_DETAIL\tD3.push-replay\tMATCH", 0, &current) && current == baseline &&
+          git(branch) && !put(PUSH_TOOL, "int main(void) { return 3; }\n") && git(add) && git(commit) &&
+          diagnosis("alice", "DOCTOR_DETAIL\tD3.push-replay\tINFRA_DIFF", 0, &current) && current == baseline,
+          "committed-push-tool-difference-is-advisory");
+    if (measured && !put(TOOL_REGISTRY, REGISTRY)) legacy_cases(baseline);
+    else check(0, "legacy-fixture-setup");
+}
+static int cutoff_is_pinned(void) {
+    const char expected[] = "scope\tbase_commit\ntools-compile\t74198b6c13039ed310bee5276cc149fa837f95fa\n";
+    size_t n = 0;
+    char *table = cx_read("build/version-doctor-legacy.tsv", &n);
+    int ok = table && tx_same(table, n, expected, sizeof expected - 1);
+    mm_free(table);
+    return ok;
+}
+int main(void) {
+    check(cutoff_is_pinned(), "production-cutoff-is-pinned");
+    if (sy_realpath("unisacc.com", launcher, sizeof launcher) < 0 ||
+        sy_realpath("tools/version-doctor.cx", doctor, sizeof doctor) < 0 ||
+        sy_mkdtemp(sy_tmpdir(), "check-version-doctor-", fixture, sizeof fixture)) return 2;
+    if (setup()) cases();
+    else check(0, "fixture-setup");
+    char dot[CAP], renamed[CAP];
+    check(!cx_path_join(dot, sizeof dot, fixture, ".git") && !cx_path_join(renamed, sizeof renamed, fixture, "fixture-gitdir") &&
+          !sy_rename(dot, renamed) && !cx_rmtree(fixture), "fixture-cleanup");
+    sy_printf(MARKER "\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
