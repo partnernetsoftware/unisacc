@@ -1,6 +1,9 @@
 /* tests/check-literal.cx -- NN-NF ratchet: bare integer immediates in net actions.
  *
  *   sh ./unisacc.com tests/check-literal.cx [-- --check | --write | --count FILE]
+ *   sh ./unisacc.com tests/check-literal.cx -- --oracle-facts [SOURCE...]
+ * The oracle inventory reports coincidences, not violations: equal integers
+ * can be independent. C comments, quoted text and floating literals are ignored.
  *
  * A "result" table holds decisions and mechanism; a domain value belongs in a fact,
  * referenced as ["constant","NAME"].  Counted: the last argument of CMPI, LDI, ALUI
@@ -46,6 +49,114 @@ static int count_file(const char *path) {
     free(t); return c;
 }
 static int ends(const char *s, const char *x) { size_t a = strlen(s), b = strlen(x); return a >= b && !strcmp(s + a - b, x); }
+
+typedef struct { unsigned long long value; const char *key; } OracleFact;
+static int integer_token(const char *p, const char *stop, unsigned long long *value) {
+    char *end;
+    errno = 0;
+    *value = strtoull(p, &end, 0);
+    if (errno || end == p || end > stop) return 0;
+    while (end < stop && (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L')) end++;
+    return end == stop;
+}
+static int word_byte(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') || c == '_';
+}
+static int oracle_source(const char *path, const OracleFact *facts, int nf) {
+    size_t bytes;
+    char *src = cx_read(path, &bytes);
+    if (!src) { fprintf(stderr, "ORACLE_LITERAL\tread-failed\t%s\n", path); return -1; }
+    const char *p = src, *stop = src + bytes;
+    int line = 1, hits = 0;
+    while (p < stop) {
+        char c = *p++, next = p < stop ? *p : 0;
+        if (c == '\n') { line++; continue; }
+        if (c == '/' && next == '/') {
+            while (p < stop && *p != '\n') {
+                if (*p == '\\' && p + 1 < stop && p[1] == '\n') { p++; line++; }
+                p++;
+            }
+        } else if (c == '/' && next == '*') {
+            p++;
+            while (p < stop) {
+                if (*p == '*' && p + 1 < stop && p[1] == '/') { p += 2; break; }
+                if (*p++ == '\n') line++;
+            }
+        } else if (c == '"' || c == '\'') {
+            while (p < stop) {
+                char q = *p++;
+                if (q == c) break;
+                if (q == '\\' && p < stop) q = *p++;
+                if (q == '\n') line++;
+            }
+        } else if ((c >= '0' && c <= '9') || (c == '.' && next >= '0' && next <= '9')) {
+            const char *start = p - 1;
+            while (p < stop && (word_byte(*p) || *p == '.' ||
+                    ((*p == '-' || *p == '+') && (p[-1] == 'e' || p[-1] == 'E' || p[-1] == 'p' || p[-1] == 'P')))) p++;
+            unsigned long long v;
+            if (c == '.' || !integer_token(start, p, &v)) continue;
+            int matched = 0;
+            for (int i = 0; i < nf; i++) {
+                if (v != facts[i].value) continue;
+                if (!matched++) printf("ORACLE_LITERAL\t%s:%d\t%.*s\t", path, line, (int)(p - start), start);
+                else putchar(',');
+                fputs(facts[i].key, stdout);
+            }
+            if (matched) { putchar('\n'); hits++; }
+        } else if (word_byte(c)) {
+            while (p < stop && word_byte(*p)) p++;
+        }
+    }
+    free(src);
+    return hits;
+}
+static int oracle_inventory(int argc, char **argv) {
+    size_t bytes;
+    char *tab = cx_read("exec/facts/enc-literals.tsv", &bytes);
+    if (!tab) return 2;
+    size_t rows = 1;
+    for (size_t i = 0; i < bytes; i++) if (tab[i] == '\n') rows++;
+    OracleFact *facts = malloc(rows * sizeof *facts);
+    if (!facts) { free(tab); return 2; }
+    int nf = 0, scanned = 0, hits = 0, bad = 0;
+    for (char *row = tab; row < tab + bytes;) {
+        char *e = strchr(row, '\n');
+        if (!e) e = tab + bytes;
+        char *kind = row[0] != '#' ? memchr(row, '\t', (size_t)(e - row)) : 0;
+        char *key = kind ? memchr(kind + 1, '\t', (size_t)(e - kind - 1)) : 0;
+        unsigned long long v;
+        if (key && integer_token(key + 1, e, &v)) {
+            *kind = '/'; *key = 0;
+            facts[nf].key = row; facts[nf++].value = v;
+        }
+        row = e < tab + bytes ? e + 1 : e;
+    }
+    if (argc) {
+        for (int i = 0; i < argc; i++) {
+            int n = oracle_source(argv[i], facts, nf);
+            if (n < 0) bad = 1; else { scanned++; hits += n; }
+        }
+    } else {
+        DIR *d = opendir("tools");
+        if (!d) bad = 1;
+        else {
+            struct dirent *f;
+            while ((f = readdir(d))) {
+                if (!ends(f->d_name, "-cases-gen.cx") && !ends(f->d_name, "-oracle-gen.cx") &&
+                    !ends(f->d_name, "-cases.cx") && !ends(f->d_name, "-oracle.cx")) continue;
+                char p[300];
+                if (cx_fmt(p, sizeof p, "tools/%s", f->d_name)) { bad = 1; break; }
+                int n = oracle_source(p, facts, nf);
+                if (n < 0) bad = 1; else { scanned++; hits += n; }
+            }
+            if (closedir(d)) bad = 1;
+        }
+    }
+    printf("ORACLE_LITERALS\tfiles=%d\tfacts=%d\thits=%d\tmode=report-only\n", scanned, nf, hits);
+    free(facts); free(tab);
+    return bad || !nf || !scanned ? 2 : 0;
+}
 static int baseline(const char *t, const char *path) {
     size_t n = strlen(path); const char *p = t;
     while (p && *p) {
@@ -55,6 +166,7 @@ static int baseline(const char *t, const char *path) {
     return 0;
 }
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "--oracle-facts")) return oracle_inventory(argc - 2, argv + 2);
     int write = argc > 1 && !strcmp(argv[1], "--write"), bad = 0, total = 0;
     if (argc == 3 && !strcmp(argv[1], "--count")) { printf("LITERAL\t%d\n", count_file(argv[2])); return 0; }
     int scoped = argc >= 4 && !strcmp(argv[1], "--check") && !strcmp(argv[2], "--files"), full = !scoped, scanned = 0;

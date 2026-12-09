@@ -2,6 +2,7 @@
  * sequence of length 1..3 over {b1 .bss 1, b8 .bss 8, s1 "a", s7 "abcdefg", s8 "abcdefgh", z8 "\0"x8} is placed as the
  * enumerated layout table says, identically on six targets.
  *   cx tools/layout-cases-gen.cx -- ROOT STREAM6_COM ABS_OUT SLICE [REF]
+ *   cx tools/layout-cases-gen.cx -- --check-lower ROOT TARGET FRAMED_TAPE KIND [KIND [KIND]]
  * SLICE: len12 (6 length-1 + 36 length-2) | len3-N, N=0..5 (the 36 length-3 sequences whose first element is kind N:
  * b1 b8 s1 s7 s8 z8). Each slice stays under the 60 s rule (about 0.9 s per sequence with REF).
  * Layout rule (ported from tests/stream-lower-domain.cx layout(), itself the reference's bk_repack, target-independent):
@@ -25,6 +26,7 @@ static char reference_dir[4096];
 
 static char root[4096], stream6[4096], outdir[4096], work[4200], inc[4400], bound[4400], product[4400], ref[4096];
 static FILE *res, *table; static int npass, nfail, nnotrun;
+static unsigned long long win_stack;
 static void die(const char *s) { fprintf(stderr, "layout-cases: REFUSE %s errno=%d\n", s, errno); exit(2); }
 static void path(char *p, size_t cap, const char *a, const char *b) { int n = snprintf(p, cap, "%s/%s", a, b); if (n < 0 || (size_t)n >= cap) die("path"); }
 static void saved(const char *p, const char *s, size_t n) { int f = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); if (f < 0) die("exclusive create"); while (n) { ssize_t k = write(f, s, n); if (k <= 0) die("write"); s += k; n -= (size_t)k; } if (close(f)) die("close"); }
@@ -63,16 +65,60 @@ static void layout(Layout *L) {
     L->zero_tail = L->stored < (L->used - 8);   /* the scratch cell is always a zero tail; ask for one from the sequence itself */
 }
 
-/* The independent table fixes the symbol bases and initialized bytes. Lower adds
- * 168 bytes of POSIX runtime storage or 131344 bytes plus 65536 BSS on Windows. */
+/* The independent table fixes symbol bases and initialized bytes. Only the
+ * reserved Windows stack is read from the candidate's canonical fact. */
+static void load_win_stack(void) {
+    char p[4400], line[4096];
+    const char *key = "lower\tWIN_STACK\t";
+    size_t k = strlen(key);
+    int found = 0;
+    path(p, sizeof p, root, "exec/facts/enc-literals.tsv");
+    FILE *f = fopen(p, "rb");
+    if (!f) die("open WIN_STACK fact");
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, key, k)) continue;
+        char *end;
+        errno = 0;
+        win_stack = strtoull(line + k, &end, 10);
+        if (++found != 1 || errno || line[k] < '0' || line[k] > '9' || !win_stack ||
+            (*end && !tx_eqz(end, "\n"))) die("invalid WIN_STACK fact");
+    }
+    if (ferror(f) || fclose(f) || found != 1) die("missing WIN_STACK fact");
+}
+
+static int layout_fields(const char *target, const char *expected, const char *actual, size_t actual_n) {
+    int ok = 1;
+    while (*expected) {
+        const char *eol = strchr(expected, '\n');
+        size_t en = (size_t)(eol - expected);
+        const char *aol = actual_n ? memchr(actual, '\n', actual_n) : 0;
+        size_t an = aol ? (size_t)(aol - actual) : actual_n;
+        if (!aol || en != an || memcmp(expected, actual, en)) {
+            int shown = an > 1200 ? 1200 : (int)an;
+            fprintf(stderr, "LAYOUT_FIELD\t%s\texpected=%.*s\tactual=%.*s\n", target,
+                    (int)en, expected, shown, actual ? actual : "");
+            if (res) fprintf(res, "DETAIL\t%s\texpected=%.*s\tactual=%.*s\n", target,
+                             (int)en, expected, shown, actual ? actual : "");
+            ok = 0;
+        }
+        expected = eol + 1;
+        if (aol) { actual = aol + 1; actual_n -= an + 1; }
+        else { actual = ""; actual_n = 0; }
+    }
+    return ok;
+}
 static int target_layout(const Layout *l,int t,const char *input){
     const char *fields=strchr(l->head,'\n'),*os=strstr(l->head,"@src_os ");
     if(!fields||!os||os<=fields)return 0;
-    char expect[1200];if(cx_fmt(expect,sizeof expect,"@target %s%.*s@src_os %s\n@data_len %llu\n@bss %d\n@relocs -\n",targets[t],
-        (int)(os-fields),fields,t<2?"lnx":t<4?"osx":"win",l->used+(t<4?168:131344),t<4?0:65536))die("layout header");
+    char expect[1200];if(cx_fmt(expect,sizeof expect,"@target %s%.*s@src_os %s\n@data_len %llu\n@bss %llu\n@relocs -\n",targets[t],
+        (int)(os-fields),fields,t<2?"lnx":t<4?"osx":"win",l->used+(t<4?168:131344),t<4?0:win_stack))die("layout header");
     char *v[]={"sh","-c","exec sh \"$1\" stream lower --raw --target \"$2\" < \"$3\"","lower",product,(char *)targets[t],(char *)input,0};
-    np_result r={0};size_t n=strlen(expect);
-    int ok=!run(v,noenv,12,&r)&&!r.rc&&!r.errn&&r.outn>=n&&!memcmp(r.out,expect,n);
+    np_result r={0};
+    int transport=run(v,noenv,12,&r);
+    int ok=!transport&&!r.rc&&!r.errn&&layout_fields(targets[t],expect,r.out,r.outn);
+    if (transport || r.rc || r.errn)
+        fprintf(stderr, "LAYOUT_FIELD\t%s\tlower expected=rc0 and empty stderr\tactual=transport:%d rc:%d stderr:%.*s\n",
+                targets[t], transport, r.rc, r.errn > 500 ? 500 : (int)r.errn, r.err ? r.err : "");
     np_free(&r);return ok;
 }
 static int layout_exec(const char *exe,const char *emulator,const Layout *l){
@@ -95,7 +141,42 @@ static void load_product(void){
     if(ferror(f)||fclose(f)||found!=1)die("repository product declaration");
 }
 
+static void load_bound(void) {
+    path(bound, sizeof bound, root, "tools/bound");
+    np_result helper={0};char why[256]={0},*hv[]={bound,"--helper",0};
+    int transport = np_run(hv,root,0,10,&helper,why,sizeof why);
+    if(transport||helper.rc||helper.outn<2||helper.out[0]!='/'||
+       helper.out[helper.outn-1]!='\n'||tx_copy(bound,sizeof bound,helper.out,helper.outn-1)) {
+        fprintf(stderr, "layout-cases: REFUSE bound helper transport=%d rc=%d reason=%s stderr=%.*s\n",
+                transport, helper.rc, why, helper.errn > 500 ? 500 : (int)helper.errn, helper.err ? helper.err : "");
+        np_free(&helper);
+        exit(2);
+    }
+    np_free(&helper);
+}
+
+static int check_lower(int argc, char **argv) {
+    Layout l={0};
+    int t, k;
+    char tape[4400];
+    if (argc < 6 || argc > 8 || !realpath(argv[2], root) || !realpath(argv[4], tape))
+        die("--check-lower ROOT TARGET FRAMED_TAPE KIND [KIND [KIND]]");
+    for (t = 0; t < 6 && !tx_eqz(argv[3], targets[t]); t++) {}
+    if (t == 6) die("unknown target");
+    for (int i = 5; i < argc; i++) {
+        for (k = 0; k < 6 && !tx_eqz(argv[i], kinds[k].tag); k++) {}
+        if (k == 6) die("unknown data kind");
+        l.k[l.n++] = &kinds[k];
+    }
+    load_product(); load_bound(); load_win_stack();
+    layout(&l);
+    int ok = target_layout(&l, t, tape);
+    printf("LAYOUT_LOWER\ttarget=%s\tstatus=%s\n", targets[t], ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && tx_eqz(argv[1], "--check-lower")) return check_lower(argc, argv);
     if ((argc != 5 && argc != 6) || !realpath(argv[1], root) || !realpath(argv[2], stream6) || argv[3][0] != '/' || (argc == 6 && !realpath(argv[5], ref))) { fputs("usage: ROOT STREAM6_COM ABS_OUT len12|len3-0..len3-5 [REF]\n", stderr); return 2; }
     if (ref[0] && rw_open(root,ref,reference_dir,sizeof reference_dir)) return 2;
     char parent[32];const char *slice=argv[4];int part=-1;
@@ -105,11 +186,9 @@ int main(int argc, char **argv) {
     int lo = -1, hi = -1, len12 = tx_eqz(parent, "len12");
     if (!strncmp(parent, "len3-", 5) && parent[5] >= '0' && parent[5] <= '5' && !parent[6]) lo = hi = parent[5] - '0'; else if (!len12) die("slice");
     { if (cx_fmt(outdir, sizeof outdir, "%s", argv[3])) { fprintf(stderr, "layout-cases-gen: text too long for outdir\n"); exit(2); } } if (mkdir(outdir, 0700) && errno != EEXIST) die("out dir"); path(work, sizeof work, outdir, slice); if (mkdir(work, 0700)) die("slice dir must be absent");
-    path(inc, sizeof inc, root, "include"); path(bound, sizeof bound, root, "tools/bound"); load_product();
-    np_result helper={0};char why[256],*hv[]={bound,"--helper",0};
-    if(np_run(hv,root,0,10,&helper,why,sizeof why)||helper.rc||helper.outn<2||helper.out[0]!='/'||
-       helper.out[helper.outn-1]!='\n'||tx_copy(bound,sizeof bound,helper.out,helper.outn-1))die("bound helper");
-    np_free(&helper);
+    path(inc, sizeof inc, root, "include");
+    load_product(); load_bound();
+    if (ref[0]) load_win_stack();
     char rp[4400]; { if (cx_fmt(rp, sizeof rp, "%s/results-%s.tsv", outdir, slice)) { fprintf(stderr, "layout-cases-gen: text too long for rp\n"); exit(2); } } res = fopen(rp, "wbx"); if (!res) die("results exclusive");
     { if (cx_fmt(rp, sizeof rp, "%s/layout-table-%s.tsv", outdir, slice)) { fprintf(stderr, "layout-cases-gen: text too long for rp\n"); exit(2); } } table = fopen(rp, "wbx"); if (!table) die("table exclusive"); fprintf(table, "sequence\tsym_d0\tsym_d1\tsym_d2\tsym_o\tused\tdata_hex_len\n");
     { char hp[65], h6[65], hr[65]; if (!shafile(product, hp) || !shafile(stream6, h6)) die("identity"); fprintf(res, "IDENTITY\tproduct=%s\tstream6=%s\n", hp, h6); if (ref[0]) { if (!shafile(ref, hr)) die("ref"); fprintf(res, "IDENTITY\tref=%s\n", hr); } }
