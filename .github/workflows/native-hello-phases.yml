@@ -15,6 +15,10 @@ on:
         description: SHA256 of the draft's unisacc.com
         required: true
         type: string
+      intel_run_ab:
+        description: Intel-only default -run and smoke cache A/B
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,11 +27,7 @@ jobs:
   probe:
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { runner: macos-15-intel, cell: osx-x86_64, host: Darwin/x86_64 }
-          - { runner: macos-15, cell: osx-arm64, host: Darwin/arm64 }
-          - { runner: ubuntu-24.04-arm, cell: lnx-arm64, host: Linux/aarch64 }
+      matrix: ${{ fromJSON(inputs.intel_run_ab && '{"include":[{"runner":"macos-15-intel","cell":"intel-ab-1","host":"Darwin/x86_64"},{"runner":"macos-15-intel","cell":"intel-ab-2","host":"Darwin/x86_64"},{"runner":"macos-15-intel","cell":"intel-ab-3","host":"Darwin/x86_64"}]}' || '{"include":[{"runner":"macos-15-intel","cell":"osx-x86_64","host":"Darwin/x86_64"},{"runner":"macos-15","cell":"osx-arm64","host":"Darwin/arm64"},{"runner":"ubuntu-24.04-arm","cell":"lnx-arm64","host":"Linux/aarch64"}]}') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 5
     # Draft metadata is visible only with contents:write. Bind the token to the
@@ -62,6 +62,7 @@ jobs:
           HOST: ${{ matrix.host }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           APE_SHA: ${{ inputs.ape_sha256 }}
+          INTEL_RUN_AB: ${{ inputs.intel_run_ab }}
         run: |
           set -euo pipefail
           test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
@@ -84,11 +85,6 @@ jobs:
           printf 'phase\tbound_s\trc\n' > "$evidence/status.tsv"
           # Initialize only the watchdog before measuring. Never warm the candidate here.
           sh tools/bound --helper >/dev/null
-          cd "$work"
-          printf '%s\n' '#include <stdio.h>' 'int main(void){printf("hi %d\n",42);return 0;}' > hello.c
-          printf '%s\n' 'int f(int x){return x*2;}' 'int main(void){return f(21)-42;}' > plain.c
-          printf 'hi 42\n' > expected.txt
-          shasum -a 256 hello.c plain.c > "$evidence/source.sha256"
           measure() {
             local phase="$1" bound="$2" rc=0
             shift 2
@@ -98,6 +94,32 @@ jobs:
             printf '%s\t%s\t%s\n' "$phase" "$bound" "$rc" | tee -a "$evidence/status.tsv"
             return "$rc"
           }
+          if [[ "$INTEL_RUN_AB" == true ]]; then
+            cd "$GITHUB_WORKSPACE"
+            cp "$APE" ./unisacc.com
+            install -d -m 700 "$TMPDIR/candidate-qualify-ab"
+            rp="$TMPDIR/candidate-qualify-ab/run.cx"
+            printf '%s\n' 'int main(void){puts("candidate-run");return 0;}' > "$rp"
+            unset UNISACC_JOBS UNISA_JOBS UNISACC_TAPE_EXECUTOR_TRACE UNISACC_RR_TIME
+            printf 'candidate-run\n' > "$work/run.expected"
+            modes=(default off)
+            if [[ "$CELL" == intel-ab-2 ]]; then modes=(off default); fi
+            for mode in "${modes[@]}"; do
+              if [[ "$mode" == default ]]; then unset UNISACC_RUN_CACHE; else export UNISACC_RUN_CACHE=0; fi
+              measure "$mode-run" 55 sh ./unisacc.com "$rp" || true
+              measure "$mode-smoke" 55 sh ./unisacc.com tests/run.cx -- --smoke || true
+              cmp -s "$work/run.expected" "$evidence/$mode-run.stdout" && run_match=yes || run_match=no
+              grep -q $'^SMOKE\tassertions=16\tfailed=0\t' "$evidence/$mode-smoke.stdout" && smoke_match=yes || smoke_match=no
+              printf 'A/B\t%s\trun_stdout_match=%s\tsmoke_marker=%s\n' "$mode" "$run_match" "$smoke_match" |
+                tee -a "$evidence/ab-assertions.tsv"
+            done
+            exit 0
+          fi
+          cd "$work"
+          printf '%s\n' '#include <stdio.h>' 'int main(void){printf("hi %d\n",42);return 0;}' > hello.c
+          printf '%s\n' 'int f(int x){return x*2;}' 'int main(void){return f(21)-42;}' > plain.c
+          printf 'hi 42\n' > expected.txt
+          shasum -a 256 hello.c plain.c > "$evidence/source.sha256"
           measure version-cold 15 sh "$APE" --version
           measure version-warm 15 sh "$APE" --version
           cmp "$evidence/version-cold.stdout" "$evidence/version-warm.stdout"
