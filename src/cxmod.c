@@ -712,7 +712,7 @@ int cxm_samefile(char *a, char *b) {
 }
 /* Resolve a dependency NAME from directory DIR[0..dl): sibling first, then cxroot.tsv package root
    (same fallback as cxm_adduse), without touching cxm_cmp. */
-static int cxm_deps_resolve(char *dir, int dl, char *w, int wn, char *out) {
+int cxm_deps_resolve(char *dir, int dl, char *w, int wn, char *out) {
     char cand[CXM_PATHW], probe[2], cur[CXM_PATHW], file[CXM_PATHW];
     static char rbuf[CXM_IFMAX];
     int p = 0, q = 0, cl, depth, r;
