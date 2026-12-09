@@ -1,21 +1,23 @@
 name: main-native-smoke
 
 on:
-  push:
-    branches:
-      - 'main'
-      - 'v[0-9]+.[0-9]+.[0-9]+'
-    paths:
-      - 'src/**'
-      - 'cx/**'
-      - 'include/**'
-      - 'exec/**'
-      - 'build/ext-package-pins.tsv'
-      - '.github/workflows/main-native-smoke.yml'
   workflow_dispatch:
+    inputs:
+      version:
+        description: Draft release tag (exact vX.Y.Z)
+        required: true
+        type: string
+      commit:
+        description: 40-char commit SHA that produced the draft candidate APE
+        required: true
+        type: string
+      ape_sha:
+        description: 64-char SHA256 of the draft unisacc.com
+        required: true
+        type: string
 
 concurrency:
-  group: main-native-smoke-${{ github.ref }}
+  group: main-native-smoke-${{ inputs.version }}-${{ inputs.commit }}
   cancel-in-progress: true
 
 permissions:
@@ -34,50 +36,40 @@ jobs:
           - { cell: win-x86_64, target: win/x86_64, os: windows-2025, is_win: true }
           - { cell: win-arm64, target: win/arm64, os: windows-11-arm, is_win: true }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 3
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         timeout-minutes: 1
         with:
-          fetch-depth: 0
+          ref: ${{ inputs.commit }}
           persist-credentials: false
-      - name: Fetch latest public APE as runner-local stage0
+      - name: Fetch and verify runner-local draft candidate APE
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+          APE_SHA: ${{ inputs.ape_sha }}
         run: |
           set -euo pipefail
-          . ./tools/repo-identity.sh
-          install -d -m 700 "$RUNNER_TEMP/stage0"
-          gh release download -R "$REPO_SLUG" -p unisacc.com -O "$RUNNER_TEMP/stage0/unisacc.com"
-          chmod 700 "$RUNNER_TEMP/stage0/unisacc.com"
-          STAGE0_SHA=$(sha256sum "$RUNNER_TEMP/stage0/unisacc.com" | awk '{print $1}')
-          echo "STAGE0_SHA=$STAGE0_SHA"
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "FAIL: invalid version tag: $VERSION" >&2; exit 2; }
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "FAIL: invalid commit sha: $COMMIT" >&2; exit 2; }
+          [[ "$APE_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: invalid ape_sha: $APE_SHA" >&2; exit 2; }
+          test "$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true"
+          install -d -m 700 "$RUNNER_TEMP/cand"
+          gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --pattern unisacc.com --dir "$RUNNER_TEMP/cand"
+          chmod 700 "$RUNNER_TEMP/cand/unisacc.com"
+          GOT_SHA=$(sha256sum "$RUNNER_TEMP/cand/unisacc.com" | awk '{print $1}')
+          echo "CAND_APE_SHA=$GOT_SHA"
+          test "$GOT_SHA" = "$APE_SHA"
       - uses: ./.github/actions/std-materialize
         with:
           token: ${{ secrets.CX_PKGS_TOKEN }}
-          launcher: ${{ runner.temp }}/stage0/unisacc.com
+          launcher: ${{ runner.temp }}/cand/unisacc.com
           require: true
-      - name: Build runner-local target entry from HEAD
-        timeout-minutes: 2
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          IS_WIN: ${{ matrix.is_win }}
-        run: |
-          set -euo pipefail
-          CAND_DIR="$RUNNER_TEMP/cand"
-          rm -rf "$CAND_DIR"
-          STAGE0="$RUNNER_TEMP/stage0/unisacc.com"
-          if [ "$IS_WIN" = "true" ]; then
-            "$STAGE0" tools/entry-build.cx -- "$PWD" "$STAGE0" "$CAND_DIR" "$STAGE0" --target "$TARGET"
-          else
-            sh "$STAGE0" tools/entry-build.cx -- "$PWD" "$STAGE0" "$CAND_DIR" "$STAGE0" --target "$TARGET"
-          fi
-          chmod 700 "$CAND_DIR/candidate"
-          CAND_SHA=$(sha256sum "$CAND_DIR/candidate" | awk '{print $1}')
-          echo "CAND_SHA=$CAND_SHA"
       - name: Run bounded 5-probe native smoke (strict rc, stdout, stderr)
         timeout-minutes: 2
         shell: bash
@@ -85,13 +77,22 @@ jobs:
           CELL: ${{ matrix.cell }}
           TARGET: ${{ matrix.target }}
           IS_WIN: ${{ matrix.is_win }}
+          COMMIT: ${{ inputs.commit }}
           UNISACC_TAPE_EXECUTOR_TRACE: "1"
         run: |
           set -euo pipefail
-          CAND="$RUNNER_TEMP/cand/candidate"
+          CAND="$RUNNER_TEMP/cand/unisacc.com"
           WORK="$RUNNER_TEMP/smoke-$$"
           rm -rf "$WORK"
           mkdir -p "$WORK"
+
+          run_cand() {
+            if [ "$IS_WIN" = "true" ]; then
+              "$CAND" "$@"
+            else
+              sh "$CAND" "$@"
+            fi
+          }
 
           cat > "$WORK/hello.c" <<'EOF'
           #include <stdio.h>
@@ -130,31 +131,31 @@ jobs:
           EOF
 
           # Probe 1: hello.c -run
-          OUT1=$("$CAND" -run "$WORK/hello.c" --)
+          OUT1=$(run_cand -run "$WORK/hello.c" --)
           printf '%s\n' "$OUT1"
           printf '%s\n' "$OUT1" | grep -Fxq "SMOKE_C_RUN_OK" || { echo "FAIL: hello.c -run missing SMOKE_C_RUN_OK" >&2; exit 1; }
 
           # Probe 2: hello.cx -run
-          OUT2=$("$CAND" "$WORK/hello.cx" --)
+          OUT2=$(run_cand "$WORK/hello.cx" --)
           printf '%s\n' "$OUT2"
           printf '%s\n' "$OUT2" | grep -Fxq "SMOKE_CX_RUN_OK" || { echo "FAIL: hello.cx -run missing SMOKE_CX_RUN_OK" >&2; exit 1; }
 
           # Probe 3: hello_out.cx -o + execute
           BIN3="$WORK/hello_out"
           if [ "$IS_WIN" = "true" ]; then BIN3="$WORK/hello_out.exe"; fi
-          "$CAND" -o "$BIN3" "$WORK/hello_out.cx"
+          run_cand -o "$BIN3" "$WORK/hello_out.cx"
           OUT3=$("$BIN3")
           printf '%s\n' "$OUT3"
           printf '%s\n' "$OUT3" | grep -Fxq "SMOKE_CX_OUT_OK" || { echo "FAIL: hello_out.cx -o missing SMOKE_CX_OUT_OK" >&2; exit 1; }
 
           # Probe 4: module .cx with #pragma cx use (planning path)
-          OUT4=$("$CAND" "$WORK/mod_use.cx" --)
+          OUT4=$(run_cand "$WORK/mod_use.cx" --)
           printf '%s\n' "$OUT4"
           printf '%s\n' "$OUT4" | grep -Fxq "SMOKE_MOD_USE_OK" || { echo "FAIL: mod_use.cx missing SMOKE_MOD_USE_OK" >&2; exit 1; }
 
           # Probe 5: refusal must exit nonzero with non-empty stderr
           set +e
-          "$CAND" "$WORK/bad.cx" -- >"$WORK/bad.out" 2>"$WORK/bad.err"
+          run_cand "$WORK/bad.cx" -- >"$WORK/bad.out" 2>"$WORK/bad.err"
           RC5=$?
           set -e
           if [ "$RC5" -eq 0 ]; then
@@ -166,5 +167,5 @@ jobs:
             exit 1
           fi
 
-          echo "MAIN_NATIVE_SMOKE	cell=$CELL	target=$TARGET	commit=${GITHUB_SHA}	verdict=PASS"
+          echo "MAIN_NATIVE_SMOKE	cell=$CELL	target=$TARGET	commit=$COMMIT	verdict=PASS"
           rm -rf "$WORK"
