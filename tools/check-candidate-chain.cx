@@ -1052,6 +1052,67 @@ int main(int argc, char **argv) {
            "kernels-replay-rejects-changed-manifest");
         if (cx_write(manifest,plan,mn)) return 2;
         free(checks);free(plan);
+        char pair_pkg[4500], pair_ctor[4500], tagset[16384], pair_script[12000];
+        if (cx_fmt(pair_pkg, sizeof pair_pkg, "%s/package", td) ||
+            cx_fmt(pair_ctor, sizeof pair_ctor, "%s/constructor", td) ||
+            cx_write(pair_pkg, "pkg", 3) ||
+            cx_fmt(pair_script, sizeof pair_script,
+                   "#!/bin/sh\ncase \"$*\" in *--closure-list*)\n"
+                   "printf 'PLAN\\n' >> \"$BATCH_TRACE\"\n"
+                   "if [ \"${10}\" = --closure-peer ] && [ \"$PAIR_PROOF\" != no ]; then\n"
+                   "  c=$(sha256sum \"$6\"); p=$(sha256sum \"$4\")\n"
+                   "  printf 'CLOSURE_PEER\\t%%s\\t%%s\\t%%s\\n' \"${11}\" \"${c%%%% *}\" \"${p%%%% *}\" >&2\n"
+                   "  if [ \"$PAIR_PROOF\" = change ]; then printf 'changed' > \"$6\"; fi\n"
+                   "  if [ \"$PAIR_PROOF\" = pkg ]; then printf 'changed' > \"$4\"; fi\n"
+                   "fi;; esac\n%s", script)) return 2;
+        tagset[0]=0;
+        for (int a=0; a<2; a++) {
+            const char *lane = a ? "lnx-arm64" : "lnx-x86_64";
+            if (cx_fmt(dir,sizeof dir,"%s/g2/%s",fp,lane) || (a && sy_mkdir(dir,0755)) ||
+                cx_fmt(dir,sizeof dir,"%s/g2/%s/.chain-steps",fp,lane) ||
+                cx_write(dir,linked,strlen(linked)) ||
+                cx_fmt(dir,sizeof dir,"%s/g2/phase-%d.tsv",fp,a) || cx_write(dir,"fixture\n",8) ||
+                cx_fmt(manifest,sizeof manifest,"%s/g2/%s.closures.tsv",fp,lane)) return 2;
+            char plan_rows[16000] = {0};
+            for (int k=0;k<3;k++) {
+                size_t n=strlen(plan_rows);
+                if (cx_fmt(plan_rows+n,sizeof plan_rows-n,"m%d.o\t%s/src/unit%d.cx\n",k,td,k)) return 2;
+            }
+            if (cx_write(manifest,plan_rows,strlen(plan_rows))) return 2;
+            const char *suffixes[] = {"","-objects","-closure-prepare","-closure"};
+            for (int k=0;k<4;k++) {
+                size_t n=strlen(tagset);
+                if (cx_fmt(tagset+n,sizeof tagset-n,"DONE\tg2-%s%s\t0\n",lane,suffixes[k])) return 2;
+            }
+            for (int k=0;k<cf_root_count();k++) {
+                size_t n=strlen(tagset);
+                if (cx_fmt(tagset+n,sizeof tagset-n,"DONE\tg2-%s-obj-%d\t0\n",lane,k)) return 2;
+            }
+            for (int k=0;k<3;k++) {
+                size_t n=strlen(tagset);
+                if (cx_fmt(tagset+n,sizeof tagset-n,"DONE\tg2-%s-closure-m%d.o\t0\n",lane,k)) return 2;
+            }
+        }
+        if (cx_write(fake,pair_script,strlen(pair_script)) || cx_write(checkpoint,tagset,strlen(tagset)) ||
+            cx_fmt(cmd,sizeof cmd,"sh '%s' '%s' -- --kernel-closure-pair-fixture '%s' '%s' '%s' '%s' '%s' '%s' identity-helper 2>&1",
+                   argv[3],toolpath,td,td,td,fp,pair_pkg,pair_ctor)) return 2;
+        const char *modes[] = {"yes","no","change","pkg","yes"};
+        const char *cases[] = {"kernels-pair-shares-one-fresh-plan","kernels-pair-without-proof-runs-both-plans",
+                               "kernels-pair-changed-constructor-runs-both-plans",
+                               "kernels-pair-changed-package-runs-both-plans","kernels-pair-still-checks-peer-manifest"};
+        for (int i=0;i<(int)(sizeof modes/sizeof modes[0]);i++) {
+            if (cx_write(pair_ctor,"ctor",4) || cx_write(pair_pkg,"pkg",3) ||
+                cx_write(trace,"",0) || sy_setenv("PAIR_PROOF",modes[i],1)) return 2;
+            if (i==4 && cx_write(manifest,dirty,sizeof dirty-1)) return 2;
+            krc=sh(cmd,out,sizeof out);
+            z=cx_read(trace,&zn);
+            int plans=0;
+            for (const char *p=z; p && (p=find_sub(p,"PLAN\n")); p+=5) plans++;
+            free(z);
+            ck(i==4 ? krc!=0 && plans==1 && has(out,"REFUSE closure plan changed") :
+                      krc==0 && plans==(i==0 ? 1 : 2) &&
+                      has(out,"fresh-generation-peer")== (i==0),cases[i]);
+        }
         printf("G2G3_SPLIT\tfailed=%d\tfixture=%s\n", failed, td);
         return failed ? 1 : 0;
     }

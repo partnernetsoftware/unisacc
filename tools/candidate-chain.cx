@@ -2928,16 +2928,26 @@ static void fp_require_key(const char *steps, const char *key) {
     if (cx_fmt(needle, sizeof needle, "\n%s\t", key) || !strstr(steps, needle))
         die("REFUSE incomplete linked fixedpoint", key);
 }
+/* A plan lives only in one sealed generation pair. The peer must still
+   verify its own artifacts, manifest and checkpoints before using it. */
+typedef struct {
+    char *plan;
+    size_t bytes;
+    char ctor_sha[65], pkg_sha[65];
+} kernel_closure_plan;
+
 static void g2_closures(const char *root, const char *outdir, const char *rev, const char *snap, const char *pkg,
                         const char *gen1, const char *ctor, const char *dest, const char *fp, const char *helper,
-                        const char *target, const char *slug, int gen, int resume, const char *sealed) {
+                        const char *target, const char *slug, int gen, int resume, const char *sealed,
+                        kernel_closure_plan *pair, const char *peer) {
     char tool[4400], com[4400], manifest[4400], prepare[80], group[80];
     if (!eb_pinned(cc_tools_root(root), outdir, tool, sizeof tool) || cx_fmt(com, sizeof com, "%s/unisacc.com", root) || cx_fmt(manifest, sizeof manifest, "%s/g%d/%s.closures.tsv", fp, gen, slug) || cx_fmt(prepare, sizeof prepare, "g%d-%s-closure-prepare", gen, slug) || cx_fmt(group, sizeof group, "g%d-%s-closure", gen, slug)) die("path", slug);
     int prepared = resume && ck_done(outdir, prepare);
     if (sealed && (!prepared || !ck_done(outdir, group)))
         die("REFUSE missing linked closure checkpoint", manifest);
     if (ec_setenv("UNISA_CONTAINER", pkg, 1)) die("env", "g2 package");
-    char *list[] = {"sh", com, tool, "--", (char *)snap, (char *)pkg, (char *)dest, (char *)ctor, "--target", (char *)target, "--closure-list", 0};
+    char *list[] = {"sh", com, tool, "--", (char *)snap, (char *)pkg, (char *)dest, (char *)ctor,
+                    "--target", (char *)target, "--closure-list", peer ? "--closure-peer" : 0, (char *)peer, 0};
     pr_result result; long began = sy_now_ms();
     /* T11: on a re-entry of a prepared closure the plan is recomputed only to be compared with
        the manifest. With the memo on, the earlier comparison is reused while the launcher, the
@@ -2946,7 +2956,18 @@ static void g2_closures(const char *root, const char *outdir, const char *rev, c
        the plan that was compared. Anything else recomputes the plan as before. */
     char ckey[14000], h1[65], h2[65], h3[65], cshape[65], cwant[65], chave[65]; int cmemo = 0, reused = 0;
     memset(&result, 0, sizeof result);
-    if (prepared && sm_enabled() && !sm_sha(com, h1) && !sm_sha(pkg, h2) && !sm_sha(ctor, h3) &&
+    int shared = 0, offer = 0;
+    if (pair && (peer || pair->plan)) {
+        step_hash(ctor, h3);
+        step_hash(pkg, h2);
+        if (pair->plan && tx_eqz(pair->ctor_sha, h3) && tx_eqz(pair->pkg_sha, h2)) {
+            result.out = pair->plan;
+            result.outn = pair->bytes;
+            pair->plan = 0;
+            shared = 1;
+        }
+    }
+    if (!pair && prepared && sm_enabled() && !sm_sha(com, h1) && !sm_sha(pkg, h2) && !sm_sha(ctor, h3) &&
         !cx_fmt(ckey, sizeof ckey, "closure-list\n%s\n%s\n%s\n%s\n%s\n%s\n", h1, h2, h3, target, snap, dest) && !derived_shape(snap, 0, 0, cshape)) {
         cmemo = 1;
         if (!sm_value_get(ckey, cshape, cwant)) {
@@ -2955,9 +2976,11 @@ static void g2_closures(const char *root, const char *outdir, const char *rev, c
             else free(mt);
         }
     }
-    if (reused) sy_printf("CLOSURE_PLAN\t%s\tmemo=unchanged-launcher-package-constructor-snapshot\n", prepare);
+    if (shared) sy_printf("CLOSURE_PLAN\t%s\tshared=fresh-generation-peer\n", prepare);
+    else if (reused) sy_printf("CLOSURE_PLAN\t%s\tmemo=unchanged-launcher-package-constructor-snapshot\n", prepare);
     else {
-    int ct = pr_run(prepare, list, 0, 0, 55, &result);
+    char *fresh_env[] = {"UNISACC_EB_PLAN_MEMO=", 0};
+    int ct = pr_run(prepare, list, 0, pair ? fresh_env : 0, 55, &result);
     if (ct || result.rc || result.residue) {
         int crc = (ct && result.timed_out && !result.residue) ? 124 : 2;
         if ((ct || result.residue) && result.why[0]) fprintf(stderr, "candidate-chain: %s\n", result.why);
@@ -2966,6 +2989,11 @@ static void g2_closures(const char *root, const char *outdir, const char *rev, c
         die_rc(crc, "closure list", slug);
     }
     if (result.outn && (!result.out || result.out[result.outn - 1] != '\n' || memchr(result.out, 0, result.outn))) { pr_free(&result); die("closure list text", slug); }
+    if (peer && result.outn > 0) {
+        char proof[256];
+        if (cx_fmt(proof, sizeof proof, "CLOSURE_PEER\t%s\t%s\t%s", peer, h3, h2)) die("closure peer proof", peer);
+        offer = cc_text_has_line(result.err, proof);
+    }
     }
     size_t oldn = 0; char *old = cx_read(manifest, &oldn);
     if (prepared) {
@@ -2991,6 +3019,13 @@ static void g2_closures(const char *root, const char *outdir, const char *rev, c
     }
     if (until_phase && !strncmp(until_phase, group, strlen(group)) && strcmp(until_phase, prepare) && strcmp(until_phase, group) && !requested) die("REFUSE closure phase absent from manifest", until_phase);
     if (sealed) {
+        if (offer) {
+            if (mm_copy(pair->ctor_sha, sizeof pair->ctor_sha, h3, sizeof h3) ||
+                mm_copy(pair->pkg_sha, sizeof pair->pkg_sha, h2, sizeof h2)) die("closure peer identity", slug);
+            pair->plan = result.out;
+            pair->bytes = result.outn;
+            result.out = 0;
+        }
         pr_free(&result);
         return;
     }
@@ -3040,7 +3075,7 @@ static int known_closure_phase(const char *outdir, const char *phase) {
 }
 static void run_g2_lnx(const char *root, const char *outdir, const char *rev, const char *snap,
     const char *pkg, const char *gen1, const char *fp, const char *helper,
-    const char *target, const char *slug, int gen, int resume) {
+    const char *target, const char *slug, int gen, int resume, kernel_closure_plan *pair, const char *peer) {
     char dest[4400], tag[80], objtag[80], ctor[4400], keys[2048]; int used = 0, count = cf_root_count();
     const char *phase = gen == 2 ? "g2" : "g3";
     if (cx_fmt(dest, sizeof dest, "%s/g%d/%s", fp, gen, slug) ||
@@ -3069,7 +3104,7 @@ static void run_g2_lnx(const char *root, const char *outdir, const char *rev, co
          * constructor, package and complete artifact through chain-step. */
         fp_call(root,rev,snap,pkg,gen1,fp,helper,target,phase,0,1);
         long identity_ms=sy_now_ms()-started;
-        g2_closures(root,outdir,rev,snap,pkg,gen1,ctor,dest,fp,helper,target,slug,gen,resume,steps);
+        g2_closures(root,outdir,rev,snap,pkg,gen1,ctor,dest,fp,helper,target,slug,gen,resume,steps,pair,peer);
         free(steps);
         sy_printf("KERNEL_PREREQ\tphase=%s\tidentity_ms=%ld\tclosure_ms=%ld\n",tag,identity_ms,sy_now_ms()-started-identity_ms);
         return;
@@ -3092,7 +3127,7 @@ static void run_g2_lnx(const char *root, const char *outdir, const char *rev, co
         if (!(resume && ck_done(outdir, one))) mark(outdir, one, sy_now_ms() - began);
         else if (until_phase && !strcmp(until_phase, one)) exit(0);
     }
-    g2_closures(root, outdir, rev, snap, pkg, gen1, ctor, dest, fp, helper, target, slug, gen, resume, 0);
+    g2_closures(root, outdir, rev, snap, pkg, gen1, ctor, dest, fp, helper, target, slug, gen, resume, 0, 0, 0);
     if (!(resume && ck_done(outdir, objtag))) mark(outdir, objtag, sy_now_ms() - began);
     else { sy_printf("RESUME\t%s\n", objtag); if (until_phase && !strcmp(until_phase, objtag)) exit(0); }
     long started = sy_now_ms(); hb(outdir, tag, "start");
@@ -3112,7 +3147,13 @@ static void run_g_lnx_pair(const char *root, const char *outdir, const char *rev
     static const char *targets[2] = {"lnx/x86_64", "lnx/arm64"}, *slugs[2] = {"lnx-x86_64", "lnx-arm64"};
     int pid[2] = {0, 0}, bad = 0;
     if (until_phase || attempt_end || jobs_parallel < 2) {
-        for (int i = 0; i < 2; i++) run_g2_lnx(root, outdir, rev, snap, pkg, gen1, fp, helper, targets[i], slugs[i], gen, resume);
+        kernel_closure_plan pair = {0};
+        int kernels = resume && until_phase &&
+            (tx_eqz(until_phase, "kernels-g2") || tx_eqz(until_phase, "kernels-g3"));
+        for (int i = 0; i < 2; i++)
+            run_g2_lnx(root, outdir, rev, snap, pkg, gen1, fp, helper, targets[i], slugs[i], gen, resume,
+                       kernels ? &pair : 0, kernels && !i ? targets[1] : 0);
+        free(pair.plan);
         return;
     }
     sy_printf("G_LNX_PAIR\tgen=%d\towners=2\twrite_domains=per-target-dir\n", gen);
@@ -3126,7 +3167,7 @@ static void run_g_lnx_pair(const char *root, const char *outdir, const char *rev
             if (cx_fmt(tmp, sizeof tmp, "%s/tmp-g%d-%s", outdir, gen, slugs[i])) die("pair tmp", slugs[i]);
             if (sy_mkdir(tmp, 0700) && fsize(tmp) < 0) die("pair tmp", tmp);
             if (sy_setenv("TMPDIR", tmp, 1)) die("pair environment", slugs[i]);
-            run_g2_lnx(root, outdir, rev, snap, pkg, gen1, fp, helper, targets[i], slugs[i], gen, resume);
+            run_g2_lnx(root, outdir, rev, snap, pkg, gen1, fp, helper, targets[i], slugs[i], gen, resume, 0, 0);
             fflush(0);
             exit(0);
         }
@@ -3998,7 +4039,7 @@ static int run_lane(const char *root, const char *outdir, const char *rev,
         if (sy_setenv("UNISACC_CTOR", ctor, 1) || ec_setenv("UNISA_CONTAINER", pkg, 1) || sy_chdir(snap)) die("lane entry environment", snap);
         gen1_entry(outdir, snap, ctor, ebt, pkg, gout, targets[ti], lane_phase, resume);
     } else if (ti < 2) {
-        run_g2_lnx(root, outdir, rev, snap, pkg, gen1, fp, helper, targets[ti], slugs[ti], gen, resume);
+        run_g2_lnx(root, outdir, rev, snap, pkg, gen1, fp, helper, targets[ti], slugs[ti], gen, resume, 0, 0);
     } else if (gen == 1) {
         if (wf_fronts(root, outdir, helper, gen, targets[ti], slugs[ti], ti < 4)) die("lane fronts", lane_phase);
         if (ti < 4) {
@@ -4498,12 +4539,19 @@ int main(int argc, char **argv) {
         sy_printf("SRC_PIN\t%s\n", cp);
         return 0;
     }
+    if (argc == 9 && tx_eqz(argv[1], "--kernel-closure-pair-fixture")) {
+        until_phase = "kernels-g2";
+        jobs_segment_out = argv[3];
+        run_g_lnx_pair(argv[2], argv[3], "23a873aaa156440b99c25ef48c2d94f6ca32e858", argv[4],
+                       argv[6], argv[7], argv[5], argv[8], 2, 1);
+        return 0;
+    }
     if (argc == 9 && tx_eqz(argv[1], "--g2g3-fixture")) {
         until_phase = tx_eqz(argv[8], "-") ? 0 : argv[8];
         jobs_segment_out = argv[3];
         run_g2_lnx(argv[2], argv[3], "23a873aaa156440b99c25ef48c2d94f6ca32e858", argv[4],
                    "package", "constructor", argv[5], "identity-helper", "lnx/x86_64", "lnx-x86_64",
-                   tx_eqz(argv[6], "g3") ? 3 : 2, tx_eqz(argv[7], "resume"));
+                   tx_eqz(argv[6], "g3") ? 3 : 2, tx_eqz(argv[7], "resume"), 0, 0);
         return 0;
     }
     for (i = 1; i < argc; i++) {
