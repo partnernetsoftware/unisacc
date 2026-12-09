@@ -28,6 +28,9 @@ if [ ! -e "$pk/.git" ]; then
     printf 'STD_MAT\tREFUSE\treason=cx-pkgs-missing\tpackage=-\tdetail=provide --pkgs DIR or UNISACC_CXPKGS pointing to a cx-pkgs git checkout\n'
     exit 1
 fi
+# Only the bootstrap child needs a different repository context.
+git_local_env=$(git rev-parse --local-env-vars)
+unset $git_local_env GIT_NAMESPACE GIT_QUARANTINE_PATH GIT_CONFIG_COUNT
 boot=$(mktemp -d "${TMPDIR:-/tmp}/std-boot.XXXXXX")
 trap 'rm -rf "$boot"' EXIT
 run_t() { s=$1; shift; if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"; elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$s" "$@"; else "$@"; fi; }
@@ -37,6 +40,8 @@ awk -F'\t' 'NR>1 && $4 ~ /^std\// {print $3 "\t" $4}' "$root/build/ext-package-p
     run_t 60 git -c core.autocrlf=false -c core.eol=lf --no-replace-objects -C "$pk" archive "$rev" "$up" | tar -x -C "$boot"
 done
 cp "$root/tools/std-materialize.cx" "$boot/std-materialize.cx"
+mkdir -p "$boot/cxlib"
+cp "$root/tools/cxlib/gitenv.cx" "$boot/cxlib/gitenv.cx"
 mode=--copy
 for a in "$@"; do [ "$a" = --link ] && mode=--link; done
 launcher="${UNISACC_LAUNCHER:-$root/unisacc.com}"
