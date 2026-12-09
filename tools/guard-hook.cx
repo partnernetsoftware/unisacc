@@ -626,6 +626,132 @@ static int is_opt_letters_with(const char *a, int anyi, const char *set) {
 
 static char *check(const char *cmd, const char *cwd, int depth);
 
+/* copy-family destination guard, unit A (2026-12-10): cp/mv/install/ln/rsync whose destination is written
+ * literally absolute, ~/ or $HOME/ (quoted or not; $CLAUDE_JOB_DIR and $TMPDIR expanded) and resolves inside
+ * the repo or a worktree under it is refused; only devsvc writes repo files.  Relative destinations and ones
+ * that start with another variable are not judged here.  Allowed: .work/ and tmp/ trees on the normalized
+ * path, the worktree-root launcher link .claude/worktrees/NAME/unisacc.com (ln only), remote host:path.
+ * The scan reads the raw command line (quote-aware), so quoted destinations keep their text. */
+static int ew_seg(const char *s, const char *suf) { long a = sl(s), b = sl(suf); return a >= b && eq(s + a - b, suf); }
+static int cpf_verb(const char *v) { return eq(v, "cp") || eq(v, "mv") || eq(v, "install") || eq(v, "ln") || eq(v, "rsync"); }
+static const char *cpf_base(const char *x) { const char *p = x, *q; if (x[0] == '\\') x++, p = x; for (q = x; *q; q++) if (*q == '/') p = q + 1; return p; }
+static int cpf_num(const char *x) { if (!*x) return 0; for (; *x; x++) if (!isdg(*x) && *x != '.' && *x != 's' && *x != 'm') return 0; return 1; }
+/* skip shell keywords and command / sudo / nohup / time / timeout N / tools/bound N / nice -n N prefixes */
+static long cpf_skip(char **w, long k, long nw) {
+    while (k < nw) {
+        const char *b = cpf_base(w[k]);
+        if (eq(b, "command") || eq(b, "do") || eq(b, "then") || eq(b, "else") || eq(b, "nohup") || eq(b, "time")) { k++; continue; }
+        if (eq(b, "sudo")) { k++; while (k < nw && w[k][0] == '-') k++; continue; }
+        if (eq(b, "nice")) { k++; if (k < nw && eq(w[k], "-n")) k += 2; else if (k < nw && w[k][0] == '-') k++; continue; }
+        if (eq(b, "timeout")) { k++; while (k < nw && w[k][0] == '-') { if ((eq(w[k], "-s") || eq(w[k], "-k")) && k + 1 < nw) k++; k++; } if (k < nw) k++; continue; }
+        if (eq(b, "bound")) { k++; if (k < nw && cpf_num(w[k])) k++; continue; }
+        break;
+    }
+    return k;
+}
+static int cpf_redir(const char *x) {
+    const char *p = x; while (isdg(*p)) p++;
+    if (*p == '&' && p[1] == '>') return 1;
+    return *p == '>' || *p == '<';
+}
+static int cpf_redir_bare(const char *x) {   /* operator with the target in the next word */
+    const char *p = x; while (isdg(*p)) p++; if (*p == '&') p++;
+    while (*p == '>' || *p == '<') p++;
+    return *p == 0;
+}
+static char *cpf_dest_bad(const char *verb, const char *raw) {
+    char *p = repl_home(strip_q(raw)); const char *t; long rl;
+    if (*JOB) p = repl_var(p, "CLAUDE_JOB_DIR", JOB);
+    if (envs("TMPDIR") && *envs("TMPDIR")) p = repl_var(p, "TMPDIR", envs("TMPDIR"));
+    if (p[0] != '/') return 0;   /* relative, host:path, $VAR/...: not judged */
+    rl = sl(REPO);
+    if (hasc(p, '$') || hasc(p, '`')) {   /* literal absolute prefix before a variable */
+        long d = 0; char *ab;
+        while (p[d] && p[d] != '$' && p[d] != '`') d++;
+        ab = resolve("", dupn(p, d));
+        if (eq(ab, REPO) || (sw(ab, REPO) && ab[rl] == '/'))
+            return fmt("%s 目标含未展开变量 (%s) 且字面前缀在仓内:先展开成绝对路径;仓内文件改用 devsvc f write PATH --from TMPFILE", verb, raw);
+        return 0;
+    }
+    p = resolve("", p);
+    if (!(eq(p, REPO) || (sw(p, REPO) && p[rl] == '/'))) return 0;
+    t = eq(p, REPO) ? "" : p + rl + 1;
+    if (eq(t, "out") || sw(t, "out/")) return 0;   /* the out/ rule in check_seg owns these */
+    if (eq(t, ".work") || sw(t, ".work/") || has(t, "/.work/") || ew_seg(t, "/.work") || eq(t, "tmp") || sw(t, "tmp/") || has(t, "/tmp/") || ew_seg(t, "/tmp")) return 0;
+    if (eq(verb, "ln") && sw(t, ".claude/worktrees/")) {
+        const char *a = t + 18, *s2 = a; while (*s2 && *s2 != '/') s2++;
+        if (s2 > a && eq(s2, "/unisacc.com")) return 0;
+    }
+    return fmt("%s 写仓内路径 (%s):仓内文件改用 devsvc f write PATH --from TMPFILE", verb, raw);
+}
+/* verb at w[k]; words k+1..e */
+static char *cpf_eval(char **w, long k, long e) {
+    const char *verb = cpf_base(w[k]), *dest = 0, *last = 0; long i, nops = 0;
+    if (!cpf_verb(verb)) return 0;
+    for (i = k + 1; i < e; i++) {
+        const char *x = w[i];
+        if (x[0] == '#' || eq(x, "&")) break;
+        if (cpf_redir(x)) { if (cpf_redir_bare(x)) i++; continue; }
+        if (eq(x, "-t") && i + 1 < e) { dest = w[++i]; continue; }
+        if (sw(x, "--target-directory=")) { dest = x + 19; continue; }
+        if (eq(x, "--target-directory") && i + 1 < e) { dest = w[++i]; continue; }
+        if (x[0] == '-' && x[1] == 't' && x[2] && !eq(verb, "rsync") && !eq(verb, "install")) { dest = x + 2; continue; }
+        if (x[0] == '-' && x[1] != '-' && x[1] && x[2] && x[sl(x) - 1] == 't' && !eq(verb, "rsync") && i + 1 < e) { dest = w[++i]; continue; }   /* -rt DIR */
+        if (x[0] == '-') continue;
+        { long m = sl(x); if (m > 1 && x[m - 1] == '&') x = dupn(x, m - 1); }
+        last = x; nops++;
+    }
+    if (!dest) { if (nops < 2) return 0; dest = last; }
+    return cpf_dest_bad(verb, dest);
+}
+static char *cpf_check(char **w, long k, long nw) {
+    const char *b;
+    k = cpf_skip(w, k, nw);
+    if (k >= nw) return 0;
+    b = cpf_base(w[k]);
+    if (eq(b, "find")) {
+        long i;
+        for (i = k + 1; i < nw; i++) if ((eq(w[i], "-exec") || eq(w[i], "-execdir")) && i + 1 < nw) {
+            long e = i + 1; char *r;
+            while (e < nw && !eq(w[e], ";") && !eq(w[e], "\\;") && !eq(w[e], "+") && !eq(w[e], "\\")) e++;
+            r = cpf_eval(w, cpf_skip(w, i + 1, e), e);
+            if (r) return r;
+        }
+        return 0;
+    }
+    if (eq(b, "xargs")) {
+        long i = k + 1;
+        while (i < nw && w[i][0] == '-') { const char *o = w[i]; if ((eq(o, "-n") || eq(o, "-I") || eq(o, "-P") || eq(o, "-L") || eq(o, "-d") || eq(o, "-s") || eq(o, "-E")) && i + 1 < nw) i++; i++; }
+        if (i >= nw) return 0;
+        return cpf_eval(w, cpf_skip(w, i, nw), nw);
+    }
+    return cpf_eval(w, k, nw);
+}
+/* quote-aware scan of the raw line: segments end at unquoted ; & | newline ( ) `; words keep their text with
+ * the quote characters removed; a lone & is kept as a word so the operand scan stops there */
+static char *cpf_line(const char *cmd) {
+    long n = sl(cmd), i = 0;
+    char **w = (char **)mm_alloc(sizeof(char *) * (n + 2)); long nw = 0;
+    char *buf = (char *)mm_alloc(n + 2); long bl = 0; int inw = 0;
+    while (i <= n) {
+        char c = i < n ? cmd[i] : 0;
+        if (c == '\'' ) { long j = i + 1; inw = 1; while (j < n && cmd[j] != '\'') buf[bl++] = cmd[j++]; i = j + 1; continue; }
+        if (c == '"') { long j = i + 1; inw = 1; while (j < n && cmd[j] != '"') { if (cmd[j] == '\\' && j + 1 < n) j++; buf[bl++] = cmd[j++]; } i = j + 1; continue; }
+        if (c == '\\' && i + 1 < n && cmd[i + 1] != '\n') { buf[bl++] = c; buf[bl++] = cmd[i + 1]; inw = 1; i += 2; continue; }
+        if (c == '&' && ((i > 0 && (cmd[i - 1] == '>' || cmd[i - 1] == '<')) || (i + 1 < n && cmd[i + 1] == '>'))) { buf[bl++] = c; inw = 1; i++; continue; }   /* 2>&1, &> */
+        if (c == 0 || c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' || c == '`') {
+            if (inw) { w[nw++] = dupn(buf, bl); bl = 0; inw = 0; }
+            if (c != ' ' && c != '\t') {   /* every other one ends the segment; a lone & included */
+                if (nw) { long k = 0; char *r; while (k < nw && hasc(w[k], '=') && w[k][0] != '-' && w[k][0] != '/') k++; r = cpf_check(w, k, nw); if (r) return r; }
+                nw = 0;
+                if ((c == '&' || c == '|') && i + 1 < n && cmd[i + 1] == c) i++;
+            }
+            i++; continue;
+        }
+        buf[bl++] = c; inw = 1; i++;
+    }
+    return 0;
+}
 static char *check_seg(char *t, char **curp) {
     long n = sl(t), nw = 0, i, k = 0; char **w = (char **)mm_alloc(sizeof(char *) * (n + 2));
     const char *first; char *cur = *curp;
@@ -934,6 +1060,7 @@ static char *sgm_check_mux_cmd(const char *cmd, const char *cwd);
 
 static char *check(const char *cmd, const char *cwd, int depth) {
     char *s = strip_bodies(cmd), *cur = sdup(*cwd ? cwd : REPO);
+    if (!depth) { char *cr = cpf_line(cmd); if (cr) return cr; }
     long n = sl(s), i = 0, st = 0;
     while (1) {
         long sep = 0;
