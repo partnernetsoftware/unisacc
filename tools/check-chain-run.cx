@@ -796,11 +796,21 @@ static int pin_cases(const char *plan) {
     }
     return bad ? 1 : 0;
 }
+static void inner_timeout_cases(void) {
+    char p[4400];
+    ck(!ec_retryable(EC_TIMEOUT_INNER) && tx_eqz(ec_class(EC_TIMEOUT_INNER),"DETERMINISTIC"),"inner-link-timeout-class");
+    ck(call("entry-timeout","entry-link-timeout","30","3",0)==EC_TIMEOUT_INNER,"inner-link-timeout-runner-status");
+    join(p,base,"entry-timeout/chain-run.tsv");
+    ck(has(p,"BLOCKER\tphase=snap\treason=first-failure")&&!has(p,"RESUME\t")&&!has(p,"phase=ctx"),"inner-link-timeout-stops-at-first-failure");
+    join(p,base,"entry-timeout/calls");
+    ck(count(p,"snap\n")==1,"inner-link-timeout-executes-one-attempt");
+}
+
 int main(int argc,char **argv) {
     if(argc>1&&!strcmp(argv[1],"--rev")) return fake(argc,argv);
     if(argc==2&&argv[1][0]=='/') return 0; /* fake watch */
     int segment_mode=argc>1&&!strcmp(argv[1],"--segments")?1:argc>1&&!strcmp(argv[1],"--supervise")?2:
-        argc>1&&!strcmp(argv[1],"--pin-fixture")?3:0;
+        argc>1&&!strcmp(argv[1],"--pin-fixture")?3:argc>1&&!strcmp(argv[1],"--inner-timeout")?4:0;
     if(segment_mode){argv[1]=argv[0];argv++;argc--;}
     if(sy_realpath(".",root,sizeof root)<0||sy_realpath(argv[0],self,sizeof self)<0) return 2;
     char temp[4400];
@@ -808,13 +818,28 @@ int main(int argc,char **argv) {
     sy_mkdir(argv[2],0755);sy_mkdir(temp,0755);if(sy_realpath(temp,base,sizeof base)<0)return 2;
     { /* default -run passes the source path as argv[0]; the fake candidate/watch must be a native image */
         size_t sn=strlen(self);
-        if(sn>3&&!strcmp(self+sn-3,".cx")) { char com[4400],nat[4400];join(com,root,"unisacc.com");join(nat,base,"self");char *v[]={"sh",com,self,"-o",nat,0};if(cx_runv_timeout(v,40,0,0)||sy_realpath(nat,self,sizeof self)<0)return 2; }
+        if(sn>3&&!strcmp(self+sn-3,".cx")) {
+            char com[4400],nat[4400];
+            join(com,root,"unisacc.com"); /* lint:allow R1-product fixture compiles itself with the product from its explicit ROOT */
+            join(nat,base,"self");char *v[]={"sh",com,self,"-o",nat,0};
+            if(cx_runv_timeout(v,40,0,0)||sy_realpath(nat,self,sizeof self)<0)return 2;
+        }
     }
     if(argc>3) { if(sy_realpath(argv[3],runner,sizeof runner)<0)return 2; }
-    else { join(runner,base,"runner");char com[4400],src[4400];join(com,root,"unisacc.com");join(src,root,"tools/chain-run.cx");char *v[]={"sh",com,src,"-o",runner,0};if(cx_runv_timeout(v,40,0,0))return 2; }
+    else {
+        join(runner,base,"runner");char com[4400],src[4400];
+        join(com,root,"unisacc.com"); /* lint:allow R1-product fixture builds the real runner from its explicit ROOT */
+        join(src,root,"tools/chain-run.cx");char *v[]={"sh",com,src,"-o",runner,0};
+        if(cx_runv_timeout(v,40,0,0))return 2;
+    }
     char p[4400];join(p,base,"build");sy_mkdir(p,0755);join(p,base,"build/chain-phases.tsv");put_plan(p,"# fake phases\n0\tsnap\t-\t55\n1\tctx\t-\t55\n2\tg2-lnx-x86_64-obj-0\t-\t55\n3\tg2-lnx-x86_64-obj-1\t-\t55\n4\tg2-lnx-x86_64-closure-prepare\t-\t55\n5\tg2-lnx-x86_64-closure\t-\t55\n6\tg2-lnx-x86_64-objects\t-\t55\n7\tg2-lnx-x86_64\t-\t55\n8\tg2-lnx-arm64-obj-0\t-\t55\n9\tg2-lnx-arm64-objects\t-\t55\n10\tpack\t-\t55\n");
     if(sy_chdir(base))return 2;
     join(p,base,"out");sy_mkdir(p,0755);if(sy_realpath(p,base,sizeof base)<0)return 2;
+    if (segment_mode == 4) {
+        inner_timeout_cases();
+        sy_printf("CHECK_CHAIN_RUN_INNER_TIMEOUT\tfailed=%d\tevidence=%s\n",bad,base);
+        return bad ? 1 : 0;
+    }
     if(segment_mode) {
         char plan[4400];join(plan,base,"../build/chain-phases.tsv");
         if (segment_mode == 3) {
@@ -835,12 +860,7 @@ int main(int argc,char **argv) {
     join(p,base,"exhaust/chain-run.tsv");ck(has(p,"resumes-exhausted")&&!has(p,"phase=ctx"),"bounded-retries");
     ck(call("fail","fail","30","3",0)==7,"first-failure-rc");
     join(p,base,"fail/chain-run.tsv");ck(has(p,"BLOCKER\tphase=snap\treason=first-failure")&&!has(p,"RESUME\t")&&!has(p,"phase=ctx"),"first-failure-stops");
-    ck(!ec_retryable(EC_TIMEOUT_INNER) && tx_eqz(ec_class(EC_TIMEOUT_INNER),"DETERMINISTIC"),"inner-link-timeout-class");
-    ck(call("entry-timeout","entry-link-timeout","30","3",0)==EC_TIMEOUT_INNER,"inner-link-timeout-runner-status");
-    join(p,base,"entry-timeout/chain-run.tsv");
-    ck(has(p,"BLOCKER\tphase=snap\treason=first-failure")&&!has(p,"RESUME\t")&&!has(p,"phase=ctx"),"inner-link-timeout-stops-at-first-failure");
-    join(p,base,"entry-timeout/calls");
-    ck(count(p,"snap\n")==1,"inner-link-timeout-executes-one-attempt");
+    inner_timeout_cases();
     /* 0.0.58: a phase that needs more than one attempt yields (rc 75 with a verified
        CANDIDATE_YIELD line) instead of running into the bound; the runner runs it again and
        counts no resume. An unverified line, or a candidate claiming the verified code, fails. */

@@ -113,12 +113,62 @@ int main(void) {
     sh(cmd2);
     CK(!strcmp(out, before), "shared-index-and-refs-untouched");
 
+    cx_fmt(cmd, sizeof cmd, "cd %s/repo && git checkout -q feat && "
+        "printf 'tests/batches.tsv\\tregistry\\tunion-sort\\told\\n' > build/merge-classes.tsv && "
+        "git commit -qam 'Old version policy' && git checkout -qb main-policy main && "
+        "printf 'tests/batches.tsv\\tregistry\\tunion-key\\tmain\\ntable.tsv\\tgenerated\\tderive\\tmain\\n' > build/merge-classes.tsv && "
+        "git commit -qam 'Incoming main policy' && git update-ref refs/remotes/origin/main HEAD", T);
+    CK(!sh(cmd), "incoming-policy-fixture");
+    put("main-rules.tsv", "");
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/merge-version.cx -- preview --repo %s/repo "
+        "--base feat --branch $(git -C %s/repo rev-parse main-policy) --main-to-version "
+        "--rules %s/main-rules.tsv --work %s/main-preview 2>&1", T, T, T, T);
+    rc = sh(cmd);
+    CK(rc == 1 && tk_has(out, "MERGE_PATH\ttests/batches.tsv\tauto-resolved\tunion-key") &&
+       tk_has(out, "MERGE_PATH\ttable.tsv\tauto-resolved\tregen") &&
+       tk_has(out, "MERGE_PATH\tunknown.txt\tneeds-human"), "incoming-policy-keys-and-regeneration-leave-source-conflicts");
+    cx_fmt(cmd, sizeof cmd, "GIT_INDEX_FILE=%s/main-preview/idx git -C %s/repo show :tests/batches.tsv", T, T);
+    CK(!sh(cmd) && !strcmp(out, "id\tstatus\nlegacy-base\tOK\nlegacy-feature\tOK\nlegacy-main\tOK\n"),
+       "incoming-policy-retains-both-batch-keys");
+    cx_fmt(cmd, sizeof cmd, "git -C %s/repo rev-parse origin/main origin/main:build/merge-classes.tsv | paste -sd ':'", T);
+    CK(!sh(cmd), "incoming-policy-identities");
+    char policy_id[100];
+    cx_fmt(policy_id, sizeof policy_id, "policy=%.81s", out);
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/merge-version.cx -- preview --repo %s/repo "
+        "--base feat --branch origin/main --rules %s/main-rules.tsv --work %s/main-by-name 2>&1", T, T, T);
+    rc = sh(cmd);
+    CK(rc == 1 && tk_has(out, policy_id) && tk_has(out, "MERGE_PATH\ttests/batches.tsv\tauto-resolved\tunion-key"),
+       "incoming-policy-recognizes-main-name-and-binds-blob");
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/merge-version.cx -- preview --repo %s/repo "
+        "--base main --branch $(git -C %s/repo rev-parse feat) --main-to-version "
+        "--rules %s/main-rules.tsv --work %s/not-main 2>&1", T, T, T, T);
+    rc = sh(cmd);
+    CK(rc == 2 && tk_has(out, "main strategy requires an incoming ancestor of origin/main") && !tk_has(out, "MERGE_PATH"),
+       "incoming-policy-refuses-non-main-ancestor");
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/merge-version.cx -- preview --repo %s/repo "
+        "--base feat --branch origin/main --classes %s/main-rules.tsv --rules %s/main-rules.tsv --work %s/bad-policy 2>&1", T, T, T, T);
+    rc = sh(cmd);
+    CK(rc == 2 && tk_has(out, "unknown preview option") && !tk_has(out, "MERGE_PATH"), "incoming-policy-refuses-class-override");
+    cx_fmt(cmd, sizeof cmd, "cd %s/repo && git rm -q build/merge-classes.tsv && "
+        "git commit -qm 'Remove incoming policy' && git update-ref refs/remotes/origin/main HEAD", T);
+    CK(!sh(cmd), "incoming-policy-missing-fixture");
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/merge-version.cx -- preview --repo %s/repo "
+        "--base feat --branch origin/main --rules %s/main-rules.tsv --work %s/no-policy 2>&1", T, T, T);
+    rc = sh(cmd);
+    CK(rc == 2 && tk_has(out, "incoming main merge classes missing") && !tk_has(out, "MERGE_PATH"),
+       "incoming-policy-refuses-missing-class-table");
+
     /* gate checkout: a private git repository of the resolved tree; the shared repository keeps refs, index, worktrees */
     char gcmd[3500], refs0[3000];
     cx_fmt(gcmd, sizeof gcmd, "git -C %s/repo for-each-ref | md5sum && git -C %s/repo worktree list | wc -l && ls %s/repo/.git | tr '\\n' ' '", T, T, T);
     sh(gcmd);
     cx_fmt(refs0, sizeof refs0, "%s", out);
-    cx_fmt(gcmd, sizeof gcmd, "cd %s && sh ./unisacc.com tools/merge-version.cx -- gate traps --repo %s/repo --branch feat2 --work %s/w2 --max-load 1000 2>&1", root, T, T);
+    cx_fmt(gcmd, sizeof gcmd,
+        "set -e; host=$(pwd -P); mkdir '%s/host'; cd '%s/host'; "
+        "for path in unisacc.com cxroot.tsv cx ext tools tests; do ln -s \"$host/$path\" \"$path\"; done; "
+        "test ! -e .git; unset GIT_DIR GIT_WORK_TREE; "
+        "sh ./unisacc.com tools/merge-version.cx -- gate traps --repo '%s/repo' --branch feat2 --work '%s/w2' --max-load 1000 2>&1",
+        T, T, T, T);
     rc = sh(gcmd);
     if (rc) fprintf(stderr, "%s", out);
     CK(rc == 0 && tk_has(out, "MERGE_GATE\ttraps\tOK"), "gate-traps-runs-in-the-private-checkout");

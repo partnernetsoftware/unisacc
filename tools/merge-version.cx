@@ -1,14 +1,17 @@
 /* tools/merge-version.cx -- one full merge of a version branch into the base, in a private index, by a rule table.
  *
- *   cx tools/merge-version.cx -- preview --branch REF [--base main] [--repo DIR] [--rules FILE] [--work DIR]
+ *   cx tools/merge-version.cx -- preview --branch REF [--base main] [--main-to-version] [--repo DIR] [--rules FILE] [--work DIR]
  *   cx tools/merge-version.cx -- gate NAME --branch REF [--repo DIR] [--work DIR] [--max-load N]    NAME: traps | derive-write | derive-check | tables | ratchets | tests
  *       gate ratchets [--shard K/N | --shards N]: one slice of the ratchets per call (--shard, each under 55 s), or all N slices
  *       one after the other (--shards, each bounded 55 s) with a total line `MERGE_GATE ratchets-total ok=A fail=B shards=N`
  *   cx tools/merge-version.cx -- rules [--rules FILE] [--branch REF]                   the rows that apply to REF
  *
  * preview: merge-base BASE..BRANCH, `git read-tree -i -m --aggressive BASE-MB BASE BRANCH` into a private index
- * (WORK/idx; the shared index, the work tree and every ref are untouched; only blob and tree objects are written),
- * then every path the three-way read left unmerged is settled in this order:
+ * (WORK/idx; the shared index, the work tree and every ref are untouched; only blob and tree objects are written).
+ * Main is the authority for merge classes. An incoming main ref supplies the classes; use --main-to-version
+ * for an incoming commit reachable from origin/main. Version-only class rows do not govern that merge.
+ * Every path the three-way read left unmerged is settled in this order:
+ *
  *   (1) key-based three-way merge for registration tables in build/merge-classes.tsv, even if the text does not conflict;
  *   (2) otherwise a clean git merge-file result, then a matching version exception from tests/merge-rules.tsv,
  *       then the shared generated-table rule (take BASE for later regeneration);
@@ -214,10 +217,45 @@ done:
     return rc;
 }
 
+static int merge_oid(const char *rev, char oid[64]) {
+    char spec[160];
+    if (cx_fmt(spec, sizeof spec, "%s^{commit}", rev)) return -1;
+    char *argv[] = {"rev-parse", "--verify", "--end-of-options", spec, 0};
+    pr_result r;
+    int rc = git_run(0, &r, 20, argv);
+    if (!rc) {
+        chomp(&r);
+        rc = cx_fmt(oid, 64, "%s", r.out);
+    }
+    pr_free(&r);
+    return rc;
+}
+
 static int cmd_preview(int argc, char **argv) {
     const char *branch = opt(argc, argv, "--branch", 0), *base = opt(argc, argv, "--base", "main");
     const char *rfile = opt(argc, argv, "--rules", "tests/merge-rules.tsv");
     mv_need(branch != 0 && g_work != 0, "preview needs --branch REF and --work DIR (a private directory)");
+    int incoming_main = !strcmp(branch, "main") || !strcmp(branch, "origin/main") ||
+                        !strcmp(branch, "refs/heads/main") || !strcmp(branch, "refs/remotes/origin/main");
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--main-to-version")) incoming_main = 1;
+        else if (!strcmp(argv[i], "--branch") || !strcmp(argv[i], "--base") || !strcmp(argv[i], "--rules") ||
+                 !strcmp(argv[i], "--repo") || !strcmp(argv[i], "--work")) {
+            mv_need(i + 1 < argc, "preview option lacks a value");
+            i++;
+        } else tool_die(TOOL, "unknown preview option", argv[i], 2);
+    }
+    char source[64], target[64];
+    mv_need(!merge_oid(base, target) && !merge_oid(branch, source), "invalid merge revision");
+    if (incoming_main) {
+        char upstream[64];
+        mv_need(!merge_oid("refs/remotes/origin/main", upstream), "main strategy requires origin/main");
+        char *ancestor[] = {"merge-base", "--is-ancestor", source, upstream, 0};
+        pr_result a;
+        int reachable = git_run(0, &a, 20, ancestor) == 0;
+        pr_free(&a);
+        mv_need(reachable, "main strategy requires an incoming ancestor of origin/main");
+    }
     load_rules(rfile, branch);
     mv_need(sy_mkdir_all(g_work, 0700) == 0, "cannot create --work");
     char idx[1100], wb[1100], wo[1100], wt[1100], wm[1100];
@@ -226,17 +264,25 @@ static int cmd_preview(int argc, char **argv) {
     (void)sy_unlink(idx);
     pr_result r;
     char mb[64];
-    char *a1[] = {"merge-base", (char *)base, (char *)branch, 0};
+    char *a1[] = {"merge-base", target, source, 0};
     mv_need(git_run(0, &r, 50, a1) == 0, "no merge base"); chomp(&r); cx_fmt(mb, sizeof mb, "%s", r.out); pr_free(&r);
-    char *a2[] = {"read-tree", "-i", "-m", "--aggressive", mb, (char *)base, (char *)branch, 0};
+    char *a2[] = {"read-tree", "-i", "-m", "--aggressive", mb, target, source, 0};
     mv_need(git_run(idx, &r, 50, a2) == 0, "read-tree failed"); pr_free(&r);
     list_unmerged(idx);
     pr_result classes = {0};
-    char cpath[160];
-    mv_need(!cx_fmt(cpath, sizeof cpath, "%s:build/merge-classes.tsv", base), "rule revision bound");
-    char *cget[] = {"show", cpath, 0};
-    const char *ctab = git_run(0, &classes, 20, cget) == 0 ? classes.out : 0;
-    printf("MERGE_VERSION_TREE\tbase=%s\tbranch=%s\tmerge_base=%.10s\tunmerged=%d\trules=%d\n", base, branch, mb, nun, nrules);
+    const char *policy = incoming_main ? source : target;
+    char spec[128], blob[64] = "-";
+    mv_need(!cx_fmt(spec, sizeof spec, "%s:build/merge-classes.tsv", policy), "rule revision bound");
+    char *resolve[] = {"rev-parse", "--verify", spec, 0};
+    int have = git_run(0, &classes, 20, resolve) == 0;
+    if (have) { chomp(&classes); mv_need(!cx_fmt(blob, sizeof blob, "%s", classes.out), "policy blob"); }
+    pr_free(&classes);
+    char *read_blob[] = {"cat-file", "blob", blob, 0};
+    have = have && git_run(0, &classes, 20, read_blob) == 0 && classes.outn;
+    mv_need(!incoming_main || have, "incoming main merge classes missing");
+    const char *ctab = have ? classes.out : 0;
+    printf("MERGE_VERSION_TREE\tbase=%s\tbranch=%s\tmerge_base=%.10s\tunmerged=%d\trules=%d\tpolicy=%s:%s\n",
+           base, branch, mb, nun, nrules, policy, blob);
     int left = 0, forced = 0, regen = 0;
     for (int i = 0; i < nun; i++) {
         Un *u = &un[i];
@@ -352,6 +398,13 @@ static int cmd_preview(int argc, char **argv) {
 static char *tree_dir(char *buf, size_t cap) { mv_need(!cx_fmt(buf, cap, "%s/tree", g_work), "work path"); return buf; }
 /* top of the checkout this tool runs from (not --repo): where unisacc.com and tools/ live */
 static void self_top(char *buf, size_t cap) {
+    char marker[1200], launcher[1200];
+    sy_stat_t st;
+    if (sy_cwd(buf, cap) >= 0 && !cx_fmt(marker, sizeof marker, "%s/cxroot.tsv", buf) &&
+        !cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", buf) &&
+        !sy_stat(marker, &st) && st.kind == 'f' && !sy_stat(launcher, &st) && st.kind == 'f') return;
+    /* Retain invocation from a Git checkout subdirectory. An exported source
+       root has the same launcher and marker, but no Git metadata of its own. */
     pr_result top;
     char *tp[] = {"git", "rev-parse", "--show-toplevel", 0};
     mv_need(pr_run("git", tp, 0, 0, 20, &top) == 0 && top.rc == 0 && top.out != 0, "git rev-parse --show-toplevel failed (run from inside the checkout)");

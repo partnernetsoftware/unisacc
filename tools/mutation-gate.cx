@@ -7,7 +7,8 @@
  *       --git: the private tree becomes a git repo with the patch committed (for checks using git grep/diff).
  *       prep + workers + report in one call (shared --deadline-s for --scope product, default 240 s).
  *       --scope product may exceed 55 s and must run via `devsvc x --bg --par 1 -- sh ./unisacc.com tools/mutation-gate.cx -- run --scope product ...`.
- *   mutation-gate.cx -- prep   (same options)  private tree + mutants + baseline + liveness checks (each step <= 55 s; shares --deadline-s under --scope product)
+ *   mutation-gate.cx -- prep   (same options)  private tree via privtree + mutants + baseline + liveness checks (each step <= 55 s; shares --deadline-s under --scope product)
+ *       --out must be an absolute path under /tmp/ (privtree requires /tmp/ and cp -a --reflink=always; non-reflink filesystems unmeasured).
  *   mutation-gate.cx -- worker --out DIR --slot K [--prep ID] [--mutants i..j]
  *       runs mutants with id % par == K (or i..j; use ~3 mutants per worker under one 88 s bound) in DIR/slot-K
  *   mutation-gate.cx -- report --out DIR [--prep ID] [--min-score F] [--allow-uncovered FILE] [--adjudicated FILE]
@@ -93,8 +94,9 @@ static int g_quality, g_expect_n;
 static int g_expect_check[64], g_expect_code[64];
 static const char *g_expect_name[64];
 static int g_nchk, g_max = 30, g_par = 0, g_cov, g_mutchecks, g_git, g_slot = -1, g_deadline = 280, g_deadline_set;
-static const char *g_prep_id = 0;
-static int g_mut_lo = -1, g_mut_hi = -1;
+static const char *g_prep_id = 0, *g_exp_checks = 0, *g_class = "tool";
+static int g_mut_lo = -1, g_mut_hi = -1, g_nice = 0, g_select_guard = 0;
+static char g_conf_patch_sha[65], g_conf_base[128];
 static long g_run_end_ms;
 static int g_scope_product, g_prod_touched, g_hunks;
 static const char *g_build_cmd;
@@ -195,13 +197,48 @@ static void drop_slots(void) {
     /* reclaim 不带 conf 里的 par(它没跑 prep),所以按挂盘实际存在的槽扫,而不是按 g_par。 */
     for (i = 0; i < 64; i++) {
         cx_fmt(p, sizeof p, "%s/slot-%d", g_out, i);
-        if (sy_exists(p) != 1) continue;
+        if (sy_exists(p) != 1 && sy_lstat(p, &(sy_stat_t){0}) != 0) continue;
         shq(qs, sizeof qs, p);
         if (k + (int)strlen(qs) + 2 >= (int)sizeof cmd) break;
         k += snprintf(cmd + k, sizeof cmd - k, " %s", qs);
         any = 1;
     }
+    {   const char *extra[2] = {"pt-0", "slots"};
+        for (int e = 0; e < 2; e++) {
+            cx_fmt(p, sizeof p, "%s/%s", g_out, extra[e]);
+            if (sy_exists(p) != 1) continue;
+            shq(qs, sizeof qs, p);
+            if (k + (int)strlen(qs) + 2 >= (int)sizeof cmd) break;
+            k += snprintf(cmd + k, sizeof cmd - k, " %s", qs);
+            any = 1;
+        }
+    }
     if (!any) return;
+    /* Unregister pt-0 and slots/slot-* from source repo privtree-alt-users.tsv before deleting */
+    {   char pm[1024], ucmd[4096];
+        cx_fmt(pm, sizeof pm, "%s/pt-0/.privtree-meta.tsv", g_out);
+        if (sy_exists(pm) == 1) {
+            size_t mn = 0; char *mb = slurp(pm, &mn);
+            if (mb) {
+                const char *rp = strstr(mb, "\nrepo=");
+                if (rp) {
+                    rp += 6; const char *re = strchr(rp, '\n');
+                    char rdir[1024]; size_t rl = re ? (size_t)(re - rp) : strlen(rp);
+                    if (rl > 0 && rl < sizeof rdir) {
+                        mm_copy(rdir, (long)sizeof rdir, rp, (long)rl); rdir[rl] = 0;
+                        cx_fmt(ucmd, sizeof ucmd,
+                               "CD=$(git -C '%s' rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true); "
+                               "if [ -n \"$CD\" ] && [ -f \"$CD/privtree-alt-users.tsv\" ]; then "
+                               "flock -x \"$CD/privtree-alt-users.lock\" sh -c "
+                               "'grep -F -v \"%s/\" \"$1\" > \"$1.tmp\" 2>/dev/null || true; mv \"$1.tmp\" \"$1\"' _ \"$CD/privtree-alt-users.tsv\"; fi",
+                               rdir, g_out);
+                        (void)sh(ucmd, 0, 0, 15);
+                    }
+                }
+                mm_free(mb);
+            }
+        }
+    }
     if (sh(cmd, 0, 0, 55)) { fprintf(stderr, "mutation-gate: WARN slot reclaim failed: %s\n", cmd); return; }
     printf("MG_SLOTS_RECLAIMED cmd=%s\n", cmd);
 }
@@ -240,6 +277,19 @@ static void save_conf(void) {
     char p[1024], b[16384]; int k = 0, i;
     cx_fmt(p, sizeof p, "%s/conf.tsv", g_out);
     k += snprintf(b + k, sizeof b - k, "par\t%d\nmax\t%d\nmin\t%g\ncov\t%d\n", g_par, g_max, g_min, g_cov);
+    if (g_base && g_base[0]) {
+        if (cx_fmt(b + k, sizeof b - k, "base\t%s\n", g_base)) die2("conf", "too long");
+        k += (int)strlen(b + k);
+    }
+    {   char cmd2[1400], hb[128], psha[65]; psha[0] = 0;
+        if (!g_patch || !g_patch[0]) die2("prep requires --patch for patch_sha binding", "");
+        cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_patch);
+        if (sh(cmd2, hb, sizeof hb, 5) != 0 || strlen(hb) < 64)
+            die2("cannot hash --patch for conf.tsv", g_patch);
+        cp(psha, sizeof psha, hb, 64); psha[64] = 0;
+        if (cx_fmt(b + k, sizeof b - k, "patch_sha\t%s\n", psha)) die2("conf", "too long");
+        k += (int)strlen(b + k);
+    }
     if (g_scope_product) {
         if (cx_fmt(b + k, sizeof b - k, "scope\tproduct\nhunks\t%d\n", g_hunks)) die2("conf", "too long");
         k += (int)strlen(b + k);
@@ -250,6 +300,10 @@ static void save_conf(void) {
     }
     if (g_quality) {
         if (cx_fmt(b + k, sizeof b - k, "quality\t1\n")) die2("conf", "too long");
+        k += (int)strlen(b + k);
+    }
+    if (g_select_guard) {
+        if (cx_fmt(b + k, sizeof b - k, "select\tguard\n")) die2("conf", "too long");
         k += (int)strlen(b + k);
     }
     for (i = 0; i < g_nchk; i++) {
@@ -275,6 +329,8 @@ static void load_conf(void) {
     for (s = b; s < b + n; s = e + 1) {
         e = s; while (e < b + n && *e != '\n') e++; *e = 0;
         if (!strncmp(s, "par\t", 4)) g_par = atoi(s + 4);
+        else if (!strncmp(s, "base\t", 5)) { cp(g_conf_base, sizeof g_conf_base - 1, s + 5, (long)strlen(s + 5)); }
+        else if (!strncmp(s, "patch_sha\t", 10)) { cp(g_conf_patch_sha, sizeof g_conf_patch_sha - 1, s + 10, (long)strlen(s + 10)); }
         else if (!strncmp(s, "max\t", 4)) g_max = atoi(s + 4);
         else if (!strncmp(s, "cov\t", 4)) g_cov = atoi(s + 4);
         else if (!strcmp(s, "scope\tproduct")) g_scope_product = 1;
@@ -282,6 +338,7 @@ static void load_conf(void) {
         else if (!strncmp(s, "build\t", 6)) g_build_cmd = s + 6;
         else if (!strncmp(s, "min\t", 4) && !g_min_set) g_min = atof(s + 4);
         else if (!strcmp(s, "quality\t1")) g_quality = 1;
+        else if (!strcmp(s, "select\tguard")) g_select_guard = 1;
         else if (!strncmp(s, "check\t", 6) && g_nchk < MG_MAXCHK) g_chk[g_nchk++] = s + 6;
         else if (!strncmp(s, "expect-name\t", 12)) expect_failure("name", s + 12);
         else if (!strncmp(s, "expect-rc\t", 10)) expect_failure("rc", s + 10);
@@ -359,8 +416,8 @@ static int is_preproc(const char *l) {
 
 /* ---------- candidates ---------- */
 typedef struct { int file, line, kind; char *text; char desc[96]; } Cand;
-static const char *KN[] = { "cmp", "neg", "int", "str", "del", "arg", "logic", "stmt", "retc", "cov" };
-#define NK 10
+static const char *KN[] = { "cmp", "neg", "int", "str", "del", "arg", "logic", "stmt", "retc", "cov", "guard" };
+#define NK 11
 static Cand *g_c; static int g_nc, g_cc;
 static char *g_files[512]; static int g_nf;
 
@@ -613,6 +670,77 @@ static int seen_line_add(int *seen, int cap, int ln) {
     return 1;
 }
 
+static int is_guard_body_line(const char *s) {
+    return strstr(s, "die2") || strstr(s, "die(") || strstr(s, "REFUSE") ||
+           strstr(s, "return 1") || strstr(s, "return 2") || strstr(s, "return -1") ||
+           strstr(s, "exit(") || strstr(s, "blocked");
+}
+
+static void gen_guard(int f, char **L, int *sts, int nlines, int ln) {
+    const char *s = L[ln - 1];
+    char m[MG_LINE];
+    if (strlen(s) >= MG_LINE - 64) return;
+    code_mask(s, m, sts[ln - 1]);
+    /* Find "if (" or "if(" in code */
+    int p = -1, n = (int)strlen(s);
+    for (int i = 0; i + 2 < n; i++) {
+        if (m[i] && s[i] == 'i' && s[i + 1] == 'f' && (i == 0 || !isid((unsigned char)s[i - 1]))) {
+            int j = i + 2;
+            while (j < n && (s[j] == ' ' || s[j] == '\t')) j++;
+            if (j < n && s[j] == '(') { p = j; break; }
+        }
+    }
+    if (p < 0) return;
+    int hit = is_guard_body_line(s) || strstr(s, "&&") != 0 || strstr(s, "||") != 0;
+    for (int k = 1; !hit && k <= 4 && ln + k <= nlines; k++) {
+        if (is_guard_body_line(L[ln - 1 + k])) hit = 1;
+    }
+    if (!hit) return;
+    /* Find matching ')' on this line if present */
+    int depth = 0, rp = -1;
+    for (int i = p; i < n; i++) {
+        if (!m[i]) continue;
+        if (s[i] == '(') depth++;
+        else if (s[i] == ')') { depth--; if (depth == 0) { rp = i; break; } }
+    }
+    if (rp > p + 1) {
+        /* Operator (a): condition always false -> if (0 && (<cond>)) */
+        char out[MG_LINE];
+        int k = 0;
+        mm_copy(out, sizeof out, s, (size_t)(p + 1)); k = p + 1;
+        mm_copy(out + k, sizeof out - k, "0 && (", 6); k += 6;
+        mm_copy(out + k, sizeof out - k, s + p + 1, (size_t)(rp - p - 1)); k += (rp - p - 1);
+        out[k++] = ')';
+        mm_copy(out + k, sizeof out - k, s + rp, (size_t)(n - rp) + 1);
+        if (!has_cand_text(f, ln, out)) add(f, ln, NK - 1, out, "guard-always-false");
+    }
+    /* Operator (b): drop one && / || clause on this line */
+    int lim = rp > p ? rp : n;
+    for (int i = p + 1; i + 1 < lim; i++) {
+        if (!m[i] || !m[i + 1]) continue;
+        if ((s[i] == '&' && s[i + 1] == '&') || (s[i] == '|' && s[i + 1] == '|')) {
+            /* Replace clause before && with 1, or before || with 0 */
+            int cs = p + 1;
+            for (int j = i - 1; j > p; j--) {
+                if (m[j] && ((s[j] == '&' && j > p + 1 && s[j - 1] == '&') || (s[j] == '|' && j > p + 1 && s[j - 1] == '|'))) {
+                    cs = j + 1; break;
+                }
+            }
+            while (cs < i && (s[cs] == ' ' || s[cs] == '\t')) cs++;
+            if (cs < i) {
+                char out[MG_LINE];
+                int k = 0;
+                mm_copy(out, sizeof out, s, (size_t)cs); k = cs;
+                out[k++] = (s[i] == '&') ? '1' : '0';
+                out[k++] = ' ';
+                mm_copy(out + k, sizeof out - k, s + i, (size_t)(n - i) + 1);
+                if (!has_cand_text(f, ln, out)) add(f, ln, NK - 1, out, s[i] == '&' ? "guard-drop-and-clause" : "guard-drop-or-clause");
+                break;
+            }
+        }
+    }
+}
+
 static void gen_cov(int f, char **L, int *sts, int nlines, int ln, int *seen, int nseen_cap) {
     if (!g_scope_product) {
         int j, k; char d[MG_LINE + 64], desc[96];
@@ -626,7 +754,7 @@ static void gen_cov(int f, char **L, int *sts, int nlines, int ln, int *seen, in
                 int o = (int)(br - l);
                 if (splice(d, sizeof d, l, o + 1, o + 1, " *(volatile int *)0 = 0; ")) return;
                 cx_fmt(desc, sizeof desc, "abort at entry of %.60s", l);
-                add(f, j, NK - 1, d, desc);
+                add(f, j, NK - 2, d, desc);
                 return;
             }
         }
@@ -639,7 +767,7 @@ static void gen_cov(int f, char **L, int *sts, int nlines, int ln, int *seen, in
     if (!seen_line_add(seen, nseen_cap, bj)) return;
     if (splice(d, sizeof d, L[bj - 1], o + 1, o + 1, ins)) return;
     cx_fmt(desc, sizeof desc, "abort at entry of %.60s", L[hj - 1]);
-    add(f, bj, NK - 1, d, desc);
+    add(f, bj, NK - 2, d, desc);
 }
 
 static void gen_retc(int f, char **L, int *sts, int nlines, int ln, int *seen, int nseen_cap) {
@@ -739,7 +867,9 @@ static void prep(void) {
             fprintf(stderr, "mutation-gate: delete by hand: rm -rf");
             cx_fmt(p, sizeof p, "%s/conf.tsv", g_out); if (sy_exists(p) == 1) fprintf(stderr, " '%s'", p);
             cx_fmt(p, sizeof p, "%s/session.tsv", g_out); if (sy_exists(p) == 1) fprintf(stderr, " '%s'", p);
-            for (i = 0; i < g_par; i++) { cx_fmt(p, sizeof p, "%s/slot-%d", g_out, i); if (sy_exists(p) == 1) fprintf(stderr, " '%s'", p); }
+            cx_fmt(p, sizeof p, "%s/pt-0", g_out); if (sy_exists(p) == 1) fprintf(stderr, " '%s'", p);
+            cx_fmt(p, sizeof p, "%s/slots", g_out); if (sy_exists(p) == 1) fprintf(stderr, " '%s'", p);
+            for (i = 0; i < 64; i++) { cx_fmt(p, sizeof p, "%s/slot-%d", g_out, i); if (sy_exists(p) == 1 || sy_lstat(p, &(sy_stat_t){0}) == 0) fprintf(stderr, " '%s'", p); }
             fprintf(stderr, "\n");
             exit(2);
         }
@@ -762,26 +892,33 @@ static void prep(void) {
                    "GIT_CEILING_DIRECTORIES=\"$(dirname \"$PWD\")\" git apply --whitespace=nowarn %s 2>&1 || GIT_CEILING_DIRECTORIES=\"$(dirname \"$PWD\")\" git apply --3way %s 2>&1 || exit 3",
                    q3, q3, qr, q2, q3, q3, q3, qp, qp);
         } else {
-            cx_fmt(cmd, sizeof cmd, "set -e; mkdir -p %s/slot-0 %s/m; git -C %s archive %s | tar -x -C %s/slot-0; ln -sfn \"$(pwd)/unisacc.com\" %s/slot-0/unisacc.com 2>/dev/null || true; "
-                   "if [ -L unisacc.com ]; then ln -sfn \"$(readlink -f unisacc.com)\" %s/slot-0/unisacc.com; fi; cd %s/slot-0 || exit 3; "
-                   "GIT_CEILING_DIRECTORIES=\"$(dirname \"$PWD\")\" git apply --whitespace=nowarn %s 2>&1 || GIT_CEILING_DIRECTORIES=\"$(dirname \"$PWD\")\" git apply --3way %s 2>&1 || exit 3",
-                   q3, q3, qr, q2, q3, q3, q3, q3, qp, qp);
+            /* Commit 2 (a): build pt-0 via privtree make (--refs main,base when main exists, else --refs base;
+               ttl_s >= deadline); if --git, commit patch in pt-0/work BEFORE cloning so all slots share HEAD;
+               then clone all par slots via privtree make --clone-from (registered in alt-users). */
+            int ttl_s = g_deadline > 1800 ? g_deadline : 1800;
+            cx_fmt(cmd, sizeof cmd,
+                   "set -e; mkdir -p %s/m; "
+                   "REFS=base; if git -C %s rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git -C %s rev-parse --verify refs/heads/main^{commit} >/dev/null 2>&1; then REFS=main,base; fi; "
+                   "sh ./unisacc.com tools/privtree.cx -- make --repo %s --rev %s --branch main --refs \"$REFS\" --patch %s --ttl-s %d --out %s/pt-0 2>&1",
+                   q3, qr, qr, qr, q2, qp, ttl_s, q3);
+            rc = sh(cmd, out, sizeof out, step_budget(55));
+            if (rc != 0) { fprintf(stderr, "%s", out); die2("archive or git apply failed rc", ""); }
+            if (g_git) {
+                cx_fmt(cmd, sizeof cmd,
+                       "set -e; cd %s/pt-0/work; git -c user.email=mg@local -c user.name=mutation-gate add -A >/dev/null; "
+                       "git -c user.email=mg@local -c user.name=mutation-gate commit --no-verify -q -m mutation-gate-base >/dev/null", q3);
+                rc = sh(cmd, out, sizeof out, step_budget(55));
+                if (rc != 0) { fprintf(stderr, "%s", out); die2("git commit in private tree failed", ""); }
+            }
+            cx_fmt(cmd, sizeof cmd,
+                   "set -e; sh ./unisacc.com tools/privtree.cx -- make --clone-from %s/pt-0 --n %d --out %s/slots 2>&1; "
+                   "ln -sfn %s/slots/slot-0/work %s/slot-0; "
+                   "if [ ! -e %s/slot-0/unisacc.com ]; then ln -sfn \"$(readlink -f unisacc.com)\" %s/slot-0/unisacc.com; fi",
+                   q3, g_par, q3, q3, q3, q3, q3);
         }
     }
     rc = sh(cmd, out, sizeof out, step_budget(55));
     if (rc != 0) { fprintf(stderr, "%s", out); die2("archive or git apply failed rc", ""); }
-    { char qr[1024]; shq(qr, sizeof qr, g_repo);
-      cx_fmt(cmd, sizeof cmd,
-             "if [ -d %s/cx ] && [ ! -e %s/slot-0/cx/sys/fs.cx ]; then rm -rf %s/slot-0/cx && cp -a --reflink=auto %s/cx %s/slot-0/cx; fi; "
-             "if [ -d %s/ext ] && [ ! -e %s/slot-0/ext/sysx/processcore.cx ]; then rm -rf %s/slot-0/ext && cp -a --reflink=auto %s/ext %s/slot-0/ext; fi",
-             qr, q3, q3, qr, q3, qr, q3, q3, qr, q3);
-      (void)sh(cmd, out, sizeof out, 30); }
-    if (g_git) {   /* checks that need a work tree (git grep, git diff) get a private repo with the patch committed */
-        cx_fmt(cmd, sizeof cmd, "set -e; cd %s/slot-0; git init -q; git -c user.email=mg@local -c user.name=mutation-gate add -A >/dev/null; "
-               "git -c user.email=mg@local -c user.name=mutation-gate commit -q -m mutation-gate-base >/dev/null", q3);
-        rc = sh(cmd, out, sizeof out, step_budget(55));
-        if (rc != 0) { fprintf(stderr, "%s", out); die2("git init of private tree failed", ""); }
-    }
     parse_patch(g_patch);
     /* candidates per file: walk every line so the block-comment state carries across lines, and only an added
        line that still holds code after that walk becomes a candidate.  A patch line inside a multi-line comment
@@ -806,6 +943,7 @@ static void prep(void) {
             if (!has_code(L[i - 1], sts[i - 1])) continue;
             gen_line(f, i, L[i - 1], sts[i - 1]);
             if (g_cov) gen_cov(f, L, sts, nl, i, seen, 256);
+            if (g_select_guard) gen_guard(f, L, sts, nl, i);
             if (g_scope_product) gen_retc(f, L, sts, nl, i, seen_retc, 256);
         }
         mm_free(sts);
@@ -817,7 +955,7 @@ static void prep(void) {
         char tsv[1 << 16]; int tk = 0;
         for (round = 0; np < g_max; round++) {
             any = 0;
-            for (f = 0; f < g_nf && np < g_max; f++) for (int k = 0; k < NK - 1 && np < g_max; k++) {
+            for (f = 0; f < g_nf && np < g_max; f++) for (int k = 0; k < NK - 2 && np < g_max; k++) {
                 int seen = 0, c, cand = 0; for (c = 0; c < g_nc; c++) if (g_c[c].file == f && g_c[c].kind == k) cand++;
                 if (cand == 0) continue;
                 /* stride through the bucket so later rounds spread over the file */
@@ -829,7 +967,8 @@ static void prep(void) {
             }
             if (!any) break;
         }
-        if (g_cov) for (int c = 0; c < g_nc; c++) if (g_c[c].kind == NK - 1) pick[np++] = c;
+        if (g_cov) for (int c = 0; c < g_nc; c++) if (g_c[c].kind == NK - 2) pick[np++] = c;
+        if (g_select_guard) for (int c = 0; c < g_nc; c++) if (g_c[c].kind == NK - 1) pick[np++] = c;
         for (i = 0; i < np; i++) {
             Cand *c = &g_c[pick[i]];
             char mp[1024]; cx_fmt(mp, sizeof mp, "%s/m/%d.line", g_out, id);
@@ -904,8 +1043,15 @@ static void prep(void) {
         printf("MG_LIVENESS build_or_check_rejects_broken=%s\n", rc ? "yes" : "no");
         if (rc == 0) die2("liveness selftest failed:", "--build/--check stayed green on broken product file");
     }
-    /* slot copies */
-    for (i = 1; i < g_par; i++) { cx_fmt(cmd, sizeof cmd, "cp -a %s/slot-0 %s/slot-%d", q3, q3, i); if (sh(cmd, out, sizeof out, step_budget(55))) die2("copy slot", ""); }
+    /* slot-1..par-1 already cloned & registered by privtree make --clone-from; link slot-i -> slots/slot-i/work */
+    for (i = 1; i < g_par; i++) {
+        cx_fmt(cmd, sizeof cmd,
+               "set -e; if [ -d %s/slots/slot-%d/work ]; then ln -sfn %s/slots/slot-%d/work %s/slot-%d; "
+               "if [ ! -e %s/slot-%d/unisacc.com ]; then ln -sfn \"$(readlink -f unisacc.com)\" %s/slot-%d/unisacc.com; fi; "
+               "else cp -a %s/slot-0 %s/slot-%d; fi",
+               q3, i, q3, i, q3, i, q3, i, q3, i, q3, q3, i);
+        if (sh(cmd, out, sizeof out, step_budget(55))) die2("copy slot", "");
+    }
     write_session("prepared");
     { char pid[32], pp[1024];
       mg_prep_id_compute(g_out, pid);
@@ -1006,14 +1152,60 @@ static size_t subst_probe(char *dst, size_t cap, const char *src, size_t sn, con
     return k;
 }
 
+static int mg_proc_start(int pid, char *out, size_t cap) {
+    char p[64]; size_t n = 0; char *b;
+    if (pid <= 0 || cap < 2) return -1;
+    out[0] = 0;
+    cx_fmt(p, sizeof p, "/proc/%d/stat", pid);
+    b = slurp(p, &n);
+    if (!b) return -1;
+    const char *rp = strrchr(b, ')');
+    if (!rp) { mm_free(b); return -1; }
+    const char *q = rp + 1;
+    int col = 0;
+    while (*q && col < 20) {
+        while (*q == ' ') q++;
+        if (!*q) break;
+        col++;
+        if (col == 20) {
+            const char *e = q; while (*e && *e != ' ' && *e != '\n') e++;
+            size_t l = (size_t)(e - q);
+            if (l > 0 && l < cap) { cp(out, (long)cap, q, (long)l); out[l] = 0; mm_free(b); return 0; }
+            break;
+        }
+        while (*q && *q != ' ') q++;
+    }
+    mm_free(b);
+    return -1;
+}
+
+static int mg_acquire_slot_lock(const char *slock) {
+    int fd = sy_open(slock, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) die2("slot lock open failed", slock);
+    /* LOCK_EX (2) | LOCK_NB (4) = 6; kernel releases automatically on process death */
+    if (sy_flock(fd, 6) != 0) {
+        sy_close(fd);
+        die2("slot lock busy", slock);
+    }
+    char my_st[64], body[128]; my_st[0] = 0;
+    int my_pid = sy_pid();
+    (void)mg_proc_start(my_pid, my_st, sizeof my_st);
+    cx_fmt(body, sizeof body, "pid\t%d\nstart\t%s\n", my_pid, my_st[0] ? my_st : "0");
+    (void)ftruncate(fd, 0);
+    (void)sy_write_all(fd, body, (long)strlen(body));
+    return fd;
+}
+
 static void worker(void) {
-    char p[1024], out_abs[1024], q3[2048], sd[1024], res[1024]; size_t n; char *tsv, *s, *e; int fd_rows = 0;
+    char p[1024], out_abs[1024], q3[2048], sd[1024], res[1024], slock[1024]; size_t n; char *tsv, *s, *e; int fd_rows = 0;
     load_conf();
     char cur_prep[32]; cur_prep[0] = 0;
     (void)mg_read_prep_id(g_out, cur_prep);
     if (g_prep_id && g_prep_id[0] && (!cur_prep[0] || strcmp(g_prep_id, cur_prep) != 0))
         die2("prep identity mismatch", g_prep_id);
     if (!realpath(g_out, out_abs)) cx_fmt(out_abs, sizeof out_abs, "%s", g_out);
+    cx_fmt(slock, sizeof slock, "%s/slot-%d.lock", g_out, g_slot);
+    int lock_fd = mg_acquire_slot_lock(slock);
     cx_fmt(sd, sizeof sd, "%s/slot-%d", g_out, g_slot); shq(q3, sizeof q3, sd);
     cx_fmt(p, sizeof p, "%s/mutants.tsv", g_out); tsv = slurp(p, &n); if (!tsv) die2("missing", p);
     cx_fmt(res, sizeof res, "%s/res-%d.tsv", g_out, g_slot);
@@ -1150,6 +1342,7 @@ static void worker(void) {
         spit(res, acc, (size_t)ak); fd_rows++;
     } }
     cx_fmt(p, sizeof p, "%s/done-%d", g_out, g_slot); spit(p, "1\n", 2);
+    sy_close(lock_fd);
     printf("MG_WORKER slot=%d rows=%d\n", g_slot, fd_rows);
 }
 
@@ -1271,12 +1464,17 @@ static void dyn_app(DynBuf *d, const char *s, size_t n) {
 }
 
 static int report(void) {
-    char p[1024], sv[1 << 16], unc[8192]; size_t n; char *tsv, *s, *e; int N = 0, K = 0, S = 0, C = 0, CN = 0, CK = 0, CS = 0, sk = 0, missing = 0, verdict;
+    char p[1024], sv[1 << 16], unc[8192]; size_t n; char *tsv, *s, *e; int N = 0, K = 0, S = 0, C = 0, CN = 0, CK = 0, CS = 0, GN = 0, GS = 0, sk = 0, missing = 0, verdict;
     int A = 0, CW = 0, uk = 0, md_N = 0, md_K = 0, md_S = 0, md_L = 0, md_A = 0, md_F = 0, md_C = 0, md_D = 0; char **AU, **AJ; int nau, naj;
     DynBuf sum_buf = {0}, md_buf = {0};
     FILE *quality_file = 0;
     int qualities[Q_INVALID + 1] = {0}, qa = 0;
     load_conf();
+    { char old_rp[1024]; cx_fmt(old_rp, sizeof old_rp, "%s/mutation-receipt.tsv", g_out); sy_unlink(old_rp); }
+    double class_floor = !strcmp(g_class, "gate") ? 0.70 : 0.60;
+    double eff_min = g_min_set ? g_min : class_floor;
+    if (eff_min < class_floor - 1e-9)
+        die2("min-score below class floor", g_class);
     if (g_scope_product && !g_cov) die2("--scope product requires --coverage-check", "");
     if (g_scope_product && (!g_build_cmd || !g_build_cmd[0])) die2("--scope product requires --build", "");
     if (g_scope_product && !has_expect_fail()) die2("--scope product requires --expect-fail", "");
@@ -1405,8 +1603,10 @@ static int report(void) {
         }
         else {
             N++;
+            int isguard = !strncmp(kind, "guard", 5);
+            if (isguard) GN++;
             if (!strncmp(r, "killed", 6)) K++;
-            else { S++; A += is_adj; }
+            else { S++; A += is_adj; if (isguard) GS++; }
         }
         if (!strncmp(r, "survived", 8)) {
             size_t mn; cx_fmt(mp, sizeof mp, "%s/m/%d.line", g_out, id); char *ml = slurp(mp, &mn);
@@ -1431,11 +1631,52 @@ static int report(void) {
     double sc = N ? (double)K / N : 0.0;
     int NA = N - A; double sa = NA > 0 ? (double)K / NA : (N > 0 ? 1.0 : 0.0);
     /* uncovered > 0 fails unless every uncovered function is allowed by the reviewer list */
-    verdict = (N > 0 && sa + 1e-9 >= g_min && CS == CW && missing == 0) ? 0 : 1;
+    verdict = (N > 0 && sa + 1e-9 >= eff_min && CS == CW && missing == 0) ? 0 : 1;
+    {   char rp[1024], rbuf[2048], psha[65], csha[65], asha[65], cfile[1024];
+        psha[0] = csha[0] = asha[0] = 0;
+        { char cmd2[1400], hb[128], caller_psha[65];
+          caller_psha[0] = 0;
+          if (!g_conf_patch_sha[0] || strlen(g_conf_patch_sha) != 64)
+              die2("missing patch_sha in conf.tsv", g_out);
+          if (g_patch && g_patch[0]) {
+              cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_patch);
+              if (sh(cmd2, hb, sizeof hb, 5) != 0 || strlen(hb) < 64)
+                  die2("cannot hash --patch", g_patch);
+              cp(caller_psha, sizeof caller_psha, hb, 64); caller_psha[64] = 0;
+              if (strcmp(caller_psha, g_conf_patch_sha) != 0)
+                  die2("patch-sha-mismatch against prep conf", g_patch);
+          }
+          cp(psha, sizeof psha, g_conf_patch_sha, 64); psha[64] = 0;
+          cx_fmt(cfile, sizeof cfile, "%s/checks.lf", g_out);
+          { FILE *cf = fopen(cfile, "w");
+            if (!cf) die2("write", cfile);
+            for (int ci = 0; ci < g_nchk; ci++) {
+                if (strchr(g_chk[ci], '\n')) { fclose(cf); die2("--check command must not contain LF", g_chk[ci]); }
+                fputs(g_chk[ci], cf); fputc('\n', cf);
+            }
+            if (ferror(cf) || fclose(cf)) die2("write", cfile);
+          }
+          cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", cfile);
+          if (sh(cmd2, hb, sizeof hb, 5) == 0 && strlen(hb) >= 64) { cp(csha, sizeof csha, hb, 64); csha[64] = 0; } else cx_fmt(csha, sizeof csha, "-");
+          if (g_adjud) {
+              cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_adjud);
+              if (sh(cmd2, hb, sizeof hb, 5) == 0 && strlen(hb) >= 64) { cp(asha, sizeof asha, hb, 64); asha[64] = 0; } else cx_fmt(asha, sizeof asha, "-");
+          } else cx_fmt(asha, sizeof asha, "-");
+        }
+        int sel_weak = ((N + C) > 0 && C * 4 > (N + C)) ? 1 : 0;
+        const char *eff_base = g_conf_base[0] ? g_conf_base : (g_base ? g_base : "-");
+        cx_fmt(rp, sizeof rp, "%s/mutation-receipt.tsv", g_out);
+        cx_fmt(rbuf, sizeof rbuf,
+               "prep_id\tpatch_sha\tbase\tcheck_sha\tmutants\tkilled\tsurvived\tcompile_fail\tscore_adj\tadj_sha\tclass\tverdict\tmin\tmissing\tselection_weak\tguard_mutants\tguard_survived\n"
+               "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%.9f\t%s\t%s\t%s\t%.9f\t%d\t%d\t%d\t%d\n",
+               cur_prep[0] ? cur_prep : "-", psha, eff_base, csha,
+               N, K, S, C, sa, asha, g_class, verdict ? "FAIL" : "PASS", eff_min, missing, sel_weak, GN, GS);
+        spit(rp, rbuf, strlen(rbuf));
+    }
     if (g_scope_product && (md_K + md_S + md_L != md_N || md_C + md_D != md_F))
         die2("MUTATION_DIFF accounting mismatch", "");
     { char head[16384];
-      int hk = snprintf(head, sizeof head, "MUTATION_GATE mutants=%d killed=%d survived=%d compile_fail=%d missing=%d score=%d/%d(=%.2f) adjudicated=%d score_adj=%d/%d(=%.2f) min=%.2f verdict=%s\n", N, K, S, C, missing, K, N, sc, A, K, NA, sa, g_min, verdict ? "FAIL" : "PASS");
+      int hk = snprintf(head, sizeof head, "MUTATION_GATE mutants=%d killed=%d survived=%d compile_fail=%d missing=%d score=%d/%d(=%.2f) adjudicated=%d score_adj=%d/%d(=%.2f) min=%.2f verdict=%s\n", N, K, S, C, missing, K, N, sc, A, K, NA, sa, eff_min, verdict ? "FAIL" : "PASS");
       if (hk > 0) dyn_app(&sum_buf, head, (size_t)hk < sizeof head ? (size_t)hk : sizeof head - 1);
       if (g_cov && !cx_fmt(head, sizeof head, "MUTATION_COVERAGE funcs=%d covered=%d uncovered=%d allowed=%d\n%s", CN, CK, CS, CW, unc))
           dyn_app(&sum_buf, head, strlen(head));
@@ -1632,7 +1873,7 @@ done:
 }
 
 int main(int argc, char **argv) {
-    const char *mode; int i;
+    const char *mode; int i, par_set = 0;
     if (argc < 2) die2("usage", "run|prep|worker|report ...");
     mode = argv[1];
     if (!strcmp(mode, "execution")) return execution_gate(argc, argv);
@@ -1643,6 +1884,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--report")) { g_quality = 1; continue; }
         if (!strcmp(a, "--mutate-checks")) { g_mutchecks = 1; continue; }
         if (!strcmp(a, "--git")) { g_git = 1; continue; }
+        if (!strcmp(a, "--nice")) { g_nice = 1; continue; }
         if (!v) die2("missing value for", a);
         if (!strcmp(a, "--patch")) g_patch = v;
         else if (!strcmp(a, "--base")) g_base = v;
@@ -1652,12 +1894,22 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--expect-fail")) expect_failure("name", v);
         else if (!strcmp(a, "--expect-rc")) expect_failure("rc", v);
         else if (!strcmp(a, "--max")) { g_max = atoi(v); if (g_max < 1 || g_max > 500) die2("--max outside 1..500", v); }
-        else if (!strcmp(a, "--par")) { g_par = atoi(v); if (g_par < 1 || g_par > 16) die2("--par outside 1..16", v); }
+        else if (!strcmp(a, "--par")) { g_par = atoi(v); par_set = 1; if (g_par < 1 || g_par > 16) die2("--par outside 1..16", v); }
         else if (!strcmp(a, "--min-score")) { g_min = atof(v); g_min_set = 1; if (g_min < 0 || g_min > 1) die2("--min-score outside 0..1", v); }
         else if (!strcmp(a, "--allow-uncovered")) g_allow_unc = v;
         else if (!strcmp(a, "--adjudicated")) g_adjud = v;
         else if (!strcmp(a, "--slot")) g_slot = atoi(v);
         else if (!strcmp(a, "--prep")) g_prep_id = v;
+        else if (!strcmp(a, "--class")) {
+            if (strcmp(v, "gate") && strcmp(v, "tool")) die2("unknown --class (want gate|tool)", v);
+            g_class = v;
+        }
+        else if (!strcmp(a, "--select")) {
+            if (!strcmp(v, "guard")) g_select_guard = 1;
+            else if (!strcmp(v, "all")) g_select_guard = 0;
+            else die2("unknown --select (want guard|all)", v);
+        }
+        else if (!strcmp(a, "--expected-checks")) g_exp_checks = v;
         else if (!strcmp(a, "--mutants")) {
             const char *dots = strstr(v, "..");
             if (!dots) die2("bad --mutants (want i..j)", v);
@@ -1688,6 +1940,112 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "prep")) { prep(); return 0; }
     if (!strcmp(mode, "worker")) { if (g_slot < 0) { if (g_mut_lo >= 0) g_slot = 0; else die2("usage", "--slot"); } worker(); return 0; }
     if (!strcmp(mode, "report")) return report();
+    if (!strcmp(mode, "verify-receipt")) {
+        char rp[1024], cmd2[1200], hb[128], want_psha[65], got_psha[65], want_csha[65], got_csha[65];
+        char rmut[32], rkil[32], rsur[32], rcf[32], rsc[64], radj[65], rcls[32], rverd[32], rmin[64], rmiss[32];
+        size_t rn2 = 0;
+        if (!g_patch) die2("usage", "--patch required for verify-receipt");
+        if (!g_exp_checks) die2("usage", "--expected-checks required for verify-receipt");
+        cx_fmt(rp, sizeof rp, "%s/mutation-receipt.tsv", g_out);
+        char *rb = slurp(rp, &rn2);
+        if (!rb) { printf("MUTATION_RECEIPT\tMISSING\treason=missing-receipt\n"); return 2; }
+        const char *nl = strchr(rb, '\n');
+        want_psha[0] = want_csha[0] = rmut[0] = rkil[0] = rsur[0] = rcf[0] = rsc[0] = radj[0] = rcls[0] = rverd[0] = rmin[0] = rmiss[0] = 0;
+        if (nl) {
+            (void)field(nl + 1, 1, want_psha, sizeof want_psha);
+            (void)field(nl + 1, 3, want_csha, sizeof want_csha);
+            (void)field(nl + 1, 4, rmut, sizeof rmut);
+            (void)field(nl + 1, 5, rkil, sizeof rkil);
+            (void)field(nl + 1, 6, rsur, sizeof rsur);
+            (void)field(nl + 1, 7, rcf, sizeof rcf);
+            (void)field(nl + 1, 8, rsc, sizeof rsc);
+            (void)field(nl + 1, 9, radj, sizeof radj);
+            (void)field(nl + 1, 10, rcls, sizeof rcls);
+            (void)field(nl + 1, 11, rverd, sizeof rverd);
+            (void)field(nl + 1, 12, rmin, sizeof rmin);
+            (void)field(nl + 1, 13, rmiss, sizeof rmiss);
+        }
+        mm_free(rb);
+        got_psha[0] = 0;
+        cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_patch);
+        if (sh(cmd2, hb, sizeof hb, 5) == 0 && strlen(hb) >= 64) { cp(got_psha, sizeof got_psha, hb, 64); got_psha[64] = 0; }
+        if (!want_psha[0] || !got_psha[0] || strcmp(want_psha, got_psha) != 0) {
+            printf("MUTATION_RECEIPT\tSTALE\treason=patch-sha-mismatch\twant=%s\tgot=%s\n", want_psha[0] ? want_psha : "-", got_psha[0] ? got_psha : "-");
+            return 2;
+        }
+        got_csha[0] = 0;
+        cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_exp_checks);
+        if (sh(cmd2, hb, sizeof hb, 5) == 0 && strlen(hb) >= 64) { cp(got_csha, sizeof got_csha, hb, 64); got_csha[64] = 0; }
+        if (!want_csha[0] || !got_csha[0] || strcmp(want_csha, got_csha) != 0) {
+            printf("MUTATION_RECEIPT\tSTALE\treason=check-sha-mismatch\twant=%s\tgot=%s\n", want_csha[0] ? want_csha : "-", got_csha[0] ? got_csha : "-");
+            return 2;
+        }
+        if (strcmp(rcls, "gate") != 0 && strcmp(rcls, "tool") != 0) {
+            printf("MUTATION_RECEIPT\tSTALE\treason=bad-class\tclass=%s\n", rcls[0] ? rcls : "-");
+            return 2;
+        }
+        double floor_v = !strcmp(rcls, "gate") ? 0.70 : 0.60;
+        double min_v = atof(rmin), sc_v = atof(rsc);
+        int m_v = atoi(rmut), k_v = atoi(rkil), s_v = atoi(rsur), c_v = atoi(rcf);
+        if (m_v < 0 || k_v < 0 || s_v < 0 || c_v < 0 || k_v + s_v > m_v) {
+            printf("MUTATION_RECEIPT\tSTALE\treason=cross-column-mismatch\n");
+            return 2;
+        }
+        if (m_v > 0 && !strcmp(radj, "-")) {
+            double exp_sc = (double)k_v / (double)m_v;
+            double diff = sc_v - exp_sc; if (diff < 0) diff = -diff;
+            if (diff > 1e-6) {
+                printf("MUTATION_RECEIPT\tSTALE\treason=score-column-mismatch\n");
+                return 2;
+            }
+        }
+        if (min_v < floor_v - 1e-9) {
+            printf("MUTATION_RECEIPT\tSTALE\treason=min-below-class-floor\n");
+            return 2;
+        }
+        if (strcmp(rverd, "PASS") != 0 || strcmp(rmiss, "0") != 0 || sc_v + 1e-9 < min_v) {
+            printf("MUTATION_RECEIPT\tFRESH_FAIL\tverdict=%s\tmissing=%s\n", rverd[0] ? rverd : "-", rmiss[0] ? rmiss : "-");
+            return 1;
+        }
+        printf("MUTATION_RECEIPT\tFRESH\tpatch_sha=%s\tcheck_sha=%s\n", got_psha, want_csha[0] ? want_csha : "-");
+        return 0;
+    }
+    if (!strcmp(mode, "flow-table")) {
+        char mp[1024], cur_prep[32]; size_t mn = 0; int nm = 0;
+        if (strpbrk(g_out, ";=\t\n")) die2("bad --out for flow-table", g_out);
+        int req_par = par_set ? g_par : 0;
+        load_conf();
+        int prep_par = g_par > 0 ? g_par : 1;
+        int par = req_par ? req_par : prep_par;
+        if (par < 1 || par > prep_par) die2("--par exceeds prepared slots", "");
+        int chunk = g_nchk >= 4 ? 1 : g_nchk >= 2 ? 2 : 3;
+        cx_fmt(mp, sizeof mp, "%s/mutants.tsv", g_out);
+        char *mb = slurp(mp, &mn);
+        if (!mb) die2("missing", mp);
+        for (size_t k = 0; k < mn; k++) if (mb[k] == '\n') nm++;
+        mm_free(mb);
+        cur_prep[0] = 0; (void)mg_read_prep_id(g_out, cur_prep);
+        printf("# id\top\tdeps\targs\n");
+        char last_on_slot[16][32];
+        for (int s = 0; s < 16; s++) last_on_slot[s][0] = 0;
+        int w = 0;
+        for (int lo = 0; lo < nm; lo += chunk) {
+            int hi = lo + chunk - 1; if (hi >= nm) hi = nm - 1;
+            int sl = w % par;
+            const char *dep = last_on_slot[sl][0] ? last_on_slot[sl] : "-";
+            const char *pr = cur_prep[0] ? cur_prep : "-";
+            if (g_nice) {
+                printf("w%d\texec\t%s\ta0=nice;a1=tools/bound;a2=82;a3=sh;a4=./unisacc.com;a5=tools/mutation-gate.cx;a6=--;a7=worker;a8=--out;a9=%s;a10=--slot;a11=%d;a12=--prep;a13=%s;a14=--mutants;a15=%d..%d;timeout_ms=85000;w=1\n",
+                       w, dep, g_out, sl, pr, lo, hi);
+            } else {
+                printf("w%d\texec\t%s\ta0=tools/bound;a1=82;a2=sh;a3=./unisacc.com;a4=tools/mutation-gate.cx;a5=--;a6=worker;a7=--out;a8=%s;a9=--slot;a10=%d;a11=--prep;a12=%s;a13=--mutants;a14=%d..%d;timeout_ms=85000;w=1\n",
+                       w, dep, g_out, sl, pr, lo, hi);
+            }
+            cx_fmt(last_on_slot[sl], 32, "w%d", w);
+            w++;
+        }
+        return 0;
+    }
     if (!strcmp(mode, "reclaim")) { drop_slots_mode(); return 0; }
     if (!strcmp(mode, "run")) return run_all("tools/mutation-gate.cx");
     die2("unknown mode", mode);

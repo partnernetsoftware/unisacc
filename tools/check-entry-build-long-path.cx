@@ -63,7 +63,16 @@ static int stale_package(const char *path, const char *header) {
     return cx_write(path, pkg, n + sizeof footer);
 }
 
-int main(void) {
+static int link_bound_row(const char *p, int raw_rc) {
+    long ms = -1;
+    int rc = -1, n = 0;
+    return sscanf(p, "BOUND_USE\teb.link.lnx/arm64\t40000\t%ld\t%d%n", &ms, &rc, &n) == 2 &&
+           ms >= 0 && rc == raw_rc && p[n] == '\n' && p[n + 1] == '\0';
+}
+
+int main(int argc, char **argv) {
+    int timeout_only = argc == 2 && tx_eqz(argv[1], "--inner-timeout");
+    if (argc != 1 && !timeout_only) return 2;
     char repo[512], base[512], long_root[640], real_root[640];
     char eb_bin[640], base_cx[640], base_bin[640], ctor_cx[640], ctor_bin[640], fail_cx[640], fail_bin[640];
     char outdir[640], outdir2[640], outdir3[640], outdir_short[640], outdir_base[640];
@@ -127,8 +136,15 @@ int main(void) {
         return 2;
     }
 
-    /* Stage sealed long_root + compile new entry-build, base a30661822 entry-build, and helper ctors in parallel */
-    if (cx_fmt(cmd, sizeof cmd,
+    /* Mutation workers can exercise the same link assertions without copying the long-path fixture. */
+    if (timeout_only) {
+        if (tx_copy(real_root, sizeof real_root, repo, tx_len(repo, sizeof repo)) ||
+            cx_fmt(cmd, sizeof cmd,
+                "R='%s'; B='%s'; ln -s \"$R/cxroot.tsv\" \"$R/tools\" \"$R/cx\" \"$R/include\" \"$R/ext\" \"$R/src\" \"$B/\" && "
+                "sh \"$R/unisacc.com\" \"$R/tools/entry-build.cx\" -o '%s' && "
+                "sh \"$R/unisacc.com\" '%s' -o '%s'", repo, base, eb_bin, fail_cx, fail_bin)) return 2; /* lint:allow R1-product uses the actual checkout product and entry-build */
+    /* Stage sealed long_root + compile new entry-build, base a30661822 entry-build, and helper ctors in parallel. */
+    } else if (cx_fmt(cmd, sizeof cmd,
                "R='%s'; B='%s'; L='%s'; S='%s'; "
                "ln -sf \"$R/cxroot.tsv\" \"$R/tools\" \"$R/cx\" \"$R/include\" \"$R/ext\" \"$R/src\" \"$B/\" && "
                "(mkdir -p \"$L/tools\" \"$L/build\" && "
@@ -150,11 +166,15 @@ int main(void) {
     char *vprep[] = {"sh", "-c", cmd, 0};
     int rc_prep = run_cmd(repo, vprep, out, sizeof out, 40);
     if (rc_prep != 0) sy_eprintf("DIAG_PREP\trc=%d\tout=%.300s\n", rc_prep, out);
-    long rlen = (rc_prep == 0 && sy_realpath(long_root, real_root, sizeof real_root) >= 0) ? (long)tx_len(real_root, sizeof real_root) : 0;
-    sy_printf("LONG_ROOT\tlen=%ld\n", rlen);
-    ck(rc_prep == 0 && rlen >= 200, "stage-real-roots-and-build-entry-build");
+    if (timeout_only) {
+        if (rc_prep != 0) { (void)sy_remove_all(base); return 2; }
+    } else {
+        long rlen = (rc_prep == 0 && sy_realpath(long_root, real_root, sizeof real_root) >= 0) ? (long)tx_len(real_root, sizeof real_root) : 0;
+        sy_printf("LONG_ROOT\tlen=%ld\n", rlen);
+        ck(rc_prep == 0 && rlen >= 200, "stage-real-roots-and-build-entry-build");
+    }
 
-    if (rc_prep == 0) {
+    if (rc_prep == 0 && !timeout_only) {
         /* 1. >=200-char real root passes cx-plan (--closure-list) */
         char *vcl[] = {eb_bin, real_root, p3, outdir, "--closure-list", 0};
         int rc_cl = run_cmd(real_root, vcl, out, sizeof out, 25);
@@ -282,46 +302,79 @@ int main(void) {
             int rejected = made ? run_cmd(real_root, vcl, out, sizeof out, 25) : -1;
             ck(rejected == 1 && strstr(out, message), h);
         }
-        char watchdog[640], wd_probe[640], tiny_src[640], tiny_obj[640];
+    }
+
+    if (rc_prep == 0) {
+
+        char watchdog[640], probe[640], tiny_src[640], tiny_obj[640], image[640], ledger[640], ledger_env[684];
         const char *shim = "#!/bin/sh\n"
             "[ \"$1\" = 40 ] && [ \"$2\" = sh ] && [ \"$4\" = -b ] && [ \"$5\" = lnx/arm64 ] || exit 2\n"
+            "status=$WATCHDOG_FIXTURE_RC\n"
             "shift\n"
             "\"$@\" || exit 2\n"
             "printf 'WATCHDOG_FIXTURE_LINKED\\n' >&2\n"
-            "exit 142\n";
+            "exit \"$status\"\n";
         const char *tiny = "int main(void) { return 0; }\n";
         if (cx_fmt(watchdog,sizeof watchdog,"%s/link-watchdog",base) ||
-            cx_fmt(wd_probe,sizeof wd_probe,"%s/probe.tsv",outdir3) ||
-            cx_fmt(tiny_src,sizeof tiny_src,"%s/wd_probe.c",base) ||
-            cx_fmt(tiny_obj,sizeof tiny_obj,"%s/wd_probe.o",base) ||
+            cx_fmt(probe,sizeof probe,"%s/probe.tsv",outdir3) ||
+            cx_fmt(image,sizeof image,"%s/probe.elf",outdir3) ||
+            cx_fmt(ledger,sizeof ledger,"%s/link-bound.tsv",base) ||
+            cx_fmt(ledger_env,sizeof ledger_env,"UNISACC_CHAIN_BOUND_LEDGER=%s",ledger) ||
+            cx_fmt(tiny_src,sizeof tiny_src,"%s/probe.c",base) ||
+            cx_fmt(tiny_obj,sizeof tiny_obj,"%s/probe.o",base) ||
             cx_write(tiny_src,tiny,strlen(tiny)) ||
             cx_write(watchdog,shim,strlen(shim)) || chmod(watchdog,0700)) return 2;
         char *vobj[]={"sh",p3_repo,"-c","-b","lnx/arm64","-o",tiny_obj,tiny_src,0};
         if (run_cmd(repo,vobj,out,sizeof out,15)) { sy_eprintf("%s",out); return 2; }
-        char *vprobe[]={eb_bin,"--link-watchdog-fixture",watchdog,p3_repo,repo,outdir3,tiny_obj,0};
+        char *vprobe[]={"env",ledger_env,"WATCHDOG_FIXTURE_RC=142",eb_bin,"--link-watchdog-fixture",
+                        watchdog,p3_repo,repo,outdir3,tiny_obj,0};
         int pc=run_cmd(repo,vprobe,out,sizeof out,15);
-        size_t recn=0; char *record=cx_read(wd_probe,&recn);
+        size_t recn=0; char *record=cx_read(probe,&recn);
         ck(pc==EC_TIMEOUT_INNER && record && strstr(record,"failed_phase\tentry.elf\nfailed_class\tTIMEOUT\nfailed_rc\t142\n") &&
            strstr(out,"WATCHDOG_FIXTURE_LINKED") && strstr(out,"entry-build: entry.elf TIMEOUT rc 142"),
            "entry-link-watchdog-status-and-original-receipt");
         mm_free(record);
-        vprobe[2] = tiny_obj; /* Not executable: transport failure is not a timeout. */
+        const char *codes[] = {"WATCHDOG_FIXTURE_RC=124", "WATCHDOG_FIXTURE_RC=2"};
+        const char *classes[] = {"failed_class\tTIMEOUT\nfailed_rc\t124\n", "failed_class\tFAIL\nfailed_rc\t2\n"};
+        const char *labels[] = {"entry-link-timeout-124-preserves-raw-status", "entry-link-ordinary-failure-keeps-raw-status"};
+        for (int i = 0; i < 2; i++) {
+            vprobe[2] = (char *)codes[i];
+            pc = run_cmd(repo,vprobe,out,sizeof out,15);
+            record = cx_read(probe,&recn);
+            ck(pc == (i == 0 ? EC_TIMEOUT_INNER : 1) && record && strstr(record,classes[i]) &&
+               strstr(out,"WATCHDOG_FIXTURE_LINKED"),labels[i]);
+            mm_free(record);
+        }
+        char *bound_rows = cx_read(ledger, &recn);
+        if (bound_rows) {
+            char *lf = strchr(bound_rows,'\n');
+            if (lf) lf[1] = 0;
+        }
+        ck(bound_rows && link_bound_row(bound_rows,142),"entry-link-ledger-preserves-target-budget-and-raw-rc");
+        mm_free(bound_rows);
+        if (sy_unlink(image)) return 2;
+        vprobe[2] = "WATCHDOG_FIXTURE_RC=0";
+        pc = run_cmd(repo,vprobe,out,sizeof out,15);
+        record = cx_read(image,&recn);
+        ck(pc == 0 && record && recn > 20 && !memcmp(record,"\177ELF",4) &&
+           (unsigned char)record[18] == 183 && record[19] == 0,"entry-link-success-writes-aarch64-elf");
+        mm_free(record);
+        vprobe[5] = tiny_obj; /* Not executable: transport failure is not a timeout. */
         pc=run_cmd(repo,vprobe,out,sizeof out,15);
-        record=cx_read(wd_probe,&recn);
-        ck(pc==1 && record && strstr(record,"failed_phase\tentry.elf\nfailed_class\tFAIL\n"),
+        record=cx_read(probe,&recn);
+        ck(pc==1 && record && strstr(record,"failed_phase\tentry.elf\nfailed_class\tFAIL\nfailed_rc\t1\n"),
            "entry-link-spawn-failure-is-not-timeout");
         mm_free(record);
 
-        char launcher[640], chain_step[640], env_ctor[660];
-        if (cx_fmt(launcher,sizeof launcher,"%s/unisacc.com",repo) ||
-            cx_fmt(chain_step,sizeof chain_step,"%s/tools/chain-step.cx",repo) ||
+        char chain_step[640], env_ctor[660];
+        if (cx_fmt(chain_step,sizeof chain_step,"%s/tools/chain-step.cx",repo) ||
             cx_fmt(env_ctor,sizeof env_ctor,"UNISACC_CTOR=%s",fail_bin)) return 2;
-        char *vslice[]={"env",env_ctor,"sh",launcher,chain_step,"--","slice","HEAD",repo,p3_repo,outdir3,
+        char *vslice[]={"env",env_ctor,"sh",p3_repo,chain_step,"--","slice","HEAD",repo,p3_repo,outdir3,
                         "--target","lnx/arm64","--link-only",0};
         int rc_slice=run_cmd(real_root,vslice,out,sizeof out,35);
         ck(rc_slice==EC_TIMEOUT_INNER && strstr(out,"entry-build: entry.elf TIMEOUT rc 142") &&
-           strstr(out,"release-build: TIMEOUT entry-build rc=") &&
-           strstr(out,"chain-step: TIMEOUT slice"),"slice-preserves-inner-link-timeout");
+           strstr(out,"release-build: TIMEOUT entry-build rc=86\n") &&
+           strstr(out,"chain-step: TIMEOUT slice: see release-build output above\n"),"slice-preserves-inner-link-timeout");
         vslice[12]="lnx/x86_64";
         rc_slice=run_cmd(real_root,vslice,out,sizeof out,35);
         ck(rc_slice==2 && strstr(out,"diag-stdout-line-1") && !strstr(out,"TIMEOUT"),

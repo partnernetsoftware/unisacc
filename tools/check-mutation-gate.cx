@@ -69,6 +69,7 @@ static int quality_fixture(const char *native) {
                  "if grep -q 'return 8;' probe.c; then kill -SEGV $$; fi\n"
                  "exit 0\n");
     quality_file("conf.tsv", "par\t1\nmax\t12\nmin\t0.6\ncov\t1\nquality\t1\n"
+                 "patch_sha\t0000000000000000000000000000000000000000000000000000000000000000\n"
                  "check\tsh check.sh\nexpect-name\tdeliberate\nexpect-rc\t17\n");
     quality_file("mutants.tsv",
                  "0\tprobe.c\t1\tint\tsame\n1\tprobe.c\t1\tint\tdeadline\n2\tprobe.c\t1\tint\tnot-found\n"
@@ -501,12 +502,15 @@ int main(int argc, char **argv) {
     ck(ckk_has(out, sizeof out, " min=0.70 "), "explicit-min-overrides");
 
     /* uncovered > 0 fails by default even when the score gate is open; the reviewer list releases it */
-    cx_fmt(sc, sizeof sc, "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/weak --min-score 0 2>&1", T);
+    cx_fmt(sc, sizeof sc,
+           "cp -a %s/weak %s/weak-hi && rm -f %s/weak-hi/m/*.res && "
+           "for f in %s/weak-hi/res-*.tsv; do awk -F'\\t' 'BEGIN{OFS=\"\\t\"} FNR==NR{if($4==\"cov\")cov[$1]=1; next} {if(!($1 in cov) && $2==\"survived\")$2=\"killed\"; print}' %s/weak-hi/mutants.tsv \"$f\" > \"$f.tmp\" && mv \"$f.tmp\" \"$f\"; done && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/weak-hi 2>&1", T, T, T, T, T, T);
     rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 30);
     ck(rc == 1 && ckk_has(out, sizeof out, "verdict=FAIL") && ckk_has(out, sizeof out, "MG_UNCOVERED tools/fx.cx clampadd blocking"), "uncovered-default-fail");
     if (rc != 1) printf("%.1500s\n", out);
     cx_fmt(sc, sizeof sc, "printf 'tools/fx.cx\\tclampadd\\tfixture\\ntools/fx.cx\\tmain\\tfixture\\n' > %s/allow.tsv && "
-           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/weak --min-score 0 --allow-uncovered %s/allow.tsv 2>&1", T, T, T);
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/weak-hi --allow-uncovered %s/allow.tsv 2>&1", T, T, T);
     rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 30);
     ck(rc == 0 && ckk_has(out, sizeof out, "verdict=PASS") && ckk_has(out, sizeof out, "MG_UNCOVERED tools/fx.cx clampadd allowed") && !ckk_has(out, sizeof out, " blocking "), "allow-uncovered-pass");
     if (rc != 0) printf("%.1500s\n", out);
@@ -757,6 +761,200 @@ int main(int argc, char **argv) {
            "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/stg --prep \"$PID\" 2>&1", T, T, T);
     rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
     ck(rc == 2 && ckk_has(out, sizeof out, "result prep identity mismatch"), "staged-tampered-res-refused");
+    cx_fmt(sc, sizeof sc,
+           "test -f %s/stg/slot-0/.git && grep -q '^gitdir: ' %s/stg/slot-0/.git && "
+           "git -C %s/stg/slot-0 rev-parse --verify refs/privtree/base >/dev/null 2>&1 && "
+           "sh ./unisacc.com tools/privtree.cx -- check --out %s/stg/pt-0 >/dev/null 2>&1 && "
+           "sh ./unisacc.com tools/privtree.cx -- gc --root %s/stg/slots --repo %s/repo2 >/dev/null 2>&1",
+           T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 0, "commit2-prep-uses-privtree-refs-and-git");
+    /* Kill M1 (origin/main value) and M3 (slot-1 repointed toplevel) on a repo with main branch + par=2 */
+    cx_fmt(sc, sizeof sc,
+           "git -C %s/repo2 branch -f main HEAD && MSHA=$(git -C %s/repo2 rev-parse main) && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- prep --repo %s/repo2 --base HEAD --patch %s/fx2.patch --out %s/c2m --par 2 --check 'echo OK' >/dev/null 2>&1 && "
+           "OM=$(git -C %s/c2m/slot-0 rev-parse --verify origin/main^{commit}) && test \"$OM\" = \"$MSHA\" && "
+           "T0=$(git -C %s/c2m/slot-0 rev-parse --show-toplevel) && T1=$(git -C %s/c2m/slot-1 rev-parse --show-toplevel) && "
+           "test \"$T0\" != \"$T1\" && echo \"$T1\" | grep -q '/slot-1/work$'",
+           T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 30);
+    ck(rc == 0, "commit2-origin-main-and-slot1-toplevel");
+    /* Fix (6)+(8): --git with par=2 commits patch in BOTH slot-0 and slot-1; reclaim unregisters alt-users rows */
+    cx_fmt(sc, sizeof sc,
+           "CD=$(git -C %s/repo2 rev-parse --path-format=absolute --git-common-dir) && "
+           "N0=$(wc -l < \"$CD/privtree-alt-users.tsv\" 2>/dev/null || echo 0) && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- prep --git --repo %s/repo2 --base HEAD --patch %s/fx2.patch --out %s/c2g --par 2 --check 'echo OK' >/dev/null 2>&1 && "
+           "M0=$(git -C %s/c2g/slot-0 log -1 --format=%%s) && M1=$(git -C %s/c2g/slot-1 log -1 --format=%%s) && "
+           "test \"$M0\" = \"mutation-gate-base\" && test \"$M1\" = \"mutation-gate-base\" && "
+           "printf 'ok\\n' > %s/c2g/SUMMARY && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- reclaim --out %s/c2g >/dev/null 2>&1 && "
+           "N1=$(wc -l < \"$CD/privtree-alt-users.tsv\" 2>/dev/null || echo 0) && test \"$N0\" = \"$N1\"",
+           T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 30);
+    ck(rc == 0, "commit2-git-par2-and-reclaim-unregisters-alt-users");
+
+    /* S1: flow-table comment header, tools/bound 82, --par over slots refused, bad --out refused */
+    cx_fmt(sc, sizeof sc, "sh ./unisacc.com tools/mutation-gate.cx -- flow-table --out %s/stg --par 1 --nice 2>&1", T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 0 && ckk_has(out, sizeof out, "# id\top\tdeps\targs\n") &&
+       ckk_has(out, sizeof out, "w0\texec\t-\ta0=nice;a1=tools/bound;a2=82;a3=sh;a4=./unisacc.com;a5=tools/mutation-gate.cx;a6=--;a7=worker;") &&
+       ckk_has(out, sizeof out, ";timeout_ms=85000;w=1\n") &&
+       !ckk_has(out, sizeof out, "\nprep\t") && !ckk_has(out, sizeof out, "\nreport\t"),
+       "receipt-flow-table-worker-only-4col");
+    cx_fmt(sc, sizeof sc, "sh ./unisacc.com tools/mutation-gate.cx -- flow-table --out %s/stg --par 9 2>&1", T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "--par exceeds prepared slots"), "receipt-flow-table-par-exceeds-refused");
+    cx_fmt(sc, sizeof sc, "sh ./unisacc.com tools/mutation-gate.cx -- flow-table --out '%s/bad;out=1' 2>&1", T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "bad --out for flow-table"), "receipt-flow-table-bad-out-refused");
+
+    /* S2 + unit (a): patch_sha binding fail-closed + verify-receipt */
+    cx_fmt(sc, sizeof sc,
+           "cp %s/fx2.patch %s/rcp.patch && PSHA=$(sha256sum %s/rcp.patch | cut -c1-64) && "
+           "mkdir -p %s/rcp/m && printf '0000000000000000' > %s/rcp/prep.id && "
+           "printf 'repo\\t%s/repo2\\nbase\\tbase\\npatch_sha\\t%%s\\npar\\t1\\nmin\\t0.60\\ncov\\t1\\ncheck\\techo OK\\n' \"$PSHA\" > %s/rcp/conf.tsv && "
+           "printf 'echo OK\\n' > %s/rcp/exp-ok.lf && printf 'echo OTHER\\n' > %s/rcp/exp-bad.lf && "
+           "printf '0\\tf.c\\t1\\top\\td0\\n1\\tf.c\\t2\\top\\td1\\n2\\tf.c\\t3\\top\\td2\\n3\\tf.c\\t4\\top\\td3\\n4\\tf.c\\t5\\top\\td4\\n' > %s/rcp/mutants.tsv && "
+           "printf '0\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n1\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n2\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n3\\tsurvived\\t0\\t1\\t-\\t0\\t-1\\n4\\tsurvived\\t0\\t1\\t-\\t0\\t-1\\n' > %s/rcp/res-0.tsv && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch 2>&1 && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1",
+           T, T, T, T, T, T, T, T, T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 0 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tFRESH\t"), "receipt-verify-fresh-with-checks");
+    /* unit (a) reds: patch swap against prep conf refused; missing/empty patch_sha in conf refused */
+    cx_fmt(sc, sizeof sc,
+           "cp %s/rcp.patch %s/rcp-other.patch && printf 'Z' >> %s/rcp-other.patch && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp-other.patch 2>&1", T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "patch-sha-mismatch against prep conf"), "unit-a-patch-swap-against-conf-refused");
+    cx_fmt(sc, sizeof sc,
+           "mkdir -p %s/rcp-nopsha && cp %s/rcp/mutants.tsv %s/rcp/res-0.tsv %s/rcp/prep.id %s/rcp-nopsha/ && "
+           "printf 'par\\t1\\nmin\\t0.60\\ncheck\\techo OK\\n' > %s/rcp-nopsha/conf.tsv && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp-nopsha --patch %s/rcp.patch 2>&1",
+           T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "missing patch_sha in conf.tsv"), "unit-a-conf-missing-patch-sha-refused");
+    cx_fmt(sc, sizeof sc,
+           "printf 'par\\t1\\nmin\\t0.60\\npatch_sha\\t\\ncheck\\techo OK\\n' > %s/rcp-nopsha/conf.tsv && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp-nopsha --patch %s/rcp.patch 2>&1", T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "missing patch_sha in conf.tsv"), "unit-a-conf-empty-patch-sha-refused");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch --min-score 0.8 2>&1; "
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1", T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 1 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tFRESH_FAIL"), "receipt-verify-fail-verdict-rc1");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch 2>&1", T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "--expected-checks required"), "receipt-verify-missing-expected-checks-rc2");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-bad.lf 2>&1", T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tSTALE") && ckk_has(out, sizeof out, "check-sha-mismatch"),
+       "receipt-verify-check-sha-mismatch-stale");
+    /* unit (b) reds: class floor always applied; verify-receipt checks min>=floor and cross-column consistency */
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch --min-score 0.1 2>&1", T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "min-score below class floor"), "unit-b-default-class-low-min-refused");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch --class gate --min-score 0.65 2>&1", T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "min-score below class floor"), "unit-b-gate-class-low-min-refused");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch 2>&1 && "
+           "awk -F'\\t' 'BEGIN{OFS=\"\\t\"} NR==2{$13=\"0.100000000\"} {print}' %s/rcp/mutation-receipt.tsv > %s/rcp/r.tmp && "
+           "mv %s/rcp/r.tmp %s/rcp/mutation-receipt.tsv && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1",
+           T, T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "min-below-class-floor"), "unit-b-verify-tampered-min-below-floor-refused");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch 2>&1 && "
+           "awk -F'\\t' 'BEGIN{OFS=\"\\t\"} NR==2{$6=\"0\"} {print}' %s/rcp/mutation-receipt.tsv > %s/rcp/r.tmp && "
+           "mv %s/rcp/r.tmp %s/rcp/mutation-receipt.tsv && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1",
+           T, T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "score-column-mismatch"), "unit-b-verify-tampered-score-cross-col-refused");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch 2>&1 && "
+           "printf 'x' >> %s/rcp.patch && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1", T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tSTALE") && ckk_has(out, sizeof out, "patch-sha-mismatch"),
+       "receipt-one-byte-patch-change-stale");
+
+    /* unit (c): flock(LOCK_EX|LOCK_NB) slot lock held for worker lifetime */
+    cx_fmt(sc, sizeof sc,
+           "mkdir -p %s/slk/slot-0 %s/slk/m && "
+           "printf 'par\\t1\\nmin\\t0.60\\ncheck\\ttrue\\n' > %s/slk/conf.tsv && "
+           "printf '' > %s/slk/mutants.tsv && "
+           "flock -x %s/slk/slot-0.lock sh -c 'echo $$ > %s/slk/h.pid; exec sleep 30' & sleep 0.2; "
+           "sh ./unisacc.com tools/mutation-gate.cx -- worker --out %s/slk --slot 0 2>&1; RC=$?; "
+           "HP=$(cat %s/slk/h.pid 2>/dev/null); [ -n \"$HP\" ] && kill -9 \"$HP\" 2>/dev/null; wait 2>/dev/null; exit $RC",
+           T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 2 && ckk_has(out, sizeof out, "slot lock busy"), "unit-c-live-flock-holder-refused");
+    cx_fmt(sc, sizeof sc,
+           "sh ./unisacc.com tools/mutation-gate.cx -- worker --out %s/slk --slot 0 2>&1", T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 0 && ckk_has(out, sizeof out, "MG_WORKER slot=0"), "unit-c-killed-holder-releases-flock");
+    cx_fmt(sc, sizeof sc,
+           "mkdir -p %s/slk2/slot-0 %s/slk2/m && "
+           "printf 'exit 0\\n' > %s/slk2/slot-0/unisacc.com && "
+           "printf 'int f(void){return 1;}\\n' > %s/slk2/slot-0/a.c && "
+           "printf 'par\\t1\\nmin\\t0.60\\ncheck\\tsleep 0.1\\n' > %s/slk2/conf.tsv && "
+           "printf '0\\ta.c\\t1\\top\\td\\n' > %s/slk2/mutants.tsv && "
+           "printf 'int f(void){return 2;}' > %s/slk2/m/0.line && "
+           "ok=0; for k in $(seq 1 20); do "
+           "  sh ./unisacc.com tools/mutation-gate.cx -- worker --out %s/slk2 --slot 0 >/dev/null 2>&1 & P1=$!; "
+           "  sh ./unisacc.com tools/mutation-gate.cx -- worker --out %s/slk2 --slot 0 >/dev/null 2>&1 & P2=$!; "
+           "  wait $P1; R1=$?; wait $P2; R2=$?; "
+           "  if { [ $R1 -eq 0 ] && [ $R2 -eq 2 ]; } || { [ $R1 -eq 2 ] && [ $R2 -eq 0 ]; }; then ok=$((ok+1)); fi; "
+           "done; echo CONC_OK=$ok; test $ok -eq 20",
+           T, T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 45);
+    ck(rc == 0 && ckk_has(out, sizeof out, "CONC_OK=20"), "unit-c-concurrent-pair-20x-one-wins");
+
+    /* Commit 1 (--select guard): selects guard lines at file end beyond --max, emits guard_mutants/guard_survived */
+    cx_fmt(sc, sizeof sc,
+           "mkdir -p %s/grd && "
+           "cat > %s/grd.patch <<'EOF'\n"
+           "diff --git a/tools/gd.cx b/tools/gd.cx\n"
+           "new file mode 100644\n"
+           "--- /dev/null\n"
+           "+++ b/tools/gd.cx\n"
+           "@@ -0,0 +1,8 @@\n"
+           "+int g1(int x) { return x + 1; }\n"
+           "+int g2(int x) { return x + 2; }\n"
+           "+int g3(int x) { return x + 3; }\n"
+           "+int g4(int a, int b) {\n"
+           "+    if (a > 0 && b > 0) return 2;\n"
+           "+    return 0;\n"
+           "+}\n"
+           "+int main(void) { return g1(1) + g2(1) + g3(1) + g4(0, 0) - 9; }\n"
+           "EOF\n"
+           "sh ./unisacc.com tools/mutation-gate.cx -- prep --repo %s/repo2 --base HEAD --patch %s/grd.patch --out %s/grd --par 1 --max 1 --select guard --check 'echo OK' 2>&1 && "
+           "grep -q 'guard\tguard-always-false' %s/grd/mutants.tsv && "
+           "grep -q 'guard\tguard-drop-and-clause' %s/grd/mutants.tsv && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- worker --out %s/grd --slot 0 >/dev/null 2>&1 && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/grd --patch %s/grd.patch >/dev/null 2>&1; "
+           "head -n 1 %s/grd/mutation-receipt.tsv | grep -q 'guard_mutants\tguard_survived' && "
+           "tail -n 1 %s/grd/mutation-receipt.tsv | awk -F'\\t' '{exit !($16 >= 2 && $17 >= 2)}'",
+           T, T, T, T, T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 35);
+    ck(rc == 0, "guard-select-beyond-max");
+    /* 15-column legacy receipt (without guard_mutants/guard_survived) still verifies FRESH */
+    cx_fmt(sc, sizeof sc,
+           "cp %s/fx2.patch %s/rcp.patch && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch >/dev/null 2>&1 && "
+           "cut -f1-15 %s/rcp/mutation-receipt.tsv > %s/rcp/r15.tsv && mv %s/rcp/r15.tsv %s/rcp/mutation-receipt.tsv && "
+           "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1",
+           T, T, T, T, T, T, T, T, T, T, T);
+    rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
+    ck(rc == 0 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tFRESH\t"), "guard-15col-receipt-still-verifies");
 
     ck(quality_fixture(0) == 0, "quality-fixture-ready");
     execution_fixture();

@@ -5,11 +5,14 @@
 #pragma cx use text.text
 #pragma cx use mem.bytes
 /* tools/privtree.cx -- private scratch tree builder (devsvc tree make|check|gc).
- *   make  --repo DIR --rev REF --branch NAME --out DIR [--overlay DIR --paths a,b] [--materialize-std] [--ttl-s N]
+ *   make  --repo DIR --rev REF --branch NAME --out DIR [--overlay DIR --paths a,b] [--refs main,base] [--patch P] [--materialize-std|--no-materialize-std] [--ttl-s N]
+ *   make  --clone-from OUT --n K --out DIR
  *   check --out DIR
  *   gc    --root DIR [--now EPOCH]
  * Builds an isolated worktree via git archive + bare gitdir with objects/info/alternates + named branch
  * without ever touching the source repository's index or working tree.
+ * Piece 2 check scope: verified=tree,toplevel,nopatch-diff,refs-value,patch-apply-r,launcher-when-repo-present,pins,std,symlinks;
+ * unverified=patch-extra-diff,untracked,launcher-when-repo-missing,meta-self-attested.
  * Check: tools/check-privtree.cx. */
 
 static long pt_atol(const char *s) {
@@ -85,12 +88,160 @@ static int pt_valid_branch(const char *b) {
     return parts == 3;
 }
 
+static int pt_sha256_file(const char *path, char *hex, size_t cap) {
+    char cmd[2048], out[128];
+    if (cap < 65) return -1;
+    hex[0] = 0;
+    if (cx_fmt(cmd, sizeof cmd, "sha256sum '%s' 2>/dev/null | cut -c1-64", path)) return -1;
+    if (pt_run_sh(cmd, out, sizeof out, 15) != 0 || strlen(out) != 64) return -1;
+    mm_copy(hex, (long)cap, out, 64);
+    hex[64] = 0;
+    return 0;
+}
+
+static int pt_std_digest(const char *work_dir, char *hex, size_t cap) {
+    char cmd[2048], out[128];
+    if (cap < 65) return -1;
+    hex[0] = 0;
+    if (cx_fmt(cmd, sizeof cmd,
+               "cd '%s' && { [ -d cx ] && find cx -type f; [ -d ext ] && find ext -type f; } | LC_ALL=C sort | "
+               "while IFS= read -r f; do sha256sum \"$f\"; done | sha256sum | cut -c1-64",
+               work_dir)) return -1;
+    if (pt_run_sh(cmd, out, sizeof out, 30) != 0 || strlen(out) != 64) return -1;
+    mm_copy(hex, (long)cap, out, 64);
+    hex[64] = 0;
+    return 0;
+}
+
+static void pt_cleanup_out(const char *out, const char *repo) {
+    char cmd[2048], mk[1100], mb[1200], sc[1100], uc[1100];
+    if (!out || !pt_is_tmp_path(out)) return;
+    sc[0] = uc[0] = 0;
+    if (repo && repo[0] && !cx_fmt(sc, sizeof sc, "%s/tools/scratch.cx", repo) &&
+        !cx_fmt(uc, sizeof uc, "%s/unisacc.com", repo) &&
+        sy_exists(sc) == 1 && sy_exists(uc) == 1) {
+        /* resolved from repo */
+    } else if (sy_exists("tools/scratch.cx") == 1 && sy_exists("unisacc.com") == 1) {
+        cx_fmt(sc, sizeof sc, "tools/scratch.cx");
+        cx_fmt(uc, sizeof uc, "unisacc.com");
+    } else {
+        fprintf(stderr, "REFUSE privtree: tools/scratch.cx missing; refusing raw recursive delete of %s\n", out);
+        return;
+    }
+    if (!cx_fmt(mk, sizeof mk, "%s/.cx-scratch", out) &&
+        !cx_fmt(mb, sizeof mb, "marker=scratch-v1\npath=%s\nkind=privtree\npid=999999\nstarttime=1\ncreated_s=1\nttl_s=0\n", out))
+        (void)cx_write(mk, mb, strlen(mb));
+    if (!cx_fmt(cmd, sizeof cmd, "sh '%s' '%s' -- rm --path '%s' >/dev/null 2>&1", uc, sc, out))
+        (void)pt_run_sh(cmd, 0, 0, 25);
+}
+
+static int pt_check_no_out_symlink(const char *work_dir, char *bad, size_t cap) {
+    char cmd[2048];
+    bad[0] = 0;
+    if (cx_fmt(cmd, sizeof cmd,
+        "for l in $(find '%s/cx' '%s/ext' -type l 2>/dev/null); do "
+        "t=$(readlink -f \"$l\" 2>/dev/null || true); "
+        "case \"$t\" in '%s'/*) ;; *) echo \"$l\"; break;; esac; done",
+        work_dir, work_dir, work_dir)) return -1;
+    (void)pt_run_sh(cmd, bad, cap, 15);
+    return bad[0] ? 1 : 0;
+}
+
+static int pt_register_alt(const char *common_dir, const char *git_dir, const char *out, const char *branch, long now_s, long ttl_s) {
+    char reg_file[1200], reg_lock[1200], reg_line[2048];
+    if (cx_fmt(reg_file, sizeof reg_file, "%s/privtree-alt-users.tsv", common_dir) ||
+        cx_fmt(reg_lock, sizeof reg_lock, "%s/privtree-alt-users.lock", common_dir) ||
+        cx_fmt(reg_line, sizeof reg_line, "%s\t%s\t%s\t%d\t%ld\t%ld\n",
+            git_dir, out, branch, (int)getpid(), now_s, ttl_s)) return -1;
+    int lfd = sy_open(reg_lock, O_RDWR | O_CREAT, 0600);
+    int reg_ok = 0;
+    if (lfd >= 0 && !sy_flock(lfd, 2)) {
+        FILE *rf = fopen(reg_file, "ab");
+        if (rf && fwrite(reg_line, 1, strlen(reg_line), rf) == strlen(reg_line) && fclose(rf) == 0) reg_ok = 1;
+        else if (rf) fclose(rf);
+        sy_flock(lfd, 8);
+    }
+    if (lfd >= 0) sy_close(lfd);
+    return reg_ok ? 0 : -1;
+}
+
+static int cmd_clone_from(const char *src_out, const char *dst_out, int n) {
+    if (!pt_is_tmp_path(src_out) || !pt_is_tmp_path(dst_out)) {
+        fprintf(stderr, "REFUSE privtree: --clone-from and --out must be under /tmp/\n");
+        return 2;
+    }
+    if (n < 1 || n > 16) {
+        fprintf(stderr, "REFUSE privtree: --n must be 1..16\n");
+        return 2;
+    }
+    if (sy_exists(src_out) != 1) {
+        fprintf(stderr, "REFUSE privtree: --clone-from missing: %s\n", src_out);
+        return 2;
+    }
+    char smeta[1100], srepo[1024], sbranch[128], sttl[64], common_dir[1024], cmd[4096];
+    srepo[0] = sbranch[0] = sttl[0] = common_dir[0] = 0;
+    if (cx_fmt(smeta, sizeof smeta, "%s/.privtree-meta.tsv", src_out)) return 2;
+    size_t smn = 0; char *smb = cx_read(smeta, &smn);
+    if (!smb) { fprintf(stderr, "REFUSE privtree: --clone-from missing meta\n"); return 2; }
+    (void)pt_read_meta_key(smb, "repo", srepo, sizeof srepo);
+    (void)pt_read_meta_key(smb, "branch", sbranch, sizeof sbranch);
+    (void)pt_read_meta_key(smb, "ttl_s", sttl, sizeof sttl);
+    free(smb);
+    if (!srepo[0] || cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse --path-format=absolute --git-common-dir", srepo) ||
+        pt_run_sh(cmd, common_dir, sizeof common_dir, 15) != 0 || !common_dir[0]) {
+        fprintf(stderr, "REFUSE privtree: cannot resolve git-common-dir for clone source repo %s\n", srepo[0] ? srepo : "-");
+        return 2;
+    }
+    if (sy_mkdir(dst_out, 0755) && sy_exists(dst_out) != 1) {
+        fprintf(stderr, "REFUSE privtree: cannot mkdir %s\n", dst_out);
+        return 2;
+    }
+    long now_s = sy_wall_s(), ttl_v = sttl[0] ? pt_atol(sttl) : 1800;
+    for (int i = 0; i < n; i++) {
+        char slot[1024], sw[1100], sg[1100], dotgit[1200], dg_body[1200];
+        if (cx_fmt(slot, sizeof slot, "%s/slot-%d", dst_out, i) ||
+            cx_fmt(sw, sizeof sw, "%s/work", slot) ||
+            cx_fmt(sg, sizeof sg, "%s/gitdir", slot) ||
+            cx_fmt(dotgit, sizeof dotgit, "%s/.git", sw) ||
+            cx_fmt(dg_body, sizeof dg_body, "gitdir: %s\n", sg)) return 2;
+        if (sy_exists(slot) == 1) {
+            fprintf(stderr, "REFUSE privtree: slot already exists: %s\n", slot);
+            return 2;
+        }
+        if (cx_fmt(cmd, sizeof cmd, "cp -a --reflink=always '%s' '%s'", src_out, slot)) return 2;
+        if (pt_run_sh(cmd, 0, 0, 45) != 0) {
+            fprintf(stderr, "REFUSE privtree: cp -a --reflink=always failed for %s\n", slot);
+            pt_cleanup_out(slot, srepo);
+            return 2;
+        }
+        if (cx_write(dotgit, dg_body, strlen(dg_body))) { pt_cleanup_out(slot, srepo); return 2; }
+        if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git config core.worktree '%s'", sg, sw)) { pt_cleanup_out(slot, srepo); return 2; }
+        if (pt_run_sh(cmd, 0, 0, 15) != 0) { pt_cleanup_out(slot, srepo); return 2; }
+        /* Give each clone its own land_token and register in privtree-alt-users.tsv */
+        {   char cmeta[1100], ntok[96];
+            if (!cx_fmt(cmeta, sizeof cmeta, "%s/.privtree-meta.tsv", slot) &&
+                !cx_fmt(ntok, sizeof ntok, "ptl-%d-%ld-%d", (int)getpid(), now_s, i)) {
+                if (!cx_fmt(cmd, sizeof cmd, "sed -i 's/^land_token=.*/land_token=%s/' '%s'", ntok, cmeta))
+                    (void)pt_run_sh(cmd, 0, 0, 10);
+            }
+        }
+        if (pt_register_alt(common_dir, sg, slot, sbranch[0] ? sbranch : "main", now_s, ttl_v) != 0) {
+            pt_cleanup_out(slot, srepo);
+            fprintf(stderr, "REFUSE privtree: failed to register clone alt-user %s\n", slot);
+            return 2;
+        }
+    }
+    printf("PRIVTREE_CLONE\tfrom=%s\tout=%s\tn=%d\n", src_out, dst_out, n);
+    return 0;
+}
+
 static int cmd_make(int argc, char **argv) {
     const char *repo = 0, *rev = "HEAD", *branch = 0, *out = 0, *overlay = 0, *paths = 0;
+    const char *refs = 0, *patch = 0, *clone_from = 0;
     const char *kind = "verify", *owner = getenv("DEVSVC_OWNER");
     if (!owner || !owner[0]) owner = "unknown";
-    int mat_std = -1; /* -1 = auto (default on when repo has tools/std-materialize.cx), 0 = off, 1 = required */
-    long ttl_s = 7200;
+    int mat_std = -1, clone_n = 0, ttl_set = 0;
+    long ttl_s = 1800;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--repo") && i + 1 < argc) repo = argv[++i];
         else if (!strcmp(argv[i], "--rev") && i + 1 < argc) rev = argv[++i];
@@ -98,13 +249,22 @@ static int cmd_make(int argc, char **argv) {
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--overlay") && i + 1 < argc) overlay = argv[++i];
         else if (!strcmp(argv[i], "--paths") && i + 1 < argc) paths = argv[++i];
+        else if (!strcmp(argv[i], "--refs") && i + 1 < argc) refs = argv[++i];
+        else if (!strcmp(argv[i], "--patch") && i + 1 < argc) patch = argv[++i];
+        else if (!strcmp(argv[i], "--clone-from") && i + 1 < argc) clone_from = argv[++i];
+        else if (!strcmp(argv[i], "--n") && i + 1 < argc) clone_n = (int)pt_atol(argv[++i]);
         else if (!strcmp(argv[i], "--kind") && i + 1 < argc) kind = argv[++i];
         else if (!strcmp(argv[i], "--owner") && i + 1 < argc) owner = argv[++i];
         else if (!strcmp(argv[i], "--materialize-std")) mat_std = 1;
         else if (!strcmp(argv[i], "--no-materialize-std")) mat_std = 0;
-        else if (!strcmp(argv[i], "--ttl-s") && i + 1 < argc) ttl_s = pt_atol(argv[++i]);
+        else if (!strcmp(argv[i], "--ttl-s") && i + 1 < argc) { ttl_s = pt_atol(argv[++i]); ttl_set = 1; }
         else { fprintf(stderr, "REFUSE privtree: unknown arg %s\n", argv[i]); return 2; }
     }
+    if (clone_from) {
+        if (!out) { fprintf(stderr, "REFUSE privtree: --clone-from requires --out\n"); return 2; }
+        return cmd_clone_from(clone_from, out, clone_n ? clone_n : 1);
+    }
+    if (!ttl_set && !strcmp(kind, "land")) ttl_s = 7200;
     if (!repo || !branch || !out) {
         fprintf(stderr, "REFUSE privtree: make requires --repo --branch --out\n");
         return 2;
@@ -196,6 +356,40 @@ static int cmd_make(int argc, char **argv) {
     if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git update-ref 'refs/heads/%s' '%s' && GIT_DIR='%s' git symbolic-ref HEAD 'refs/heads/%s'", git_dir, branch, commit_sha, git_dir, branch)) return 2;
     if (pt_run_sh(cmd, 0, 0, 15) != 0) { fprintf(stderr, "REFUSE privtree: update-ref failed\n"); return 2; }
 
+    /* Optional --refs main,base: materialize requested refs into bare gitdir and record values */
+    char ref_main_sha[128], ref_base_sha[128];
+    ref_main_sha[0] = ref_base_sha[0] = 0;
+    if (refs && refs[0]) {
+        const char *rp = refs;
+        while (*rp) {
+            char rn[64]; int rk = 0;
+            while (*rp && *rp != ',' && rk < 63) rn[rk++] = *rp++;
+            rn[rk] = 0;
+            if (*rp == ',') rp++;
+            if (!rn[0]) continue;
+            if (!strcmp(rn, "main")) {
+                char msha[128]; msha[0] = 0;
+                if (cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse --verify origin/main^{commit} 2>/dev/null || git -C '%s' rev-parse --verify refs/heads/main^{commit} 2>/dev/null", repo, repo)) { pt_cleanup_out(out, repo); return 2; }
+                if (pt_run_sh(cmd, msha, sizeof msha, 15) != 0 || strlen(msha) != 40) {
+                    fprintf(stderr, "REFUSE privtree: cannot resolve ref main in %s\n", repo);
+                    pt_cleanup_out(out, repo);
+                    return 2;
+                }
+                if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git update-ref refs/remotes/origin/main '%s'", git_dir, msha)) { pt_cleanup_out(out, repo); return 2; }
+                if (pt_run_sh(cmd, 0, 0, 15) != 0) { pt_cleanup_out(out, repo); return 2; }
+                pt_copy(ref_main_sha, sizeof ref_main_sha, msha);
+            } else if (!strcmp(rn, "base")) {
+                if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git update-ref refs/privtree/base '%s'", git_dir, full_rev)) { pt_cleanup_out(out, repo); return 2; }
+                if (pt_run_sh(cmd, 0, 0, 15) != 0) { pt_cleanup_out(out, repo); return 2; }
+                pt_copy(ref_base_sha, sizeof ref_base_sha, full_rev);
+            } else {
+                fprintf(stderr, "REFUSE privtree: unknown --refs entry %s\n", rn);
+                pt_cleanup_out(out, repo);
+                return 2;
+            }
+        }
+    }
+
     /* Extract worktree via git archive, write work/.git pointer, and populate index */
     if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git archive '%s' | tar -xf - -C '%s'", git_dir, commit_sha, work_dir)) return 2;
     if (pt_run_sh(cmd, 0, 0, 45) != 0) { fprintf(stderr, "REFUSE privtree: git archive failed\n"); return 2; }
@@ -215,84 +409,83 @@ static int cmd_make(int argc, char **argv) {
         git_dir, git_dir, work_dir, git_dir, work_dir)) return 2;
     if (pt_run_sh(cmd, 0, 0, 25) != 0) { fprintf(stderr, "REFUSE privtree: populate index failed\n"); return 2; }
 
-    /* Default std + ext materialize when repo has tools/std-materialize.cx (unless --no-materialize-std).
-       Deviation note: invokes repo/tools/std-materialize.cx (live checkout) because the rev's own
-       std-materialize.cx cannot compile before cx/sys is materialized; destinations come strictly from
-       work_dir/build/ext-package-pins.tsv mirror_path column (never guessing /pkgs/, never copying live checkout). */
+    /* Default std + ext materialize via std-materialize --sync from work_dir's own pins. */
     int did_std = 0;
+    char exec_commit[128], pins_sha[65], std_digest[65], patch_sha[65], launcher_sha[65], tree_sha[128];
+    exec_commit[0] = pins_sha[0] = std_digest[0] = patch_sha[0] = launcher_sha[0] = tree_sha[0] = 0;
+    if (!cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse --verify HEAD^{commit} 2>/dev/null", repo))
+        (void)pt_run_sh(cmd, exec_commit, sizeof exec_commit, 15);
+    if (!cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git rev-parse '%s^{tree}'", git_dir, commit_sha))
+        (void)pt_run_sh(cmd, tree_sha, sizeof tree_sha, 15);
     if (mat_std != 0) {
         char sm[1024], pins_path[1024], mat_out[16384];
         if (cx_fmt(sm, sizeof sm, "%s/tools/std-materialize.cx", repo) ||
-            cx_fmt(pins_path, sizeof pins_path, "%s/build/ext-package-pins.tsv", work_dir)) return 2;
-        if (sy_exists(sm) != 1) {
-            if (mat_std == 1) {
-                fprintf(stderr, "REFUSE privtree: --materialize-std requested but tools/std-materialize.cx missing in repo\n");
+            cx_fmt(pins_path, sizeof pins_path, "%s/build/ext-package-pins.tsv", work_dir)) { pt_cleanup_out(out, repo); return 2; }
+        if (sy_exists(sm) == 1) {
+            if (sy_exists(pins_path) != 1) {
+                fprintf(stderr, "REFUSE privtree: build/ext-package-pins.tsv missing in work tree\n");
+                pt_cleanup_out(out, repo);
                 return 2;
             }
-        } else {
             did_std = 1;
-            size_t pn = 0;
-            char *pins_buf = cx_read(pins_path, &pn);
-            if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s' -- materialize --root '%s'", repo, sm, work_dir)) { if (pins_buf) free(pins_buf); return 2; }
-            if (pt_run_sh(cmd, mat_out, sizeof mat_out, 45) != 0) { if (pins_buf) free(pins_buf); fprintf(stderr, "REFUSE privtree: std-materialize failed\n"); return 2; }
-            char *lp = mat_out;
-            while (*lp) {
-                char *le = strchr(lp, '\n');
-                if (le) *le = 0;
-                if (!strncmp(lp, "STD_MAT\tOK\t", 11)) {
-                    char *pp = strstr(lp, "\tpackage="), *dp = strstr(lp, "\tdir=");
-                    if (pp && dp) {
-                        pp += 9; dp += 5;
-                        char *pe = strchr(pp, '\t'), *de = strchr(dp, '\t');
-                        if (pe) *pe = 0;
-                        if (de) *de = 0;
-                        char mpath[256]; mpath[0] = 0;
-                        if (pins_buf) {
-                            char *q = pins_buf;
-                            while (*q) {
-                                char *qe = strchr(q, '\n');
-                                size_t ql = qe ? (size_t)(qe - q) : strlen(q);
-                                if (ql > 0 && q[0] != '#') {
-                                    char *t1 = memchr(q, '\t', ql);
-                                    if (t1 && (size_t)(t1 - q) == strlen(pp) && !strncmp(q, pp, (size_t)(t1 - q))) {
-                                        /* mirror_path is column 4 (0-based) in build/ext-package-pins.tsv */
-                                        char *c = q; int col = 0;
-                                        while (c < q + ql && col < 4) {
-                                            char *nt = memchr(c, '\t', (size_t)(q + ql - c));
-                                            if (!nt) { c = 0; break; }
-                                            c = nt + 1; col++;
-                                        }
-                                        if (c && col == 4) {
-                                            char *ce = memchr(c, '\t', (size_t)(q + ql - c));
-                                            size_t ml = ce ? (size_t)(ce - c) : (size_t)(q + ql - c);
-                                            if (ml > 0 && ml < sizeof mpath && c[0] != '-') {
-                                                mm_copy(mpath, (long)sizeof mpath, c, (long)ml);
-                                                mpath[ml] = 0;
-                                            }
-                                        }
-                                        break;
-                                    }
-                                }
-                                q = qe ? qe + 1 : q + ql;
-                            }
-                        }
-                        if (!mpath[0]) {
-                            if (pins_buf) free(pins_buf);
-                            fprintf(stderr, "REFUSE privtree: missing mirror_path in build/ext-package-pins.tsv for package %s\n", pp);
-                            return 2;
-                        }
-                        if (cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/%s' && cp -an '%s/.' '%s/%s/'",
-                            work_dir, mpath, dp, work_dir, mpath)) { if (pins_buf) free(pins_buf); return 2; }
-                        if (pt_run_sh(cmd, 0, 0, 20) != 0) {
-                            if (pins_buf) free(pins_buf);
-                            fprintf(stderr, "REFUSE privtree: materialize copy failed for %s\n", dp);
-                            return 2;
-                        }
-                    }
-                }
-                lp = le ? le + 1 : lp + strlen(lp);
+            if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s' -- materialize --root '%s' --sync", repo, sm, work_dir)) { pt_cleanup_out(out, repo); return 2; }
+            if (pt_run_sh(cmd, mat_out, sizeof mat_out, 60) != 0) {
+                fprintf(stderr, "REFUSE privtree: std-materialize --sync failed\n");
+                pt_cleanup_out(out, repo);
+                return 2;
             }
-            if (pins_buf) free(pins_buf);
+        } else if (mat_std == 1) {
+            fprintf(stderr, "REFUSE privtree: --materialize-std requested but tools/std-materialize.cx missing in repo\n");
+            pt_cleanup_out(out, repo);
+            return 2;
+        }
+    }
+    /* Optional --patch P: apply BEFORE computing std_digest and save copy for check reverse-apply verification */
+    if (patch && patch[0]) {
+        char saved_patch[1100];
+        if (pt_sha256_file(patch, patch_sha, sizeof patch_sha) != 0) {
+            fprintf(stderr, "REFUSE privtree: cannot hash --patch %s\n", patch);
+            pt_cleanup_out(out, repo);
+            return 2;
+        }
+        if (cx_fmt(cmd, sizeof cmd, "git -C '%s' apply '%s'", work_dir, patch)) { pt_cleanup_out(out, repo); return 2; }
+        if (pt_run_sh(cmd, 0, 0, 30) != 0) {
+            fprintf(stderr, "REFUSE privtree: git apply failed for %s\n", patch);
+            pt_cleanup_out(out, repo);
+            return 2;
+        }
+        if (!cx_fmt(saved_patch, sizeof saved_patch, "%s/.privtree.patch", out)) {
+            size_t pn2 = 0; char *pb2 = cx_read(patch, &pn2);
+            if (!pb2 || cx_write(saved_patch, pb2, pn2) != 0) {
+                if (pb2) free(pb2);
+                pt_cleanup_out(out, repo);
+                return 2;
+            }
+            free(pb2);
+        }
+    }
+    if (did_std) {
+        char sym_out[256], pins_path[1024];
+        if (pt_check_no_out_symlink(work_dir, sym_out, sizeof sym_out) != 0) {
+            fprintf(stderr, "REFUSE privtree: symlink out of tree under cx/ext: %s\n", sym_out);
+            pt_cleanup_out(out, repo);
+            return 2;
+        }
+        if (cx_fmt(pins_path, sizeof pins_path, "%s/build/ext-package-pins.tsv", work_dir) ||
+            pt_sha256_file(pins_path, pins_sha, sizeof pins_sha) != 0 ||
+            pt_std_digest(work_dir, std_digest, sizeof std_digest) != 0) {
+            fprintf(stderr, "REFUSE privtree: failed to compute pins_sha or std_digest\n");
+            pt_cleanup_out(out, repo);
+            return 2;
+        }
+    }
+    /* Launcher link work/unisacc.com -> repo/unisacc.com + sha256 */
+    {
+        char src_u[1100], dst_u[1100];
+        if (!cx_fmt(src_u, sizeof src_u, "%s/unisacc.com", repo) && !cx_fmt(dst_u, sizeof dst_u, "%s/unisacc.com", work_dir) &&
+            sy_exists(src_u) == 1) {
+            (void)unlink(dst_u);
+            if (symlink(src_u, dst_u) == 0) (void)pt_sha256_file(src_u, launcher_sha, sizeof launcher_sha);
         }
     }
 
@@ -342,11 +535,16 @@ static int cmd_make(int argc, char **argv) {
     }
 
     /* Write metadata and register live alternates user under flock (0600; guards against mistakes, not same-UID adversary) */
-    char meta[2048];
+    char meta[4096];
     if (cx_fmt(meta, sizeof meta,
-        "marker=privtree-v1\nkind=%s\ncreator_pid=%d\nowner=%s\nrepo=%s\nrev=%s\nbranch=%s\ncommit=%s\ncreated_s=%ld\nttl_s=%ld\nland_token=%s\nland_tree=%s\n",
-        kind, (int)getpid(), owner, repo, full_rev, branch, commit_sha, now_s, ttl_s,
-        land_token[0] ? land_token : "-", land_tree[0] ? land_tree : "-")) return 2;
+        "marker=privtree-v1\nkind=%s\ncreator_pid=%d\nowner=%s\nrepo=%s\nrev=%s\nbranch=%s\ncommit=%s\ntree=%s\n"
+        "executor_commit=%s\nstd_materialized=%s\npins_sha=%s\nstd_digest=%s\npatch_sha=%s\nlauncher_sha=%s\nrefs=%s\nref_main_sha=%s\nref_base_sha=%s\n"
+        "created_s=%ld\nttl_s=%ld\nland_token=%s\nland_tree=%s\n",
+        kind, (int)getpid(), owner, repo, full_rev, branch, commit_sha, tree_sha[0] ? tree_sha : "-",
+        exec_commit[0] ? exec_commit : "-", did_std ? "yes" : "no", pins_sha[0] ? pins_sha : "-", std_digest[0] ? std_digest : "-",
+        patch_sha[0] ? patch_sha : "-", launcher_sha[0] ? launcher_sha : "-", (refs && refs[0]) ? refs : "-",
+        ref_main_sha[0] ? ref_main_sha : "-", ref_base_sha[0] ? ref_base_sha : "-",
+        now_s, ttl_s, land_token[0] ? land_token : "-", land_tree[0] ? land_tree : "-")) return 2;
     if (cx_write(meta_file, meta, strlen(meta))) return 2;
 
     char reg_file[1200], reg_lock[1200], reg_line[2048];
@@ -371,6 +569,9 @@ static int cmd_make(int argc, char **argv) {
 
     printf("PRIVTREE_MAKE\tout=%s\twork=%s\tgitdir=%s\tbranch=%s\tcommit=%s\tstd=%s\n",
         out, work_dir, git_dir, branch, commit_sha, did_std ? "yes" : "no");
+    printf("PRIVTREE_RECEIPT\tcommit=%s\ttree=%s\tpins_sha=%s\tstd_digest=%s\tpatch_sha=%s\tlauncher_sha=%s\trefs=%s\tverified=tree,toplevel,nopatch-diff,refs-value,patch-apply-r,launcher-when-repo-present,pins,std,symlinks\tunverified=patch-extra-diff,untracked,launcher-when-repo-missing,meta-self-attested\n",
+        commit_sha, tree_sha[0] ? tree_sha : "-", pins_sha[0] ? pins_sha : "-", std_digest[0] ? std_digest : "-",
+        patch_sha[0] ? patch_sha : "-", launcher_sha[0] ? launcher_sha : "-", (refs && refs[0]) ? refs : "-");
     return 0;
 }
 
@@ -389,7 +590,8 @@ static int cmd_check(int argc, char **argv) {
     size_t mn = 0;
     char *mb = cx_read(meta_file, &mn);
     if (!mb) { printf("PRIVTREE_CHECK\tstatus=FAIL\treason=missing-meta\tout=%s\n", out); return 1; }
-    char marker[64], branch[128], commit[128];
+    char marker[64], branch[128], commit[128], mrepo[1024], std_mat[16], want_tree[128], want_pins[65], want_std[65], want_patch[65], want_launcher[65], want_refs[128], want_rmain[128], want_rbase[128];
+    mrepo[0] = std_mat[0] = want_tree[0] = want_pins[0] = want_std[0] = want_patch[0] = want_launcher[0] = want_refs[0] = want_rmain[0] = want_rbase[0] = 0;
     if (pt_read_meta_key(mb, "marker", marker, sizeof marker) || strcmp(marker, "privtree-v1") ||
         pt_read_meta_key(mb, "branch", branch, sizeof branch) ||
         pt_read_meta_key(mb, "commit", commit, sizeof commit)) {
@@ -397,6 +599,16 @@ static int cmd_check(int argc, char **argv) {
         printf("PRIVTREE_CHECK\tstatus=FAIL\treason=bad-meta\tout=%s\n", out);
         return 1;
     }
+    (void)pt_read_meta_key(mb, "repo", mrepo, sizeof mrepo);
+    (void)pt_read_meta_key(mb, "std_materialized", std_mat, sizeof std_mat);
+    (void)pt_read_meta_key(mb, "tree", want_tree, sizeof want_tree);
+    (void)pt_read_meta_key(mb, "pins_sha", want_pins, sizeof want_pins);
+    (void)pt_read_meta_key(mb, "std_digest", want_std, sizeof want_std);
+    (void)pt_read_meta_key(mb, "patch_sha", want_patch, sizeof want_patch);
+    (void)pt_read_meta_key(mb, "launcher_sha", want_launcher, sizeof want_launcher);
+    (void)pt_read_meta_key(mb, "refs", want_refs, sizeof want_refs);
+    (void)pt_read_meta_key(mb, "ref_main_sha", want_rmain, sizeof want_rmain);
+    (void)pt_read_meta_key(mb, "ref_base_sha", want_rbase, sizeof want_rbase);
     free(mb);
     if (sy_exists(work_dir) != 1 || sy_exists(alt_file) != 1) {
         printf("PRIVTREE_CHECK\tstatus=FAIL\treason=missing-work-or-alternates\tout=%s\n", out);
@@ -427,7 +639,101 @@ static int cmd_check(int argc, char **argv) {
         printf("PRIVTREE_CHECK\tstatus=FAIL\treason=branch-commit-mismatch\tout=%s\n", out);
         return 1;
     }
+    /* Recompute receipt fields from disk (never skip with '-') */
+    char top[1024], got_tree[128]; top[0] = got_tree[0] = 0;
+    if (cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse --show-toplevel", work_dir)) return 2;
+    if (pt_run_sh(cmd, top, sizeof top, 15) != 0 || strcmp(top, work_dir) != 0) {
+        printf("PRIVTREE_CHECK\tstatus=FAIL\treason=toplevel-mismatch\tout=%s\n", out);
+        return 1;
+    }
+    if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git rev-parse '%s^{tree}'", git_dir, commit)) return 2;
+    if (pt_run_sh(cmd, got_tree, sizeof got_tree, 15) != 0 || strlen(got_tree) != 40 || strcmp(got_tree, want_tree) != 0) {
+        printf("PRIVTREE_CHECK\tstatus=FAIL\treason=tree-mismatch\tout=%s\n", out);
+        return 1;
+    }
+    if (!want_patch[0] || !strcmp(want_patch, "-")) {
+        if (cx_fmt(cmd, sizeof cmd, "git -C '%s' diff --quiet HEAD", work_dir)) return 2;
+        if (pt_run_sh(cmd, 0, 0, 15) != 0) {
+            printf("PRIVTREE_CHECK\tstatus=FAIL\treason=tracked-files-modified\tout=%s\n", out);
+            return 1;
+        }
+    } else {
+        char sp[1100], got_psha[65];
+        if (cx_fmt(sp, sizeof sp, "%s/.privtree.patch", out) ||
+            pt_sha256_file(sp, got_psha, sizeof got_psha) != 0 || strcmp(got_psha, want_patch) != 0) {
+            printf("PRIVTREE_CHECK\tstatus=FAIL\treason=patch-sha-mismatch\tout=%s\n", out);
+            return 1;
+        }
+        if (cx_fmt(cmd, sizeof cmd, "git -C '%s' apply -R --check '%s' >/dev/null 2>&1", work_dir, sp) ||
+            pt_run_sh(cmd, 0, 0, 15) != 0) {
+            printf("PRIVTREE_CHECK\tstatus=FAIL\treason=patch-content-mismatch\tout=%s\n", out);
+            return 1;
+        }
+    }
+    if (want_refs[0] && strcmp(want_refs, "-") != 0) {
+        const char *rp = want_refs;
+        while (*rp) {
+            char rn[64], rsha[128]; int rk = 0; rsha[0] = 0;
+            while (*rp && *rp != ',' && rk < 63) rn[rk++] = *rp++;
+            rn[rk] = 0; if (*rp == ',') rp++;
+            if (!rn[0]) continue;
+            if (!strcmp(rn, "main")) {
+                if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git rev-parse --verify refs/remotes/origin/main^{commit}", git_dir) ||
+                    pt_run_sh(cmd, rsha, sizeof rsha, 15) != 0 || strlen(rsha) != 40 ||
+                    !want_rmain[0] || !strcmp(want_rmain, "-") || strcmp(rsha, want_rmain) != 0) {
+                    printf("PRIVTREE_CHECK\tstatus=FAIL\treason=missing-or-repointed-ref-main\tout=%s\n", out);
+                    return 1;
+                }
+            } else if (!strcmp(rn, "base")) {
+                if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git rev-parse --verify refs/privtree/base^{commit}", git_dir) ||
+                    pt_run_sh(cmd, rsha, sizeof rsha, 15) != 0 || strlen(rsha) != 40 ||
+                    !want_rbase[0] || !strcmp(want_rbase, "-") || strcmp(rsha, want_rbase) != 0) {
+                    printf("PRIVTREE_CHECK\tstatus=FAIL\treason=missing-or-repointed-ref-base\tout=%s\n", out);
+                    return 1;
+                }
+            } else {
+                printf("PRIVTREE_CHECK\tstatus=FAIL\treason=unknown-ref\tout=%s\n", out);
+                return 1;
+            }
+        }
+    }
+    {
+        char rl[1100], wl[1100], wt[1100], rt[1100], got_lsha[65];
+        wt[0] = rt[0] = got_lsha[0] = 0;
+        if (mrepo[0] && !cx_fmt(rl, sizeof rl, "%s/unisacc.com", mrepo) && sy_exists(rl) == 1) {
+            if (!want_launcher[0] || !strcmp(want_launcher, "-") ||
+                cx_fmt(wl, sizeof wl, "%s/unisacc.com", work_dir) ||
+                cx_fmt(cmd, sizeof cmd, "readlink -f '%s' 2>/dev/null", wl) || pt_run_sh(cmd, wt, sizeof wt, 10) != 0 ||
+                cx_fmt(cmd, sizeof cmd, "readlink -f '%s' 2>/dev/null", rl) || pt_run_sh(cmd, rt, sizeof rt, 10) != 0 ||
+                !wt[0] || strcmp(wt, rt) != 0 ||
+                pt_sha256_file(wl, got_lsha, sizeof got_lsha) != 0 || strcmp(got_lsha, want_launcher) != 0) {
+                printf("PRIVTREE_CHECK\tstatus=FAIL\treason=launcher-mismatch\tout=%s\n", out);
+                return 1;
+            }
+        }
+    }
+    {
+        char pp[1100], sym_out[256];
+        if (strcmp(std_mat, "no") != 0 && !cx_fmt(pp, sizeof pp, "%s/build/ext-package-pins.tsv", work_dir) && sy_exists(pp) == 1) {
+            char got_pins[65], got_std[65];
+            if (pt_check_no_out_symlink(work_dir, sym_out, sizeof sym_out) != 0) {
+                printf("PRIVTREE_CHECK\tstatus=FAIL\treason=symlink-out-of-tree\tout=%s\n", out);
+                return 1;
+            }
+            if (!want_pins[0] || !strcmp(want_pins, "-") || pt_sha256_file(pp, got_pins, sizeof got_pins) != 0 || strcmp(got_pins, want_pins) != 0) {
+                printf("PRIVTREE_CHECK\tstatus=FAIL\treason=pins-sha-mismatch\tout=%s\n", out);
+                return 1;
+            }
+            if (!want_std[0] || !strcmp(want_std, "-") || pt_std_digest(work_dir, got_std, sizeof got_std) != 0 || strcmp(got_std, want_std) != 0) {
+                printf("PRIVTREE_CHECK\tstatus=FAIL\treason=std-digest-mismatch\tout=%s\n", out);
+                return 1;
+            }
+        }
+    }
     printf("PRIVTREE_CHECK\tstatus=PASS\tout=%s\tbranch=%s\tcommit=%s\n", out, branch, commit);
+    printf("PRIVTREE_RECEIPT\tcommit=%s\ttree=%s\tpins_sha=%s\tstd_digest=%s\tpatch_sha=%s\tlauncher_sha=%s\trefs=%s\tverified=tree,toplevel,nopatch-diff,refs-value,patch-apply-r,launcher-when-repo-present,pins,std,symlinks\tunverified=patch-extra-diff,untracked,launcher-when-repo-missing,meta-self-attested\n",
+        commit, got_tree, want_pins[0] ? want_pins : "-", want_std[0] ? want_std : "-",
+        want_patch[0] ? want_patch : "-", want_launcher[0] ? want_launcher : "-", want_refs[0] ? want_refs : "-");
     return 0;
 }
 

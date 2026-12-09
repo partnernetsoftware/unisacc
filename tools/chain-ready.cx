@@ -117,6 +117,7 @@
 #pragma unisa use cxlib.outfmt
 #pragma cx use cxlib.projectroot
 #pragma cx use cxlib.revinput
+#pragma cx use cxlib.versiongates
 
 static int cr_legacy_launch_slot = 0;
 static const char *cr_rev_for_rf = 0;
@@ -145,16 +146,6 @@ static void line_with(const char *h, long n, const char *w, char *dst, int cap) 
     }
 }
 static void put_ev(char *ev, int cap, const char *s) { cx_fmt(ev, (size_t)cap, "%s", s); }
-static int j_versq(const char *o, long n, int rc, char *ev, int cap) {
-    char l[200];
-    line_with(o, n, "VERSEQ_SUMMARY", l, sizeof l);
-    if (rc == 0 && l[0] && has(l, (long)tx_len(l, 200), "fail=0")) { put_ev(ev, cap, l); return 1; }
-    {   char f[200];
-        line_with(o, n, "FAIL\t", f, sizeof f);
-        cx_fmt(ev, (size_t)cap, "rc=%d %s; first: %s", rc, l[0] ? l : "no VERSEQ_SUMMARY", f[0] ? f : "none");
-    }
-    return 0;
-}
 
 
 /* ---- pure judges: 1 PASS, 0 FAIL; ev gets the evidence sentence ---- */
@@ -461,19 +452,13 @@ static int cr_deferred_verify(const char *repo, char *why_out, size_t wcap) {
     }
     return 0;
 }
-static int branch_version(const char *o, long n, char ver[32]) {
-    while (n > 0 && (o[n - 1] == '\n' || o[n - 1] == '\r')) n--;
-    if (n < 2 || n > 32 || o[0] != 'v') return 0;
-    tx_copy(ver, 32, o + 1, n - 1);
-    return rs_version(ver);
-}
 
 static int j_branch(const char *o, long n, char *ev, int cap) {
     char ver[32];
     long l = n;
     while (l > 0 && (o[l - 1] == '\n' || o[l - 1] == '\r')) l--;
     if (l == 4 && tx_prefix(o, l, "main", 4)) { put_ev(ev, cap, "branch main"); return 1; }
-    if (branch_version(o, l, ver)) { cx_fmt(ev, (size_t)cap, "branch v%s", ver); return 1; }
+    if (vg_branch_version(o, l, ver)) { cx_fmt(ev, (size_t)cap, "branch v%s", ver); return 1; }
     cx_fmt(ev, (size_t)cap, "branch is not main or vX.Y.Z: %.40s", n > 0 ? o : "(none)"); return 0;
 }
 static int j_derive_shard(const char *o, long n, int rc, const char *shard_gens, char *ev, int cap) {
@@ -937,226 +922,6 @@ static int j_p1file(const char *o, long n) {
     return 1;
 }
 
-static int cr_bcmp(const char *a, long al, const char *b, long bl) {
-    long m = al < bl ? al : bl, i;
-    for (i = 0; i < m; i++) {
-        int d = (unsigned char)a[i] - (unsigned char)b[i];
-        if (d) return d;
-    }
-    return al < bl ? -1 : (al > bl ? 1 : 0);
-}
-
-/* 25-tools-compile-shards (v0.1.6 item 6):
- * Verifies tools-compile shard count S from `tests/tools-compile.cx -- --shards <repo>` against:
- *   (1) `tests/tools-compile-sources.tsv` (sorted C byte order, valid `tools/... .cx\t(regular|symlink)` rows,
- *       and `(n_sources + 7) / 8 == S`);
- *   (2) `tests/batches.tsv` (every `tools-compile-000 .. tools-compile-(S-1)` registered once as IMPLEMENTED,
- *       entry `tests/tools-compile.cx`, args `{root};{out};N`, oracle `rc0:TOOLS_COMPILE`, tier daily|commit;
- *       no out-of-range or duplicate `tools-compile-NNN` rows);
- *   (3) `tests/manifests/tools-compile-NNN.tsv` (when present: no orphan >= S, and mandatory tail manifest S-1 exists). */
-static int cr_check_tools_compile_shards(const char *repo, const char *root, const char *o, long n, int rc, char *ev, int cap) {
-    const char *eff_repo = (repo && repo[0]) ? repo : ".";
-    const char *eff_root = (root && root[0]) ? root : eff_repo;
-    char probe_out[256], tc_path[4400], src_path[4400], bat_path[4400], mdir_path[4400], tail_mpath[4400];
-    long plen = 0;
-    int prc = rc;
-    (void)eff_root;
-    if (o && n > 0) {
-        plen = n < (long)sizeof probe_out - 1 ? n : (long)sizeof probe_out - 1;
-        mm_copy(probe_out, sizeof probe_out, o, (size_t)plen);
-        probe_out[plen] = 0;
-    } else {
-        if (tx_eqz(eff_repo, ".")) {
-            cx_fmt(tc_path, sizeof tc_path, "tests/tools-compile.cx");
-        } else if (cx_fmt(tc_path, sizeof tc_path, "%s/tests/tools-compile.cx", eff_repo)) {
-            cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\tpath-overflow:tests/tools-compile.cx");
-            return 0;
-        }
-        char *av[] = {"./tools/bound", "30", "sh", (char *)UC, tc_path, "--", "--shards", (char *)eff_repo, 0}; /* lint:allow R1 invokes tools-compile shard probe via product */
-        np_result rr = {0};
-        char rwhy[200];
-        rwhy[0] = 0;
-        int fail = np_run(av, 0, 0, 35, &rr, rwhy, sizeof rwhy);
-        probe_out[0] = 0;
-        if (rr.out && rr.outn > 0) {
-            plen = (long)rr.outn < (long)sizeof probe_out - 1 ? (long)rr.outn : (long)sizeof probe_out - 1;
-            mm_copy(probe_out, sizeof probe_out, rr.out, (size_t)plen);
-            probe_out[plen] = 0;
-        }
-        prc = fail ? -1 : rr.rc;
-        np_free(&rr);
-        if (fail || prc != 0) {
-            while (plen > 0 && (probe_out[plen - 1] == '\n' || probe_out[plen - 1] == '\r')) probe_out[--plen] = 0;
-            cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\tshards-probe-failed:rc=%d out=%.160s",
-                   prc, probe_out[0] ? probe_out : (rwhy[0] ? rwhy : "empty"));
-            return 0;
-        }
-    }
-    while (plen > 0 && (probe_out[plen - 1] == '\n' || probe_out[plen - 1] == '\r' || probe_out[plen - 1] == ' ' || probe_out[plen - 1] == '\t'))
-        probe_out[--plen] = 0;
-    int64_t s_val = -1;
-    if (prc != 0 || plen <= 0 || tx_to_i64(probe_out, plen, 10, &s_val) != 0 || s_val <= 0 || s_val > 999) {
-        cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\tshards-probe-invalid:rc=%d out=%.120s", prc, probe_out);
-        return 0;
-    }
-    int s_probe = (int)s_val;
-
-    /* (1) Verify tests/tools-compile-sources.tsv */
-    size_t sn = 0;
-    char *sb = 0;
-    if (cx_fmt(src_path, sizeof src_path, "%s/tests/tools-compile-sources.tsv", eff_repo) || !(sb = cx_read(src_path, &sn)) || sn == 0) {
-        if (sb) mm_free(sb);
-        cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\ttools-compile-sources-missing:path=%s/tests/tools-compile-sources.tsv", eff_repo);
-        return 0;
-    }
-    int n_sources = 0, s_lineno = 0;
-    char prev_src[256];
-    long prev_len = 0, at = 0;
-    prev_src[0] = 0;
-    while (at < (long)sn) {
-        long e = tx_chr(sb + at, (long)sn - at, '\n');
-        long ln = e < 0 ? (long)sn - at : e;
-        const char *l = sb + at;
-        at += (e < 0 ? (long)sn - at : e + 1);
-        if (ln > 0 && l[ln - 1] == '\r') ln--;
-        s_lineno++;
-        if (ln == 0) continue;
-        long tab = tx_chr(l, ln, '\t');
-        const char *kstr = tab >= 0 ? l + tab + 1 : "";
-        long klen = tab >= 0 ? ln - tab - 1 : 0;
-        int kind_ok = (klen == 7 && !memcmp(kstr, "regular", 7)) || (klen == 7 && !memcmp(kstr, "symlink", 7));
-        if (tab <= 9 || !tx_prefix(l, tab, "tools/", 6) || memcmp(l + tab - 3, ".cx", 3) != 0 || !kind_ok || tx_chr(kstr, klen, '\t') >= 0) {
-            mm_free(sb);
-            cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\ttools-compile-sources-malformed:line=%d", s_lineno);
-            return 0;
-        }
-        if (prev_len > 0 && cr_bcmp(prev_src, prev_len, l, tab) >= 0) {
-            mm_free(sb);
-            cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\ttools-compile-sources-unsorted:line=%d", s_lineno);
-            return 0;
-        }
-        prev_len = tab < (long)sizeof prev_src - 1 ? tab : (long)sizeof prev_src - 1;
-        mm_copy(prev_src, sizeof prev_src, l, (size_t)prev_len);
-        prev_src[prev_len] = 0;
-        n_sources++;
-    }
-    mm_free(sb);
-    int s_table = (n_sources + 7) / 8;
-    if (n_sources <= 0 || s_table != s_probe) {
-        cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\tshard-count-mismatch:probe=%d sources_table=%d sources=%d (fix: sh ./unisacc.com tools/derive.cx -- --write --only tools-compile-sources)",
-               s_probe, s_table, n_sources);
-        return 0;
-    }
-
-    /* (2) Verify tests/batches.tsv */
-    size_t bn = 0;
-    char *bb = 0;
-    if (cx_fmt(bat_path, sizeof bat_path, "%s/tests/batches.tsv", eff_repo) || !(bb = cx_read(bat_path, &bn)) || bn == 0) {
-        if (bb) mm_free(bb);
-        cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\tbatches-tsv-unreadable:path=%s/tests/batches.tsv", eff_repo);
-        return 0;
-    }
-    unsigned char seen[1000];
-    int i, reg_count = 0;
-    for (i = 0; i < 1000; i++) seen[i] = 0;
-    at = 0;
-    while (at < (long)bn) {
-        long e = tx_chr(bb + at, (long)bn - at, '\n');
-        long ln = e < 0 ? (long)bn - at : e;
-        const char *l = bb + at;
-        at += (e < 0 ? (long)bn - at : e + 1);
-        if (ln > 0 && l[ln - 1] == '\r') ln--;
-        if (ln == 0 || l[0] == '#' || (ln >= 3 && !memcmp(l, "id\t", 3)) || (ln >= 9 && !memcmp(l, "batch_id\t", 9))) continue;
-        const char *fs[16];
-        long fl[16];
-        int nf = 0;
-        long p = 0;
-        while (nf < 16) {
-            long t = tx_chr(l + p, ln - p, '\t');
-            fs[nf] = l + p;
-            if (t < 0) { fl[nf++] = ln - p; break; }
-            fl[nf++] = t;
-            p += t + 1;
-        }
-        if (nf < 1 || !tx_prefix(fs[0], fl[0], "tools-compile-", 14)) continue;
-        int idx = -1;
-        if (fl[0] == 17 &&
-            fs[0][14] >= '0' && fs[0][14] <= '9' &&
-            fs[0][15] >= '0' && fs[0][15] <= '9' &&
-            fs[0][16] >= '0' && fs[0][16] <= '9') {
-            idx = (fs[0][14] - '0') * 100 + (fs[0][15] - '0') * 10 + (fs[0][16] - '0');
-        }
-        if (idx < 0 || idx >= s_probe) {
-            char bad_id[64];
-            long il = fl[0] < 60 ? fl[0] : 60;
-            mm_copy(bad_id, sizeof bad_id, fs[0], (size_t)il);
-            bad_id[il] = 0;
-            mm_free(bb);
-            cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\tout-of-range-batch:id=%s max_shard=%03d", bad_id, s_probe - 1);
-            return 0;
-        }
-        if (seen[idx]) {
-            mm_free(bb);
-            cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\tduplicate-batch:id=tools-compile-%03d", idx);
-            return 0;
-        }
-        char exp_args[32];
-        cx_fmt(exp_args, sizeof exp_args, "{root};{out};%d", idx);
-        long eal = (long)tx_len(exp_args, sizeof exp_args);
-        /* Real 14-column tests/batches.tsv schema:
-         * 0:id 1:implementation 2:layer 3:source 4:mode 5:platform 6:budget_seconds 7:materials 8:entry 9:args 10:coverage 11:expect 12:headers 13:tier */
-        int state_ok = (nf > 1 && fl[1] == 11 && !memcmp(fs[1], "IMPLEMENTED", 11));
-        int entry_ok = (nf > 8 && fl[8] == 22 && !memcmp(fs[8], "tests/tools-compile.cx", 22));
-        int args_ok  = (nf > 9 && fl[9] == eal && !memcmp(fs[9], exp_args, (size_t)eal));
-        int orac_ok  = (nf > 11 && fl[11] >= 17 && !memcmp(fs[11], "rc0:TOOLS_COMPILE", 17));
-        int tier_ok  = (nf > 13 && ((fl[13] == 5 && !memcmp(fs[13], "daily", 5)) || (fl[13] == 6 && !memcmp(fs[13], "commit", 6))));
-        if (!state_ok || !entry_ok || !args_ok || !orac_ok || !tier_ok) {
-            mm_free(bb);
-            cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\tbatch-contract-drift:id=tools-compile-%03d (expected IMPLEMENTED tests/tools-compile.cx {root};{out};%d rc0:TOOLS_COMPILE)",
-                   idx, idx);
-            return 0;
-        }
-        seen[idx] = 1;
-        reg_count++;
-    }
-    mm_free(bb);
-    for (i = 0; i < s_probe; i++) {
-        if (!seen[i]) {
-            cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\tunregistered-shard:id=tools-compile-%03d expected_range=000..%03d registered=%d/%d (fix: register tools-compile-%03d in tests/batches.tsv and tests/manifests/tools-compile-%03d.tsv)",
-                   i, s_probe - 1, reg_count, s_probe, i, i);
-            return 0;
-        }
-    }
-
-    /* (3) Verify tests/manifests/tools-compile-NNN.tsv (when manifests directory contains tools-compile-* files) */
-    int n_manifest = 0;
-    if (!cx_fmt(mdir_path, sizeof mdir_path, "%s/tests/manifests", eff_repo)) {
-        sy_stat_t dst, mst;
-        if (sy_lstat(mdir_path, &dst) == 0 && dst.kind == 'd') {
-            for (i = 0; i < s_probe + 16; i++) {
-                if (!cx_fmt(tail_mpath, sizeof tail_mpath, "%s/tests/manifests/tools-compile-%03d.tsv", eff_repo, i) &&
-                    sy_lstat(tail_mpath, &mst) == 0) {
-                    if (i >= s_probe || mst.kind != 'f') {
-                        cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\torphan-manifest:file=tools-compile-%03d.tsv max_shard=%03d", i, s_probe - 1);
-                        return 0;
-                    }
-                    n_manifest++;
-                }
-            }
-            if (n_manifest > 0) {
-                if (cx_fmt(tail_mpath, sizeof tail_mpath, "%s/tests/manifests/tools-compile-%03d.tsv", eff_repo, s_probe - 1) ||
-                    sy_lstat(tail_mpath, &mst) != 0 || mst.kind != 'f') {
-                    cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tFAIL\tmissing-tail-manifest:path=tests/manifests/tools-compile-%03d.tsv", s_probe - 1);
-                    return 0;
-                }
-            }
-        }
-    }
-
-    cx_fmt(ev, (size_t)cap, "TOOLS_COMPILE_SHARDS\tPASS\tshards=%d\tsources=%d\tbatches=%d/%d\tmanifests=%d",
-           s_probe, n_sources, reg_count, s_probe, n_manifest);
-    return 1;
-}
 
 /* Keep the evidence in a single TSV field, even when stderr contains control bytes. */
 static void p1_batch_evidence(char *ev, int cap, int rc, const char *err, long n) {
@@ -1290,13 +1055,13 @@ static int judge_kind(const char *kind, const char *o, long n, int rc, char *ev,
     if (tx_eqz(kind, "tri")) return j_tri(o, n, rc, ev, cap);
     if (tx_eqz(kind, "extract")) return j_extract(o, n, rc, ev, cap);
     if (tx_eqz(kind, "chain")) return j_chain(o, n, rc, ev, cap);
-    if (tx_eqz(kind, "tools-compile-shards")) return cr_check_tools_compile_shards(cr_repo, cr_repo, o, n, rc, ev, cap);
+    if (tx_eqz(kind, "tools-compile-shards")) return vg_tools_compile_shards(cr_repo, cr_repo, o, n, rc, ev, cap);
     if (tx_eqz(kind, "chain-shards")) return j_chain_shards_text(o, n, rc, ev, cap);
     if (tx_eqz(kind, "affected") || tx_prefix(kind, (long)tx_len(kind, 64), "affected:", 9)) return j_affected(o, n, rc, ev, cap);
     if (tx_eqz(kind, "inflight")) return j_inflight(o, n, ev, cap);
     if (tx_eqz(kind, "slot")) return j_slot(o, n, rc, ev, cap);
     if (tx_eqz(kind, "genall")) return j_genall(o, n, rc, ev, cap);
-    if (tx_eqz(kind, "versq")) return j_versq(o, n, rc, ev, cap);
+    if (tx_eqz(kind, "versq")) return vg_verseq_judge(o, n, rc, ev, cap);
     if (tx_eqz(kind, "premerge") || (kl > 9 && tx_prefix(kind, kl, "premerge:", 9))) return j_premerge(o, n, rc, ev, cap);
     if (tx_eqz(kind, "p1-batch")) { p1_batch_evidence(ev, cap, rc, o, n); return rc == 0; }
     if (tx_eqz(kind, "p1-mixed-lane")) {
@@ -1479,17 +1244,6 @@ static int disk_target(const char *root, char *out, long cap) {
     return cx_fmt(out, (int)cap, "%s", buf);
 }
 
-static int parse2_commit(const char *repo, const char *ref, char sha[41]) {
-    char object[256], why[160];
-    if (cx_fmt(object, sizeof object, "%s^{commit}", ref)) return 0;
-    char *av[] = {"git","rev-parse","--verify","--end-of-options",object,0};
-    np_result r = {0};
-    int ok = !np_run(av, repo, 0, 4, &r, why, sizeof why) && !r.rc && !r.residue &&
-        r.out && r.outn == 41 && r.out[40] == '\n' && strspn(r.out, "0123456789abcdef") == 40;
-    if (ok) ok = !tx_copy(sha, 41, r.out, 40);
-    np_free(&r);
-    return ok;
-}
 
 /* A fresh start has no plan or receipts yet. Once evidence exists, both
    directories must survive a purge for that evidence to remain usable. */
@@ -1501,7 +1255,7 @@ static const char *candidate_pin_error(const char *repo, const char *base, const
     const char *files[] = {"plan.tsv", "owner.tsv", "chain-run.identity", 0};
     if (!base || !rev || !*rev) return 0;
     if (!fa_is_hex40(rev, (long)strlen(rev))) {
-        if (!parse2_commit(repo, rev, sha)) return "candidate-revision-unresolved";
+        if (!vg_git_commit(repo, rev, sha)) return "candidate-revision-unresolved";
         rev = sha;
     }
     if (base[0] != '/' || cx_fmt(dir, sizeof dir, "%s/%s", base, rev))
@@ -1519,51 +1273,6 @@ static const char *candidate_pin_error(const char *repo, const char *base, const
     return 0;
 }
 
-/* The last published slot in the tracked ledger names the comparison tag.
- * If a subsequent unpublished slot already has a git tag, refuse with version-seq-tag-drift. */
-static int parse2_release_tag(const char *repo, char tag[64]) {
-    char spec[96];
-    char *av[] = {"git", "show", spec, 0};
-    char why[160], unpub[16][32];
-    int nunpub = 0;
-    np_result r = {0};
-    if (project_git_object("HEAD", "build/version-seq.tsv", spec, sizeof spec)) return 0;
-    int ok = !np_run(av, repo, 0, 4, &r, why, sizeof why) && !r.rc && !r.residue;
-    if (ok) for (char *p = r.out; p && *p;) {
-        char *end = strchr(p, '\n');
-        if (!end) { ok = 0; break; }
-        *end++ = 0;
-        char *version = strchr(p, '\t');
-        char *class_name = version ? strchr(version + 1, '\t') : 0;
-        char *state = class_name ? strchr(class_name + 1, '\t') : 0;
-        char *note = state ? strchr(state + 1, '\t') : 0;
-        if (note) {
-            *class_name = 0;
-            *note = 0;
-            if (!strcmp(state + 1, "已公开")) {
-                if (!rv_valid(version + 1) || cx_fmt(tag, 64, "refs/tags/v%s", version + 1)) {
-                    ok = 0;
-                    break;
-                }
-                nunpub = 0;
-            } else if (tag[0] && rv_valid(version + 1) && nunpub < 16) {
-                cx_fmt(unpub[nunpub++], 32, "%s", version + 1);
-            }
-        }
-        p = end;
-    }
-    np_free(&r);
-    if (ok && tag[0]) {
-        for (int i = 0; i < nunpub; i++) {
-            char utag[64], usha[41];
-            if (!cx_fmt(utag, sizeof utag, "refs/tags/v%s", unpub[i]) && parse2_commit(repo, utag, usha)) {
-                cx_fmt(tag, 64, "version-seq-tag-drift:v%s", unpub[i]);
-                return 0;
-            }
-        }
-    }
-    return ok && tag[0];
-}
 
 /* On main (where the current branch is not vX.Y.Z), resolve the next unpublished
  * version after the last published slot in build/version-seq.tsv when --version is not given. */
@@ -1576,7 +1285,7 @@ static int seq_next_version(const char *repo, char ver[32]) {
     int got = 0;
     ver[0] = 0;
     if (!np_run(bv, repo, 0, 5, &r, why, sizeof why) && !r.rc && r.out &&
-        branch_version(r.out, (long)r.outn, branch_ver)) {
+        vg_branch_version(r.out, (long)r.outn, branch_ver)) {
         np_free(&r);
         return 0;
     }
@@ -1616,8 +1325,8 @@ static int seq_next_version(const char *repo, char ver[32]) {
 static int parse2_preflight(const char *repo, const char *rev, const char *tmp, char ev[640]) {
     char tag[64] = "", base[41], tip[41], why[200], archive[4400], gen[4400], json[4400];
     const char *fix = "fix: 修复指名事实并提交后重跑 sh ./unisacc.com tools/chain-ready.cx -- --only 18 --rev HEAD";
-    if (!parse2_release_tag(repo, tag) || !parse2_commit(repo, tag, base) ||
-        !parse2_commit(repo, rev ? rev : "HEAD", tip)) {
+    if (!vg_public_tag(repo, tag) || !vg_git_commit(repo, tag, base) ||
+        !vg_git_commit(repo, rev ? rev : "HEAD", tip)) {
         cx_fmt(ev, 640, "READY=no parse2-gen-identity base=%s %s", tag, fix);
         return 0;
     }
@@ -2324,156 +2033,6 @@ static void root_items(const char *repo, const char *root, const char *revarg, c
     }
 }
 
-static int is_pos_int_str(const char *s, long n, long *val) {
-    long i, v = 0;
-    if (n <= 0 || n > 9) return 0;
-    for (i = 0; i < n; i++) {
-        if (s[i] < '0' || s[i] > '9') return 0;
-        v = v * 10 + (s[i] - '0');
-    }
-    if (v <= 0) return 0;
-    *val = v;
-    return 1;
-}
-
-static int lane_a_file(const char *lbuf, long llen, const char *path, long plen) {
-    long at = 0;
-    if (!lbuf || llen <= 0 || plen <= 0) return 0;
-    if (tx_prefix(path, plen, "exec/", 5) || tx_prefix(path, plen, "kernel/", 7)) return 0;
-    while (at < llen) {
-        long e = tx_chr(lbuf + at, llen - at, '\n'), ln = e < 0 ? llen - at : e;
-        if (ln > 0 && lbuf[at + ln - 1] == '\r') ln--;
-        if (ln > plen + 2 && lbuf[at] != '#' &&
-            tx_same(lbuf + at, plen, path, plen) &&
-            lbuf[at + plen] == '\t' && lbuf[at + plen + 1] == 'A' &&
-            (ln == plen + 2 || lbuf[at + plen + 2] == '\t')) {
-            return 1;
-        }
-        at += (e < 0 ? llen - at : e + 1);
-    }
-    return 0;
-}
-
-static int check_version_scope(const char *repo, const char *revarg, const char *since, const char *tver, char *scope_ev, int cap) {
-    char ver[64], planp[4400], lanep[4400], aclass[128], why[160], tag[64], base[64], tip[64];
-    size_t pn = 0, ln = 0;
-    char *pb = 0, *lb = 0;
-    long at = 0, punits = -1, afcap = -1;
-    int seen_pu = 0, seen_ac = 0, seen_cap = 0, a_count = 0;
-    ver[0] = 0; aclass[0] = 0; scope_ev[0] = 0;
-    if (tver && tver[0]) {
-        const char *v = (tver[0] == 'v') ? tver + 1 : tver;
-        cx_fmt(ver, sizeof ver, "%s", v);
-    } else {
-        char *bv[] = {"git", "branch", "--show-current", 0};   /* not --abbrev-ref: ambiguous with a same-name tag */
-        np_result r = {0};
-        if (!np_run(bv, repo, 0, 5, &r, why, sizeof why) && !r.rc && r.out &&
-            !branch_version(r.out, (long)r.outn, ver)) ver[0] = 0;
-        np_free(&r);
-    }
-    if (!ver[0]) return 1;
-    cx_fmt(planp, sizeof planp, "%s/plans/v%s.md", repo, ver);
-    if (sy_exists(planp) != 1) {
-        if (tver && tver[0]) {
-            cx_fmt(scope_ev, (size_t)cap, "READY=no version-plan-missing version=%s path=%s", ver, planp);
-            return 0;
-        }
-        return 1;
-    }
-    pb = cx_read(planp, &pn);
-    if (!pb) {
-        cx_fmt(scope_ev, (size_t)cap, "READY=no version-plan-unreadable path=%s", planp);
-        return 0;
-    }
-    while (at < (long)pn) {
-        long e = tx_chr(pb + at, (long)pn - at, '\n'), l = e < 0 ? (long)pn - at : e;
-        const char *line = pb + at;
-        if (l > 0 && line[l - 1] == '\r') l--;
-        if (tx_prefix(line, l, "planned_units=", 14)) {
-            const char *v = line + 14; long vl = l - 14;
-            seen_pu++;
-            if (!is_pos_int_str(v, vl, &punits)) {
-                cx_fmt(scope_ev, (size_t)cap, "READY=no planned-units-not-number version=%s planned_units=%.*s", ver, (int)vl, v);
-                mm_free(pb); return 0;
-            }
-        } else if (tx_prefix(line, l, "a_class=", 8)) {
-            const char *v = line + 8; long vl = l - 8, i;
-            while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
-            while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
-            seen_ac++;
-            if (vl <= 0 || vl >= (long)sizeof aclass || seen_ac > 1) {
-                cx_fmt(scope_ev, (size_t)cap, "READY=no a-class-not-unique version=%s a_class=%.*s count=%d", ver, (int)vl, v, seen_ac);
-                mm_free(pb); return 0;
-            }
-            for (i = 0; i < vl; i++) {
-                if (v[i] == ',' || v[i] == ';' || v[i] == '/' || v[i] == '+') {
-                    cx_fmt(scope_ev, (size_t)cap, "READY=no a-class-not-unique version=%s a_class=%.*s", ver, (int)vl, v);
-                    mm_free(pb); return 0;
-                }
-            }
-            mm_copy(aclass, sizeof aclass, v, (size_t)vl); aclass[vl] = 0;
-        } else if (tx_prefix(line, l, "a_files_cap=", 12)) {
-            const char *v = line + 12; long vl = l - 12;
-            seen_cap++;
-            if (!is_pos_int_str(v, vl, &afcap)) {
-                cx_fmt(scope_ev, (size_t)cap, "READY=no a-files-cap-invalid version=%s a_files_cap=%.*s", ver, (int)vl, v);
-                mm_free(pb); return 0;
-            }
-        }
-        at += (e < 0 ? (long)pn - at : e + 1);
-    }
-    mm_free(pb);
-    if (!seen_pu || punits <= 0) {
-        cx_fmt(scope_ev, (size_t)cap, "READY=no planned-units-not-number version=%s planned_units=missing", ver);
-        return 0;
-    }
-    if (!seen_ac || !aclass[0]) {
-        cx_fmt(scope_ev, (size_t)cap, "READY=no a-class-not-unique version=%s a_class=missing", ver);
-        return 0;
-    }
-    if (!seen_cap || afcap <= 0) {
-        cx_fmt(scope_ev, (size_t)cap, "READY=no a-files-cap-invalid version=%s a_files_cap=missing", ver);
-        return 0;
-    }
-    cx_fmt(lanep, sizeof lanep, "%s/build/lane-inputs.tsv", repo);
-    lb = cx_read(lanep, &ln);
-    if (lb && ln > 0) {
-        base[0] = 0; tag[0] = 0;
-        {
-            int tag_ok = parse2_release_tag(repo, tag);
-            if (!tag_ok && tx_prefix(tag, (long)tx_len(tag, sizeof tag), "version-seq-tag-drift", 21)) {
-                mm_free(lb);
-                cx_fmt(scope_ev, (size_t)cap, "READY=no %s version=%s", tag, ver);
-                return 0;
-            }
-            if (since && since[0]) cx_fmt(base, sizeof base, "%s", since);
-            else if (tag_ok && parse2_commit(repo, tag, base)) { /* use last public tag */ }
-            else cx_fmt(base, sizeof base, "HEAD~1");
-        }
-        cx_fmt(tip, sizeof tip, "%s", revarg && revarg[0] ? revarg : "HEAD");
-        {
-            char *dv[] = {"git", "diff", "--name-only", "--relative", base, tip, "--", ".", 0};
-            np_result r = {0};
-            if (!np_run(dv, repo, 0, 10, &r, why, sizeof why) && !r.rc && r.out) {
-                long p = 0, rn = (long)r.outn;
-                while (p < rn) {
-                    long e = tx_chr(r.out + p, rn - p, '\n'), l = e < 0 ? rn - p : e;
-                    if (l > 0 && r.out[p + l - 1] == '\r') l--;
-                    if (l > 0 && lane_a_file(lb, (long)ln, r.out + p, l)) a_count++;
-                    p += (e < 0 ? rn - p : e + 1);
-                }
-            }
-            np_free(&r);
-        }
-        mm_free(lb);
-    }
-    if (a_count > afcap) {
-        cx_fmt(scope_ev, (size_t)cap, "READY=no a-files-over-cap version=%s a_files=%d cap=%ld a_class=%s", ver, a_count, afcap, aclass);
-        return 0;
-    }
-    cx_fmt(scope_ev, (size_t)cap, "scope version=%s planned_units=%ld a_class=%s a_files=%d/%ld", ver, punits, aclass, a_count, afcap);
-    return 1;
-}
 
 static const char *cr_sixtarget_compiler = 0;
 
@@ -2526,7 +2085,7 @@ static int judge_19_preflight_job(Job *jb, const char *repo, const char *revarg,
                fail_item[0] ? "; first: " : "", fail_item);
         return 0;
     }
-    if (!check_version_scope(repo, revarg, since, tver, scope_ev, sizeof scope_ev)) {
+    if (!vg_version_scope(repo, revarg, since, tver, scope_ev, sizeof scope_ev)) {
         cx_fmt(ev, (size_t)cap, "%s", scope_ev);
         return 0;
     }
@@ -3375,7 +2934,7 @@ static int cmd_launch_env(const char *repo, const char *rootarg, const char *tve
             }
         }
     }
-    if (!parse2_commit(repo_abs, want_rev, rev)) {
+    if (!vg_git_commit(repo_abs, want_rev, rev)) {
         printf("REFUSE\tLAUNCH_ENV\treason=rev-unresolved\trev=%.120s\n", want_rev);
         return 2;
     }
@@ -4325,7 +3884,7 @@ int main(int argc, char **argv) {
     if (WANT_G(CR_G_25_TOOLS_COMPILE_SHARDS)) {
         char ev[640]; long t0 = sy_now_ms();
         const char *eff_root = (rootarg && rootarg[0]) ? rootarg : repo;
-        int ok = cr_check_tools_compile_shards(repo, eff_root, 0, 0, 0, ev, sizeof ev);
+        int ok = vg_tools_compile_shards(repo, eff_root, 0, 0, 0, ev, sizeof ev);
         row_judged_g(CR_G_25_TOOLS_COMPILE_SHARDS, ok, ev, sy_now_ms() - t0);
     }
     {

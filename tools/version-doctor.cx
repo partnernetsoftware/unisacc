@@ -1,0 +1,528 @@
+/* Report version bookkeeping against one project tree without updating it. */
+#pragma cx use cxlib.commandlimits
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.versiongates
+#pragma cx use mem.heap
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use text.conv
+#pragma cx use text.text
+
+#define VMAX 4096
+#define PATH_CAP 4400
+#define EXEMPTIONS "build/check-batch-exemptions.tsv"
+#define LEGACY "build/version-doctor-legacy.tsv"
+#define SHARDS 1000
+#define EXEMPT_HEADER "check\treason\tlane\towner\texpires_utc\n"
+#define COMPILE "tests/tools-compile-sources.tsv"
+
+typedef struct { const char *s; long n; } part;
+typedef struct { part path; int link, registered, exempt; } tool_row;
+typedef struct { part id, coverage; } batch_row;
+static tool_row tools[VMAX];
+static batch_row batches[VMAX];
+static int nt, nb, gaps, unmeasured, legacy_count;
+static long end_ms, wall;
+static const char *root = ".", *authority, *version, *owner;
+static char authority_commit[41];
+
+static part field(part row, int i) {
+    long at, n;
+    if (tx_field(row.s, row.n, '\t', i, &at, &n)) return (part){"", 0};
+    return (part){row.s + at, n};
+}
+static int eq(part p, const char *s) { return tx_same(p.s, p.n, s, tx_len(s, PATH_CAP)); }
+static int same(part a, part b) { return tx_same(a.s, a.n, b.s, b.n); }
+static int cmp(part a, part b) {
+    long n = a.n < b.n ? a.n : b.n;
+    for (long i = 0; i < n; i++) if (a.s[i] != b.s[i])
+        return (unsigned char)a.s[i] - (unsigned char)b.s[i];
+    return a.n < b.n ? -1 : a.n > b.n;
+}
+static int take(part text, long *at, int sep, part *line) {
+    if (*at == text.n) return 0;
+    long len = tx_chr(text.s + *at, text.n - *at, sep);
+    if (len < 0) return -1;
+    *line = (part){text.s + *at, len};
+    *at += len + 1;
+    return 1;
+}
+static int word(int c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+static int id(part p) {
+    if (!p.n) return 0;
+    for (long i = 0; i < p.n; i++) if (!word(p.s[i]) && p.s[i] != '_' && p.s[i] != '-' && p.s[i] != '.') return 0;
+    return 1;
+}
+static int path_byte(int c) { return word(c) || c == '/' || c == '_' || c == '-' || c == '.'; }
+static int checksum_path(part p) {
+    return tx_prefix(p.s, p.n, "tools/", 6) && tx_suffix(p.s, p.n, ".cx", 3);
+}
+static int is_check(part p) {
+    long slash = p.n;
+    while (slash > 0 && p.s[slash - 1] != '/') slash--;
+    return tx_prefix(p.s + slash, p.n - slash, "check-", 6);
+}
+static void detail(const char *id, const char *state, part p, const char *extra) {
+    char line[1025];
+    long n = p.n < 1024 ? p.n : 1024;
+    for (long i = 0; i < n; i++) line[i] = (unsigned char)p.s[i] < 32 ? ' ' : p.s[i];
+    line[n] = 0;
+    sy_printf("DOCTOR_DETAIL\t%s\t%s\t%s%s%s\n", id, state, line,
+              extra && *extra ? "\t" : "", extra ? extra : "");
+}
+static void row(const char *id, int result, const char *ev, const char *fix) {
+    if (!result) gaps++;
+    if (result < 0) unmeasured++;
+    sy_printf("DOCTOR\t%s\t%s\t", id, result > 0 ? "OK" : result == 0 ? "RED" : "UNMEASURED");
+    for (; ev && *ev; ev++) sy_printf("%c", (unsigned char)*ev < 32 ? ' ' : *ev);
+    sy_printf("\tfix=%s\n", result > 0 ? "-" : fix);
+}
+static char *data(const char *leaf, size_t *size) {
+    char path[PATH_CAP];
+    if (cx_path_join(path, sizeof path, root, leaf)) return 0;
+    return cx_read(path, size);
+}
+static int run(const char *cwd, char **args, int max_s, np_result *r) {
+    long secs = (end_ms - sy_now_ms()) / 1000;
+    char why[128];
+    if (secs < 1) return -1;
+    if (secs > max_s) secs = max_s;
+    if (np_run(args, cwd, 0, (int)secs, r, why, sizeof why) || r->residue ||
+        r->timed_out || r->rc == 124 || r->rc == 142) return -1;
+    return r->rc;
+}
+/* A missing policy file differs from a failed lookup. Never read a policy
+ * file from the diagnosed index or working directory. */
+static int main_policy(const char *leaf, np_result *r) {
+    if (!authority_commit[0]) return -1;
+    char *ls[] = {"git", "--no-replace-objects", "ls-tree", authority_commit, "--", (char *)leaf, 0};
+    np_result entry = {0};
+    int rc = run(authority, ls, 5, &entry);
+    int regular = !rc && entry.out && tx_prefix(entry.out, entry.outn, "100644 blob ", 12);
+    int missing = !rc && !entry.outn;
+    np_free(&entry);
+    if (missing) return 0;
+    char spec[160];
+    if (!regular || cx_fmt(spec, sizeof spec, "%s:%s", authority_commit, leaf)) return -1;
+    char *show[] = {"git", "--no-replace-objects", "show", spec, 0};
+    return run(authority, show, 5, r) ? -1 : 1;
+}
+static int find_tool(part p) {
+    int lo = 0, hi = nt;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2, c = cmp(tools[mid].path, p);
+        if (!c) return mid;
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return -1;
+}
+static void mark_tools(part field_value) {
+    long at = 0;
+    while (at < field_value.n) {
+        while (at < field_value.n && !path_byte(field_value.s[at])) at++;
+        long start = at;
+        while (at < field_value.n && path_byte(field_value.s[at])) at++;
+        if (start == at) break;
+        part path = {field_value.s + start, at - start};
+        if (!checksum_path(path)) continue;
+        int i = find_tool(path);
+        if (i >= 0) tools[i].registered = 1;
+    }
+}
+static int index_tools(part index) {
+    part line;
+    int rc;
+    for (long at = 0; (rc = take(index, &at, 0, &line)) > 0;) {
+        part path = field(line, 1), meta = field(line, 0);
+        if (!checksum_path(path)) continue;
+        if (meta.n < 8 || meta.s[meta.n - 1] != '0' || nt == VMAX ||
+            (nt && cmp(tools[nt - 1].path, path) >= 0)) return 0;
+        if (!tx_prefix(meta.s, meta.n, "100644 ", 7) && !tx_prefix(meta.s, meta.n, "100755 ", 7) &&
+            !tx_prefix(meta.s, meta.n, "120000 ", 7)) return 0;
+        tools[nt++] = (tool_row){path, meta.s[1] == '2', 0, 0};
+    }
+    return !rc;
+}
+static int inventory(void) {
+    char *blob;
+    size_t n = 0;
+    blob = data(COMPILE, &n);
+    if (!blob) { row("D4", 0, "missing tools-compile-sources.tsv", "derive --write --only tools-compile-inventory"); return 0; }
+    part line, prev = {"", 0};
+    int i = 0, missing = 0, extra = 0, wrong = 0, rc;
+    for (long at = 0; (rc = take((part){blob, n}, &at, '\n', &line)) > 0;) {
+        if (!line.n) continue;
+        part p = field(line, 0), kind = field(line, 1);
+        if (!checksum_path(p) || (prev.n && cmp(prev, p) >= 0) || (!eq(kind, "regular") && !eq(kind, "symlink"))) {
+            rc = -1;
+            break;
+        }
+        prev = p;
+        while (i < nt && cmp(tools[i].path, p) < 0) {
+            detail("D4", "MISSING", tools[i++].path, 0);
+            missing++;
+        }
+        if (i == nt || !same(tools[i].path, p)) { detail("D4", "EXTRA", p, 0); extra++; }
+        else {
+            if (tools[i].link != eq(kind, "symlink")) { detail("D4", "KIND", p, 0); wrong++; }
+            i++;
+        }
+    }
+    if (!rc) while (i < nt) { detail("D4", "MISSING", tools[i++].path, 0); missing++; }
+    char ev[180];
+    cx_fmt(ev, sizeof ev, "tracked=%d missing=%d extra=%d wrong_kind=%d malformed=%d", nt, missing, extra, wrong, rc != 0);
+    row("D4", !rc && !missing && !extra && !wrong, ev, "derive --write --only tools-compile-inventory");
+    mm_free(blob);
+    return 1;
+}
+static int load_batches(part table) {
+    int rc;
+    part line;
+    for (long at = 0; (rc = take(table, &at, '\n', &line)) > 0;) {
+        part key = field(line, 0);
+        if (!line.n || line.s[0] == '#' || eq(key, "id") || eq(key, "batch_id")) continue;
+        if (!id(key) || nb == VMAX) return 0;
+        mark_tools(field(line, 3));
+        mark_tools(field(line, 8));
+        batches[nb++] = (batch_row){key, field(line, 10)};
+    }
+    return !rc && nb > 0;
+}
+static int batch_exists(part key) {
+    for (int i = 0; i < nb; i++) if (same(key, batches[i].id)) return 1;
+    return 0;
+}
+static int active_coverage(part key) {
+    if (!key.n) return 0;
+    for (int i = 0; i < nb; i++) {
+        part c = batches[i].coverage;
+        long at = tx_find(c.s, c.n, key.s, key.n);
+        if (at >= 0 && (!at || c.s[at - 1] == ';' || c.s[at - 1] == ',') &&
+            (at + key.n == c.n || c.s[at + key.n] == ';' || c.s[at + key.n] == ',')) return 1;
+    }
+    return 0;
+}
+static int refs_from_coverage(void) {
+    size_t n = 0;
+    char *cover = data("tests/coverage.tsv", &n);
+    if (!cover) return 0;
+    int rc;
+    part line;
+    for (long at = 0; (rc = take((part){cover, n}, &at, '\n', &line)) > 0;)
+        if (active_coverage(field(line, 0))) mark_tools(field(line, 4));
+    mm_free(cover);
+    return !rc;
+}
+static int exemptions(int *expired) {
+    np_result policy = {0};
+    int status = main_policy(EXEMPTIONS, &policy);
+    if (status <= 0) { np_free(&policy); return status == 0 ? 1 : -1; }
+    char *table = policy.out;
+    size_t n = policy.outn;
+    long at = sizeof(EXEMPT_HEADER) - 1;
+    int rc = 0, ok = table && tx_prefix(table, n, EXEMPT_HEADER, at), invalid = 0;
+    part line;
+    while (ok && (rc = take((part){table, n}, &at, '\n', &line)) > 0) {
+        part p = field(line, 0), reason = field(line, 1), lane = field(line, 2), who = field(line, 3), until = field(line, 4);
+        int i = find_tool(p);
+        int64_t expiry;
+        if (tx_fields(line.s, line.n, '\t') != 5 || !checksum_path(p) || !is_check(p) || !reason.n || !lane.n ||
+            !id(who) || tx_to_i64(until.s, until.n, 10, &expiry) || expiry <= 0) { invalid = 1; continue; }
+        if (i < 0 || tools[i].registered || tools[i].exempt) { detail("D6", "STALE_EXEMPTION", p, 0); invalid = 1; continue; }
+        tools[i].exempt = expiry <= wall ? -1 : 1;
+        if (expiry <= wall) (*expired)++;
+        char more[700];
+        if (cx_fmt(more, sizeof more, "reason=%.*s lane=%.*s owner=%.*s expires=%lld",
+                   (int)reason.n, reason.s, (int)lane.n, lane.s, (int)who.n, who.s, (long long)expiry)) { ok = 0; break; }
+        detail("D6", expiry <= wall ? "EXPIRED" : "EXEMPT", p, more);
+    }
+    np_free(&policy);
+    return ok && !rc && !invalid;
+}
+static void check_registration(int available) {
+    if (!available || !refs_from_coverage()) {
+        row("D6", -1, "batch or coverage inventory unavailable", "register --need");
+        return;
+    }
+    int expired = 0, unknown = 0, exempt = 0, ok = exemptions(&expired);
+    for (int i = 0; i < nt; i++) if (is_check(tools[i].path) && !tools[i].registered) {
+        if (tools[i].exempt > 0) exempt++;
+        if (!tools[i].exempt) { detail("D6", "UNREGISTERED", tools[i].path, 0); unknown++; }
+    }
+    char ev[180];
+    cx_fmt(ev, sizeof ev, "unregistered=%d exempt=%d expired=%d malformed_exemptions=%d", unknown, exempt, expired, !ok);
+    row("D6", ok < 0 ? -1 : ok && !unknown && !expired, ev, "review committed build/check-batch-exemptions.tsv on main");
+}
+static int shard_number(part p) {
+    if (p.n != 17 || !tx_prefix(p.s, p.n, "tools-compile-", 14)) return -1;
+    for (int i = 14; i < 17; i++) if (p.s[i] < '0' || p.s[i] > '9') return -1;
+    return (p.s[14] - '0') * 100 + (p.s[15] - '0') * 10 + p.s[16] - '0';
+}
+static int legacy_base(char *oid, int cap) {
+    np_result policy = {0};
+    const char header[] = "scope\tbase_commit\n";
+    int status = main_policy(LEGACY, &policy);
+    if (status <= 0) { np_free(&policy); return status; }
+    char *text = policy.out;
+    size_t n = policy.outn;
+    int rc = 0, found = 0;
+    part line;
+    if (!text || !tx_prefix(text, n, header, sizeof header - 1)) rc = -1;
+    else for (long at = sizeof header - 1; (rc = take((part){text, n}, &at, '\n', &line)) > 0;) {
+        part name = field(line, 0), sha = field(line, 1);
+        if (!eq(name, "tools-compile")) { rc = -1; break; }
+        if (found || tx_fields(line.s, line.n, '\t') != 2 || sha.n != 40 || tx_copy(oid, cap, sha.s, sha.n)) { rc = -1; break; }
+        for (int i = 0; i < 40; i++) if (!((oid[i] >= '0' && oid[i] <= '9') || (oid[i] >= 'a' && oid[i] <= 'f'))) { rc = -1; break; }
+        if (rc < 0) break;
+        found = 1;
+    }
+    np_free(&policy);
+    return rc < 0 ? -1 : found;
+}
+/* Only a registered shard with no manifest at the pinned cutoff is legacy.
+ * Once added, the existing manifest-only commit gate forbids its removal. */
+static int legacy_shards(unsigned char *slots) {
+    char oid[41], spec[90];
+    int status = legacy_base(oid, sizeof oid);
+    if (status <= 0) return !status;
+    if (cx_fmt(spec, sizeof spec, "%s:tests/batches.tsv", oid)) return 0;
+    char *show[] = {"git", "--no-replace-objects", "show", spec, 0};
+    char *tree[] = {"git", "--no-replace-objects", "ls-tree", "-r", "--name-only", "-z", oid, "--", "tests/manifests", 0};
+    np_result r = {0};
+    int rc = run(authority, show, 5, &r);
+    part line;
+    if (!rc) for (long at = 0; (rc = take((part){r.out, r.outn}, &at, '\n', &line)) > 0;) {
+        int i = shard_number(field(line, 0));
+        if (i >= 0) slots[i] = 1;
+    }
+    np_free(&r);
+    if (rc) return 0;
+    rc = run(authority, tree, 5, &r);
+    if (!rc) for (long at = 0; (rc = take((part){r.out, r.outn}, &at, 0, &line)) > 0;) {
+        if (line.n == 37 && tx_prefix(line.s, line.n, "tests/manifests/", 16) && tx_suffix(line.s, line.n, ".tsv", 4)) {
+            int i = shard_number((part){line.s + 16, 17});
+            if (i >= 0) slots[i] = 0;
+        }
+    }
+    np_free(&r);
+    return !rc;
+}
+static void shards(int available) {
+    if (!available || !nt) {
+        row("D5", -1, "tracked inventory or batches unavailable", "derive --write --only tools-compile-inventory");
+        return;
+    }
+    char count[16], ev[700], path[PATH_CAP];
+    int expected = (nt + 7) / 8, missing = 0, old = 0;
+    unsigned char legacy[SHARDS] = {0};
+    if (!legacy_shards(legacy)) {
+        row("D5", -1, "legacy baseline unavailable or malformed", "review build/version-doctor-legacy.tsv");
+        return;
+    }
+    if (cx_fmt(count, sizeof count, "%d", expected)) {
+        row("D5", -1, "shard count did not fit", "derive --write --only tools-compile-inventory");
+        return;
+    }
+    int ok = vg_tools_compile_shards(root, root, count, tx_len(count, sizeof count), 0, ev, sizeof ev);
+    for (int i = 0; i < expected; i++) {
+        char key[32];
+        sy_stat_t st;
+        if (cx_fmt(key, sizeof key, "tools-compile-%03d", i) || cx_fmt(path, sizeof path, "%s/tests/manifests/%s.tsv", root, key)) {
+            ok = 0;
+            break;
+        }
+        part id = {key, tx_len(key, sizeof key)};
+        int exists = batch_exists(id), err = sy_lstat(path, &st);
+        if (err == -ENOENT && exists && legacy[i]) {
+            detail("D5", "LEGACY_MANIFEST", id, 0);
+            old++;
+        } else if (err || st.kind != 'f') {
+            detail("D5", "MISSING_MANIFEST", id, 0);
+            missing++;
+        }
+        if (!exists) {
+            detail("D5", "MISSING_BATCH", id, 0);
+            missing++;
+        }
+    }
+    if (old) {
+        legacy_count += old;
+        sy_printf("DOCTOR\tD5\tLEGACY\tn=%d\tfix=backfill manifests without changing batch coverage\n", old);
+    }
+    if (!old || !ok || missing) row("D5", ok && !missing, ev, "derive --write --only tools-compile-inventory; register --need");
+}
+static void seq(void) {
+    size_t n = 0;
+    char *table = data("build/version-seq.tsv", &n);
+    int hits = 0;
+    part line;
+    for (long at = 0; table && take((part){table, n}, &at, '\n', &line) > 0;) {
+        if (eq(field(line, 1), version + 1)) hits++;
+    }
+    mm_free(table);
+    char *args[] = {"sh", "./unisacc.com", "tools/verseq-gen.cx", "--", "--check", 0}; /* lint:allow R1 execute the inspected tree's gate */
+    char ev[440], rule[260];
+    np_result r = {0};
+    int rc = run(root, args, 8, &r);
+    int ok = vg_verseq_judge(r.out ? r.out : "", r.outn, rc, rule, sizeof rule);
+    cx_fmt(ev, sizeof ev, "version=%s rows=%d %s", version, hits, rule);
+    row("D2", hits != 1 ? 0 : rc < 0 ? -1 : ok, ev, "review build/version-seq.tsv and run verseq-gen --check");
+    np_free(&r);
+}
+static void roster(void) {
+    np_result r = {0};
+    int status = main_policy("build/version-integrators.tsv", &r);
+    int seen = 0, good = 0;
+    int64_t expiry = 0;
+    part line;
+    const char header[] = "version\towners\texpires_utc\tgranted_by\n";
+    int valid = status > 0 && r.out && r.outn <= 65536 && tx_chr(r.out, r.outn, 0) < 0 &&
+        tx_prefix(r.out, r.outn, header, sizeof header - 1);
+    if (valid) for (long at = sizeof header - 1; at < r.outn;) {
+        if (take((part){r.out, r.outn}, &at, '\n', &line) <= 0) { valid = 0; break; }
+        if (!line.n || line.s[0] == '#') continue;
+        part key = field(line, 0), e = field(line, 2), owners = field(line, 1);
+        char name[64], bare[32];
+        int64_t limit;
+        if (!key.n || key.n >= sizeof name || cx_fmt(name, sizeof name, "%.*s", (int)key.n, key.s) ||
+            !vg_branch_version(name, key.n, bare) || tx_fields(line.s, line.n, '\t') != 4 ||
+            !eq(field(line, 3), "cc") || !owners.n || owners.s[owners.n - 1] == ',' ||
+            !e.n || e.n > 12 || tx_to_i64(e.s, e.n, 10, &limit) || limit <= 0) {
+            valid = 0;
+            break;
+        }
+        int applies = eq(key, version);
+        if (applies) { seen++; expiry = limit; }
+        for (long p = 0; p < owners.n;) {
+            long len = tx_chr(owners.s + p, owners.n - p, ',');
+            if (len < 0) len = owners.n - p;
+            part name = {owners.s + p, len};
+            if (!id(name)) { valid = 0; break; }
+            if (applies && eq(name, owner)) good = 1;
+            p += len + 1;
+        }
+    }
+    const char *reason = status < 0 ? "authority-unavailable" : !status ? "roster-missing" :
+        !valid || seen > 1 ? "table-invalid" : !seen ? "row-missing" :
+        expiry <= wall ? "expired" : !good && !tx_eqz(owner, "cc") ? "owner-not-listed" : "exact-parent-required";
+    char ref[100], remote[41], parent[41], head[41], ev[390];
+    int push_known = !cx_fmt(ref, sizeof ref, "refs/remotes/origin/%s", version) && vg_git_commit(root, ref, remote) &&
+        vg_git_commit(root, "HEAD", head);
+    const char *push = "unmeasured-no-local-remote-tip";
+    if (push_known) {
+        if (tx_eqz(head, remote)) push = "nothing-to-push";
+        else if (vg_git_commit(root, "HEAD^1", parent) && tx_eqz(parent, remote)) push = "exact-parent-locally-eligible";
+        else push = "exact-parent-refusal";
+    }
+    cx_fmt(ev, sizeof ev, "source=refs/heads/main owner=%s version=%s expiry=%lld %s push=%s",
+           owner, version, (long long)expiry, reason, push);
+    int roster_ok = valid && seen == 1 && expiry > wall && (good || tx_eqz(owner, "cc"));
+    row("D3", status < 0 || (roster_ok && !push_known) ? -1 : roster_ok, ev,
+        roster_ok && !push_known ? "inspect local origin version ref; rerun after fetch" : "review build/version-integrators.tsv on main");
+    np_free(&r);
+}
+static int push_blob(const char *cwd, const char *expr, char oid[41]) {
+    char *args[] = {"git", "--no-replace-objects", "rev-parse", "--verify", (char *)expr, 0};
+    np_result r = {0};
+    int rc = run(cwd, args, 4, &r);
+    int ok = !rc && r.outn == 41 && r.out[40] == '\n' && !tx_copy(oid, 41, r.out, 40);
+    np_free(&r);
+    return ok;
+}
+static void push_infrastructure(void) {
+    char main[41] = "-", target[41] = "-", ev[220];
+    char spec[96];
+    int a = authority_commit[0] && !cx_fmt(spec, sizeof spec, "%s:tools/push-replay.cx", authority_commit) &&
+        push_blob(authority, spec, main);
+    int b = push_blob(root, "HEAD:tools/push-replay.cx", target);
+    cx_fmt(ev, sizeof ev, "path=tools/push-replay.cx main_blob=%s version_blob=%s", main, target);
+    /* A blob difference is advisory: a version can carry a newer variant. */
+    detail("D3.push-replay", !a || !b ? "UNMEASURED" : tx_eqz(main, target) ? "MATCH" : "INFRA_DIFF",
+           (part){ev, tx_len(ev, sizeof ev)}, 0);
+}
+static void read_gate(const char *name, const char *derive, int seconds, const char *fix) {
+    char *cmd[] = {"sh", "./unisacc.com", derive ? "tools/derive.cx" : "tools/tables-gen.cx", "--", "--check",
+                  derive ? "--only" : 0, (char *)derive, 0}; /* lint:allow R1 execute the inspected tree's read-only gate */
+    np_result r = {0};
+    long begin = sy_now_ms();
+    int rc = run(root, cmd, seconds, &r);
+    char ev[220];
+    cx_fmt(ev, sizeof ev, "%s rc=%d ms=%ld", derive ? derive : "tables-gen", rc, sy_now_ms() - begin);
+    row(name, rc < 0 ? -1 : rc == 0, ev, fix);
+    if (rc > 0) {
+        part diagnostics = r.outn ? (part){r.out, r.outn} : (part){r.err, r.errn};
+        part line;
+        for (long at = 0; take(diagnostics, &at, '\n', &line) > 0;) {
+            if (tx_contains(line.s, line.n, "DRIFT", 5) || tx_contains(line.s, line.n, "REFUSE", 6) ||
+                tx_prefix(line.s, line.n, "MISSING", 7) || tx_prefix(line.s, line.n, "STALE", 5)) detail(name, "GATE", line, 0);
+        }
+    }
+    np_free(&r);
+}
+int main(int argc, char **argv) {
+    const char *since = 0;
+    char inferred[64], bare[32], before[41], after[41], real[PATH_CAP];
+    for (int i = 1; i < argc; i++) {
+        if (i + 1 >= argc) goto usage;
+        if (tx_eqz(argv[i], "--repo")) root = argv[++i];
+        else if (tx_eqz(argv[i], "--authority")) authority = argv[++i];
+        else if (tx_eqz(argv[i], "--version")) version = argv[++i];
+        else if (tx_eqz(argv[i], "--owner")) owner = argv[++i];
+        else if (tx_eqz(argv[i], "--since")) since = argv[++i];
+        else goto usage;
+    }
+    if (!owner) owner = sy_env_or("DEVSVC_OWNER", "unowned");
+    if (!id((part){owner, tx_len(owner, 64)}) || tx_len(owner, 64) >= 64 || sy_realpath(root, real, sizeof real) < 0) goto usage;
+    root = real;
+    if (!authority) authority = root;
+    wall = sy_wall_s();
+    end_ms = sy_now_ms() + cl_cmd_window_ms() - 6000;
+    if (!version) {
+        np_result r = {0};
+        char *args[] = {"git", "branch", "--show-current", 0};
+        int rc = run(root, args, 5, &r);
+        int ok = !rc && r.out && vg_branch_version(r.out, r.outn, bare) && !cx_fmt(inferred, sizeof inferred, "v%s", bare);
+        np_free(&r);
+        if (!ok) goto usage;
+        version = inferred;
+    }
+    if (!vg_branch_version(version, tx_len(version, 64), bare) ||
+        (since && since[0] == '-') || !vg_git_commit(root, "HEAD", before)) goto usage;
+    (void)vg_git_commit(authority, "refs/heads/main", authority_commit);
+    sy_printf("DOCTOR_AUTHORITY\trefs/heads/main\tcommit=%s\n", authority_commit[0] ? authority_commit : "-");
+    sy_printf("DOCTOR_HEAD\t%s\tversion=%s\n", before, version);
+    char ev[700], fix[106];
+    cx_fmt(fix, sizeof fix, "review plans/%s.md and its planned_units, a_class and a_files_cap", version);
+    int scope = vg_version_scope(root, before, since, version, ev, sizeof ev);
+    row("D1", scope, ev, fix);
+    seq();
+    roster();
+    push_infrastructure();
+    np_result tracked = {0};
+    char *ls[] = {"git", "ls-files", "--stage", "-z", "--", "tools", 0};
+    int indexed = !run(root, ls, 5, &tracked) && tracked.out && index_tools((part){tracked.out, tracked.outn});
+    if (indexed) inventory();
+    else row("D4", -1, "Git index unavailable or unmerged", "resolve indexed tool paths and rerun");
+    size_t bn = 0;
+    char *batch_data = data("tests/batches.tsv", &bn);
+    int available = indexed && batch_data && load_batches((part){batch_data, bn});
+    shards(available);
+    check_registration(available);
+    mm_free(batch_data);
+    np_free(&tracked);
+    read_gate("D8", 0, 10, "tools/tables-gen.cx --write");
+    read_gate("D7.doc-links", "doc-links", 14, "derive --write --only doc-links");
+    read_gate("D7.layer-api", "layer-api", 40, "derive --write --only layer-api,iface-hash");
+    if (!vg_git_commit(root, "HEAD", after) || !tx_eqz(before, after))
+        row("identity", -1, "HEAD changed while checking", "rerun on a fixed verify tree");
+    sy_printf("GAPS=%d UNMEASURED=%d LEGACY=%d\n", gaps + (legacy_count != 0), unmeasured, legacy_count);
+    return gaps || legacy_count ? 1 : unmeasured ? 2 : 0;
+usage:
+    sy_eprintf("usage: version-doctor [--repo DIR] [--authority DIR] [--version vN.N.N] [--owner NAME] [--since REV]\n");
+    return 2;
+}
