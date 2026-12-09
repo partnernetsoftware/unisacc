@@ -33,19 +33,18 @@ enum { FA_MAX = 128 };
 static char fa_dir[1024];
 
 int fa_enabled(void) {
-    const char *e = getenv("DEVSVC_ADMISSION"), *d = getenv("DEVSVC_SLOTS_DIR"), *h = getenv("HOME");
-    char p[1024]; int r;
+    const char *e = getenv("DEVSVC_ADMISSION"), *d = getenv("DEVSVC_SLOTS_DIR");
+    int r;
     if (e && !strcmp(e, "off")) return 0;
     if (d && *d) { if (cx_fmt(fa_dir, sizeof fa_dir, "%s", d)) return 0; }
     else {
-        if (!h || !*h || cx_fmt(fa_dir, sizeof fa_dir, "%s/.cache/unisacc/devsvc/slots", h)) return 0;
-        if (!cx_fmt(p, sizeof p, "%s/.cache", h)) (void)sy_mkdir(p, 0755);
-        if (!cx_fmt(p, sizeof p, "%s/.cache/unisacc", h)) (void)sy_mkdir(p, 0755);
-        if (!cx_fmt(p, sizeof p, "%s/.cache/unisacc/devsvc", h)) (void)sy_mkdir(p, 0755);
+        if (cx_fmt(fa_dir, sizeof fa_dir, "/tmp/unisacc-devsvc-slots-%ld", (long)sy_uid())) return 0;
     }
     r = sy_mkdir(fa_dir, 0755);
     return r < 0 && r != -EEXIST ? 0 : 1;
 }
+
+const char *fa_slot_dir(void) { return fa_dir; }
 
 static long fa_envl(const char *k, long dflt) { const char *e = getenv(k); long v = e ? atol(e) : 0; return v > 0 ? v : dflt; }
 
@@ -106,25 +105,40 @@ static int fa_alive(long pid, long st) {
     return 1;
 }
 
-/* owner of a lease file: 1 parsed, 0 empty or unreadable */
-static int fa_owner(const char *path, long *pid, long *st) {
-    char *b = fa_slurp(path, 256), *sp;
-    *pid = 0; *st = 0;
+/* owner of a lease file: 1 parsed, 0 empty or unreadable; optional width & class */
+static int fa_owner_meta(const char *path, long *pid, long *st, int *width, char *cls, int clscap) {
+    char *b = fa_slurp(path, 256), *sp, *sp2, *sp3;
+    *pid = 0; *st = 0; if (width) *width = 1; if (cls && clscap > 0) { cls[0] = 'P'; cls[1] = '2'; cls[2] = 0; }
     if (!b) return 0;
     if (!*b) { free(b); return 0; }
     *pid = atol(b); sp = strchr(b, 32); *st = sp ? atol(sp + 1) : 0;
+    if (sp) {
+        sp2 = strchr(sp + 1, 32);
+        if (sp2) {
+            if (width) { int w = (int)atol(sp2 + 1); if (w > 0) *width = w; }
+            sp3 = strchr(sp2 + 1, 32);
+            if (sp3 && cls && clscap > 2) {
+                int k = 0; const char *c = sp3 + 1;
+                while (c[k] && c[k] != '\n' && c[k] != '\r' && c[k] != ' ' && k + 1 < clscap) { cls[k] = c[k]; k++; }
+                if (k > 0) cls[k] = 0;
+            }
+        }
+    }
     free(b); return 1;
 }
 
+static int fa_owner(const char *path, long *pid, long *st) { return fa_owner_meta(path, pid, st, 0, 0, 0); }
+
 /* 1 = slot K is ours now; a dead owner's lease is reclaimed first */
-static int fa_take(int k) {
-    char p[1100], q[1200], ln[64]; int tries;
+static int fa_take_meta(int k, int w, const char *cls) {
+    char p[1100], q[1200], ln[96]; int tries;
+    const char *c = (cls && *cls) ? cls : "P2";
     if (cx_fmt(p, sizeof p, "%s/slot.%d", fa_dir, k)) return 0;
     for (tries = 0; tries < 2; tries++) {
         long pid, st; int fd = sy_open(p, O_WRONLY | O_CREAT | O_EXCL, 0644);
         if (fd >= 0) {
             long me = (long)sy_pid();
-            int ok = !cx_fmt(ln, sizeof ln, "%ld %ld\n", me, fa_start_time(me)) && sy_write_all(fd, ln, (long)strlen(ln)) == 0;
+            int ok = !cx_fmt(ln, sizeof ln, "%ld %ld %d %s\n", me, fa_start_time(me), w > 0 ? w : 1, c) && sy_write_all(fd, ln, (long)strlen(ln)) == 0;
             sy_close(fd);
             if (!ok) { (void)sy_unlink(p); return 0; }
             return 1;
@@ -146,16 +160,37 @@ void fa_release(int *slots, int n) {
     for (i = 0; i < n; i++) if (!cx_fmt(p, sizeof p, "%s/slot.%d", fa_dir, slots[i])) (void)sy_unlink(p);
 }
 
-int fa_acquire(int w, int *slots, int max) {
-    int cap = fa_cap(), k, n = 0;
-    if (!fa_enabled()) return 0;   /* (re)reads the slot directory from the environment */
+int fa_acquire_class(int w, const char *cls, int *slots, int max) {
+    int cap = fa_cap(), bud = (int)fa_envl("DEVSVC_CORE_BUDGET", 12), k, n = 0;
+    const char *c = (cls && *cls) ? cls : "P2";
+    if (!fa_enabled()) return 0;
+    if (bud > 0 && bud < cap) cap = bud;
     if (w > cap) w = cap;
     if (w > max) w = max;
     if (w < 1) return 0;
-    for (k = 0; k < cap && n < w; k++) if (fa_take(k)) slots[n++] = k;
+    /* class admission check (P0 release, P1 landing floor 4, P2 normal, P3 census idle cap 6, P4 rehearsal idle cap 4, PQ quiet) */
+    {
+        int live_all = 0, live_fg = 0, live_p3 = 0, live_p4 = 0;
+        for (k = 0; k < cap; k++) {
+            char p[1100], lcls[16]; long pid, st; int lw = 1;
+            if (cx_fmt(p, sizeof p, "%s/slot.%d", fa_dir, k)) break;
+            if (fa_owner_meta(p, &pid, &st, &lw, lcls, sizeof lcls) && fa_alive(pid, st)) {
+                live_all++;
+                if (!strcmp(lcls, "P3")) live_p3++;
+                else if (!strcmp(lcls, "P4")) live_p4++;
+                else live_fg++;
+            }
+        }
+        if (!strcmp(c, "PQ") && live_all > 0) return 0;
+        if (!strcmp(c, "P3") && (live_fg > 0 || live_p3 + w > 6)) return 0;
+        if (!strcmp(c, "P4") && (live_fg > 0 || live_p4 + w > 4)) return 0;
+    }
+    for (k = 0; k < cap && n < w; k++) if (fa_take_meta(k, w, c)) slots[n++] = k;
     if (n < w) { fa_release(slots, n); return 0; }
     return n;
 }
+
+int fa_acquire(int w, int *slots, int max) { return fa_acquire_class(w, "P2", slots, max); }
 
 int fa_budget(void) {
     int cap = fa_cap(), used = 0, k;
