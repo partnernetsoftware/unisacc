@@ -267,6 +267,24 @@ jobs:
         if: inputs.slice_chain_rev == '' && inputs.slice_chain_proof == ''
         shell: bash
         run: echo 'SLICE_NATIVE_VERIFY NOT_RUN reason=no-chain-proof'
+      - name: Cross-compile the native primitive contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          for t in lnx/x86_64 lnx/arm64 osx/x86_64 osx/arm64 win/x86_64 win/arm64; do
+            id="${t%/*}-${t#*/}"
+            tool="cell-tools/primitive-conform-$id"
+            if [ "${t%/*}" = win ]; then
+              tape="$RUNNER_TEMP/primitive-conform-$id.tape"
+              tool="$tool.exe"
+              timeout 60 sh ./unisacc.com -b "$t" -S -o "$tape" tests/primitive-conform.cx
+              timeout 60 sh ./unisacc.com -b "$t" -o "$tool" "$tape"
+            else
+              timeout 60 sh ./unisacc.com -b "$t" -o "$tool" tests/primitive-conform.cx
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$APE_SHA" "$COMMIT" "$tool" \
+              "$(sha256sum < "$tool" | cut -d' ' -f1)" >> cell-tools/manifest.tsv
+          done
       - name: Build the ARM64 core differential from the candidate checkout
         id: cell-material
         shell: bash
@@ -297,6 +315,7 @@ jobs:
             cell-tools/check-stream-pipe-osx-*
             cell-tools/surf-probe-*
             cell-tools/slice-native-verify-*
+            cell-tools/primitive-conform-*
             cell-tools/std-materialize-osx-x86_64
             cell-tools/std-materialize-osx-arm64
             cell-tools/std-materialize-win-x86_64.exe
@@ -1032,6 +1051,39 @@ jobs:
           foreach ($mm in $m) { $pp = $mm.Groups[1].Value; Say ("CXIF_EXISTS {0} {1}" -f $pp, (Test-Path -LiteralPath $pp)) }
           if ($m.Count -eq 0) { Say 'CXIF_EXISTS (no include path found in smoke output) False' }
           Get-Content $log | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+      - name: Exercise the native primitive contracts
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          id="${TARGET%/*}-${TARGET#*/}"
+          tool="cell-tools/primitive-conform-$id"
+          if [ "${TARGET%/*}" = win ]; then tool="$tool.exe"; fi
+          hash=$(awk -F '\t' -v a="$APE_SHA" -v c="$COMMIT" -v p="$tool" \
+            '$1==a && $2==c && $3==p { n++; h=$4 } END { if(n != 1) exit 1; print h }' cell-tools/manifest.tsv)
+          [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
+          if command -v sha256sum >/dev/null; then
+            actual=$(sha256sum < "$tool" | cut -d' ' -f1)
+          else
+            actual=$(shasum -a 256 < "$tool" | cut -d' ' -f1)
+          fi
+          test "$actual" = "$hash"
+          fixture=$(mktemp -d "$RUNNER_TEMP/primitive.XXXXXXXX")
+          if [ "${TARGET%/*}" = win ]; then
+            printf 'A' > "$fixture/anchor"
+            mkdir "$fixture/anchor-dir"
+            PRIMITIVE_FIXTURE=$(cygpath -aw "$fixture") pwsh -NoProfile -NonInteractive -Command '
+              $ErrorActionPreference = "Stop"
+              $r = $env:PRIMITIVE_FIXTURE
+              New-Item -ItemType SymbolicLink -Path (Join-Path $r "link") -Target (Join-Path $r "anchor") | Out-Null
+              New-Item -ItemType Junction -Path (Join-Path $r "junction") -Target (Join-Path $r "anchor-dir") | Out-Null
+            '
+            fixture=$(cygpath -am "$fixture")
+          else
+            chmod +x "$tool"
+          fi
+          mkdir -p evidence
+          "./$tool" tests/primitive-expect.tsv "$fixture" | tee "evidence/primitive-$id.tsv"
       - name: Run L0 SURF probe (Windows)
         if: matrix.os == 'win'
         shell: pwsh

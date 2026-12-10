@@ -1,0 +1,184 @@
+#pragma cx use sys.fs
+#pragma cx use sys.hostid
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use mem.heap
+#pragma cx use text.iter
+#pragma cx use text.text
+#pragma cx use tsvx.read
+
+/* Run the native image with EXPECT FIXTURE. Windows supplies a file symlink
+ * 'link' and directory junction 'junction' in the private fixture root. */
+static const char *const names[] = {
+    "file-identity", "distinct-identity", "open-nofollow", "link-kind", "rename-replace",
+    "open-exclusive", "unlink-open", "timeout-reap", "group-kill"
+};
+static char expectation[9];
+static const char *target;
+static int bad;
+
+static int load_expect(const char *path) {
+    static const char header[] = "target\tfile-identity\tdistinct-identity\topen-nofollow\tlink-kind\trename-replace\topen-exclusive\tunlink-open\ttimeout-reap\tgroup-kill";
+    unsigned char *bytes;
+    int64_t size;
+    tx_iter_t it;
+    int cols, rc = -1, found = 0;
+    if (sy_read_file(path, &bytes, &size, 4096)) return -1;
+    tx_iter_init(&it, (const char *)bytes, size);
+    if (tv_row_next(&it, &cols) != 1 || !tx_same(it.s + it.off, it.len, header, sizeof header - 1)) found = -1;
+    while (found >= 0 && (rc = tv_row_next(&it, &cols)) == 1) {
+        long at, n;
+        if (cols != 10 || tv_field(&it, 0, &at, &n)) { found = -1; break; }
+        int match = tx_same(it.s + at, n, target, strlen(target));
+        if (match && found++) { found = -1; break; }
+        for (int i = 0; i < 9; i++) {
+            if (tv_field(&it, i + 1, &at, &n) || n != 1) { found = -1; break; }
+            char x = it.s[at];
+            if (i == 6 ? x != 'R' : x != 'P' && x != 'U') { found = -1; break; }
+            if (match) expectation[i] = x;
+        }
+    }
+    mm_free(bytes);
+    return found == 1 && rc == 0 ? 0 : -1;
+}
+
+static void verdict(int i, int rc) {
+    char observed = rc == 0 ? 'P' : rc == -ENOSYS || rc == -ENOTSUP ? 'U' : 'F';
+    int ok = observed == expectation[i];
+    printf("PRIMITIVE\ttarget=%s\tcontract=%s\tstatus=%s\trc=%d\n", target, names[i],
+           !ok ? "FAIL" : observed == 'U' ? "UNSUPPORTED" : "PASS", rc);
+    if (!ok) bad++;
+}
+
+static int same_identity(const sy_stat_t *a, const sy_stat_t *b) {
+    return a->dev == b->dev && a->ino == b->ino;
+}
+
+static int put(const char *path, char value) {
+    int fd = sy_open_new(path, 0600);
+    if (fd < 0) return fd;
+    int rc = sy_write_all(fd, &value, 1);
+    int closed = sy_close(fd);
+    return rc ? rc : closed;
+}
+
+static int is_byte(const char *path, char value) {
+    char buf[2];
+    int fd = sy_open_read(path);
+    if (fd < 0) return 0;
+    long n = sy_read_once(fd, buf, sizeof buf);
+    sy_close(fd);
+    return n == 1 && buf[0] == value;
+}
+
+static int open_refuses(const char *path) {
+    int fd = sy_openat_read_nofollow(sy_at_fdcwd(), path);
+    if (fd >= 0) { sy_close(fd); return 1; }
+    if (fd == -ELOOP) return 0;
+    return fd == -ENOSYS || fd == -ENOTSUP ? fd : 1;
+}
+
+static int link_kind(const char *path, int dest_kind) {
+    sy_stat_t link, dest;
+    return sy_lstat(path, &link) == 0 && link.kind == 'l' && sy_stat(path, &dest) == 0 &&
+           dest.kind == dest_kind && !same_identity(&link, &dest);
+}
+
+static int launch(char *self, char *mode, long deadline, sy_child_t *child) {
+    char *av[] = { self, mode, 0 };
+    sy_spawn_t opts;
+    sy_spawn_init(&opts);
+    opts.argv = av;
+    opts.flags = SY_SPAWN_NO_PATH;
+    opts.deadline_ms = deadline;
+    return sy_proc_spawn(&opts, child);
+}
+
+static int timeout_reap(char *self) {
+    sy_child_t child;
+    sy_exit_t status;
+    long start = sy_now_ms();
+    int rc = launch(self, "--sleep-child", 150, &child);
+    if (rc) return rc;
+    rc = sy_proc_wait(&child, &status);
+    int ok = !rc && status.timed_out && sy_now_ms() - start <= 2000 && sy_proc_try_wait(&child, &status) == 1;
+    sy_proc_close(&child);
+    return ok ? 0 : 1;
+}
+
+static int group_kill(char *self) {
+    sy_child_t child;
+    sy_exit_t status;
+    int rc = launch(self, "--group-child", 2000, &child);
+    if (rc) return rc;
+    long until = sy_now_ms() + 1000;
+    while (!is_byte("grandchild-ready", 'R') && sy_now_ms() < until) sy_sleep_ms(5);
+    int ready = is_byte("grandchild-ready", 'R');
+    int killed = sy_proc_kill(&child, SIGKILL);
+    rc = sy_proc_wait(&child, &status);
+    sy_proc_close(&child);
+    /* The grandchild writes a witness only if it survived the group kill.
+       It has its own finite lifetime even when the primitive is broken. */
+    sy_sleep_ms(1700);
+    sy_stat_t st;
+    return ready && !killed && !rc && sy_lstat("grandchild-survived", &st) == -ENOENT ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && tx_eqz(argv[1], "--sleep-child")) { sy_sleep_ms(2000); return 0; }
+    if (argc == 2 && tx_eqz(argv[1], "--grandchild")) {
+        if (put("grandchild-ready", 'R')) return 2;
+        sy_sleep_ms(1500);
+        return put("grandchild-survived", 'S') != 0;
+    }
+    if (argc == 2 && tx_eqz(argv[1], "--group-child")) {
+        sy_child_t child;
+        sy_exit_t status;
+        if (launch(argv[0], "--grandchild", 0, &child)) return 2;
+        int rc = sy_proc_wait(&child, &status);
+        sy_proc_close(&child);
+        return rc || sy_exit_code(&status);
+    }
+    char self[4096];
+    target = tn_self();
+    if (argc != 3 || !target || load_expect(argv[1]) || sy_realpath(argv[0], self, sizeof self) < 0 || sy_chdir(argv[2]) ||
+        put("first", 'A') || put("second", 'B')) {
+        puts("PRIMITIVE_CONFORM\tREFUSE\treason=fixture-or-expectations");
+        return 2;
+    }
+    int win = tx_prefix(target, strlen(target), "win/", 4);
+    sy_stat_t a, b, fd_stat;
+    int ra = sy_lstat("first", &a), rb = sy_lstat("second", &b);
+    int fd = sy_openat_read_nofollow(sy_at_fdcwd(), "first");
+    int rf = fd < 0 ? fd : sy_fstat(fd, &fd_stat);
+    if (fd >= 0) sy_close(fd);
+    verdict(0, !ra && !rf && a.kind == 'f' && fd_stat.kind == 'f' && same_identity(&a, &fd_stat) ? 0 : 1);
+    verdict(1, !ra && !rb && !same_identity(&a, &b) ? 0 : 1);
+    int made = win ? 0 : sy_symlink("first", "link");
+    int nolink = made ? made : open_refuses("link");
+    int nojunction = win ? open_refuses("junction") : 0;
+    verdict(2, nolink ? nolink : nojunction);
+    verdict(3, made ? made : link_kind("link", 'f') && (!win || link_kind("junction", 'd')) ? 0 : 1);
+    int dup = sy_open_new("first", 0600);
+    if (dup >= 0) sy_close(dup);
+    verdict(5, dup == -EEXIST && is_byte("first", 'A') ? 0 : 1);
+    ra = sy_rename("first", "second");
+    verdict(4, !ra && sy_lstat("first", &b) == -ENOENT && !sy_lstat("second", &b) &&
+            same_identity(&a, &b) && is_byte("second", 'A') ? 0 : 1);
+    fd = sy_open_read("second");
+    if (fd < 0) verdict(6, 1);
+    else {
+        char x = 0;
+        int unlink_rc = sy_unlink("second");
+        long n = sy_read_once(fd, &x, 1);
+        sy_close(fd);
+        printf("PRIMITIVE\ttarget=%s\tcontract=%s\tstatus=RECORDED\tunlink_rc=%d\tread_old=%d\n",
+               target, names[6], unlink_rc, n == 1 && x == 'A');
+    }
+    verdict(7, timeout_reap(self));
+    verdict(8, group_kill(self));
+    printf("PRIMITIVE_CONFORM\ttarget=%s\tcontracts=9\tfailed=%d\n", target, bad);
+    return bad != 0;
+}
