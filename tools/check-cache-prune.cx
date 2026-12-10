@@ -64,7 +64,7 @@ int main(void) {
     cx_fmt(cmd, sizeof cmd,
            "(sleep 15 -- %s/cache/prerun/v0.1.11-live >/dev/null 2>&1 & PID=$!; "
            "sh ./unisacc.com tools/cache-prune.cx -- --dry-run --cache-root %s/cache --repo %s/repo; "
-           "RC=$?; kill $PID 2>/dev/null; exit $RC)",
+           "RC=$?; kill $PID 2>/dev/null; wait $PID 2>/dev/null || true; exit $RC)",
            base, base, base);
     int rc = run_sh(cmd, out, (int)sizeof out - 1);
     tk_ok(rc == 0, "dry-rc");
@@ -88,6 +88,72 @@ int main(void) {
     rc = run_sh(cmd, out, (int)sizeof out - 1);
     tk_ok(rc == 0, "exec-rc");
     tk_ok(fsx_is_dir(oldp) == 0, "exec-deleted-old");
+
+    /* U2: lock held refuses with rc 2 */
+    cx_fmt(cmd, sizeof cmd,
+           "flock -x %s/cache/cache-prune.lock -c 'sh ./unisacc.com tools/cache-prune.cx -- --dry-run --cache-root %s/cache --repo %s/repo'",
+           base, base, base);
+    rc = run_sh(cmd, out, (int)sizeof out - 1);
+    tk_ok(rc == 2 && has_str(out, "REFUSE cache-prune: lock-held") == 1, "u2-lock-held-refused");
+
+    /* U2: real spawned process holding a chain lock under cache_root refuses --execute with rc 2 and deletes nothing */
+    cx_fmt(cmd, sizeof cmd,
+           "mkdir -p %s/cache/unitobj %s/cache/chains/bg-live && printf 'abcd' > %s/cache/unitobj/old.uo && touch -d '10 days ago' %s/cache/unitobj/old.uo",
+           base, base, base, base);
+    run_sh(cmd, out, 255);
+    cx_fmt(cmd, sizeof cmd,
+           "flock -x %s/cache/chains/bg-live/chain.lock -c 'sh ./unisacc.com tools/cache-prune.cx -- --execute --cache-root %s/cache --repo %s/repo'",
+           base, base, base);
+    rc = run_sh(cmd, out, (int)sizeof out - 1);
+    {
+        char uo[512]; cx_fmt(uo, sizeof uo, "%s/cache/unitobj/old.uo", base);
+        tk_ok(rc == 2 && has_str(out, "REFUSE cache-prune: live-chain-or-batch") == 1 && sy_exists(uo) == 1, "u2-live-chain-lock-refused-no-delete");
+    }
+    /* U2: real spawned process holding a prerun lock under cache_root also refuses --execute */
+    cx_fmt(cmd, sizeof cmd,
+           "mkdir -p %s/cache/prerun/run-live && flock -x %s/cache/prerun/run-live/run.lock -c 'sh ./unisacc.com tools/cache-prune.cx -- --execute --cache-root %s/cache --repo %s/repo'",
+           base, base, base, base);
+    rc = run_sh(cmd, out, (int)sizeof out - 1);
+    tk_ok(rc == 2 && has_str(out, "REFUSE cache-prune: live-chain-or-batch") == 1, "u2-live-prerun-lock-refused");
+
+    /* U2: chains/bg-* and exp-* pruned (never published version names), review/ respects citations + newest inner mtime, --tmp-root respects prefixes, confirmed bytes reported */
+    cx_fmt(cmd, sizeof cmd,
+           "mkdir -p %s/cache/chains/bg-old %s/cache/chains/exp-old %s/cache/chains/bg-v0.1.16 %s/cache/review/old-unref %s/cache/review/old-cited %s/cache/review/old-dir-fresh-inner %s/tmp/unisacc-old %s/tmp/other-old && "
+           "printf 'cited: old-cited\\n' > %s/repo/prd_mempalace.md && "
+           "printf 'fresh\\n' > %s/cache/review/old-dir-fresh-inner/fresh.txt && "
+           "touch -d '48 hours ago' %s/cache/chains/bg-old %s/cache/chains/exp-old %s/cache/chains/bg-v0.1.16 %s/tmp/unisacc-old %s/tmp/other-old && "
+           "touch -d '20 days ago' %s/cache/review/old-unref %s/cache/review/old-cited %s/cache/review/old-dir-fresh-inner",
+           base, base, base, base, base, base, base, base,
+           base, base,
+           base, base, base, base, base,
+           base, base, base);
+    run_sh(cmd, out, 255);
+    /* Dry-run prints PRUNE_REVIEW with newest_mtime and mb */
+    cx_fmt(cmd, sizeof cmd,
+           "sh ./unisacc.com tools/cache-prune.cx -- --dry-run --cache-root %s/cache --repo %s/repo --tmp-root %s/tmp",
+           base, base, base);
+    rc = run_sh(cmd, out, (int)sizeof out - 1);
+    tk_ok(rc == 0 && has_str(out, "PRUNE_REVIEW path=") == 1 && has_str(out, "newest_mtime=") == 1 && has_str(out, "old-dir-fresh-inner") == 0, "u2-review-dry-run-plan-and-fresh-inner-kept");
+
+    cx_fmt(cmd, sizeof cmd,
+           "sh ./unisacc.com tools/cache-prune.cx -- --execute --cache-root %s/cache --repo %s/repo --tmp-root %s/tmp",
+           base, base, base);
+    rc = run_sh(cmd, out, (int)sizeof out - 1);
+    {
+        char p_bg[512], p_exp[512], p_pub[512], p_ru[512], p_rc[512], p_rf[512], p_tu[512], p_to[512];
+        cx_fmt(p_bg, sizeof p_bg, "%s/cache/chains/bg-old", base);
+        cx_fmt(p_exp, sizeof p_exp, "%s/cache/chains/exp-old", base);
+        cx_fmt(p_pub, sizeof p_pub, "%s/cache/chains/bg-v0.1.16", base);
+        cx_fmt(p_ru, sizeof p_ru, "%s/cache/review/old-unref", base);
+        cx_fmt(p_rc, sizeof p_rc, "%s/cache/review/old-cited", base);
+        cx_fmt(p_rf, sizeof p_rf, "%s/cache/review/old-dir-fresh-inner", base);
+        cx_fmt(p_tu, sizeof p_tu, "%s/tmp/unisacc-old", base);
+        cx_fmt(p_to, sizeof p_to, "%s/tmp/other-old", base);
+        tk_ok(rc == 0 && fsx_is_dir(p_bg) == 0 && fsx_is_dir(p_exp) == 0 && fsx_is_dir(p_pub) == 1, "u2-chains-bg-exp-pruned-pub-kept");
+        tk_ok(fsx_is_dir(p_ru) == 0 && fsx_is_dir(p_rc) == 1 && fsx_is_dir(p_rf) == 1, "u2-review-unref-pruned-cited-and-fresh-kept");
+        tk_ok(fsx_is_dir(p_tu) == 0 && fsx_is_dir(p_to) == 1, "u2-tmp-prefix-pruned-other-kept");
+        tk_ok(has_str(out, "freed_bytes=4") == 1, "u2-confirmed-freed-bytes");
+    }
 
     /* Cleanup */
     cx_fmt(cmd, sizeof cmd, "rm -rf %s", base);

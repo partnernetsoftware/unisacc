@@ -156,12 +156,91 @@ static int remove_tree(const char *full_path) {
     return sy_run(av, out, (int)sizeof out - 1, &cut);
 }
 
+static int starts_with(const char *s, const char *pfx) {
+    long sl = tx_len(s, 4096), pl = tx_len(pfx, 64);
+    return pl && sl >= pl && mm_same(s, pfx, pl);
+}
+
+static int ends_with(const char *nm, const char *suffix);
+
+static int lock_file_is_held(const char *path) {
+    int fd = sy_open(path, O_RDWR, 0);
+    if (fd < 0) return 0;
+    int held = (sy_flock(fd, 6) != 0) ? 1 : 0;
+    sy_close(fd);
+    return held;
+}
+
+static int tree_has_held_lock(const char *dir, int depth) {
+    if (depth > 3) return 0;
+    sy_dir_t d;
+    if (sy_dir_open(&d, dir) < 0) return 0;
+    int found = 0;
+    while (!found && sy_dir_next(&d) == 1) {
+        const char *nm = d.name;
+        if (tx_eqz(nm, ".") || tx_eqz(nm, "..")) continue;
+        char sub[1600];
+        if (fsx_join(sub, sizeof sub, dir, nm) < 0) continue;
+        sy_stat_t st;
+        if (sy_lstat(sub, &st) < 0) continue;
+        if (st.kind == 'd') {
+            if (tree_has_held_lock(sub, depth + 1)) found = 1;
+        } else if (st.kind == 'f' && (ends_with(nm, ".lock") || tx_eqz(nm, "lock"))) {
+            if (lock_file_is_held(sub)) found = 1;
+        }
+    }
+    sy_dir_close(&d);
+    return found;
+}
+
+static int has_live_chain_or_batch(const char *cache_root) {
+    char sub[1200];
+    if (fsx_join(sub, sizeof sub, cache_root, "chains") >= 0 && tree_has_held_lock(sub, 0)) return 1;
+    if (fsx_join(sub, sizeof sub, cache_root, "prerun") >= 0 && tree_has_held_lock(sub, 0)) return 1;
+    return 0;
+}
+
+static long newest_mtime_tree(const char *path, long cur_max, int depth) {
+    if (depth > 8) return cur_max;
+    sy_dir_t d;
+    if (sy_dir_open(&d, path) < 0) return cur_max;
+    while (sy_dir_next(&d) == 1) {
+        if (tx_eqz(d.name, ".") || tx_eqz(d.name, "..")) continue;
+        char sub[1600];
+        if (fsx_join(sub, sizeof sub, path, d.name) < 0) continue;
+        sy_stat_t st;
+        if (sy_lstat(sub, &st) < 0) continue;
+        if ((long)st.mtime > cur_max) cur_max = (long)st.mtime;
+        if (st.kind == 'd') cur_max = newest_mtime_tree(sub, cur_max, depth + 1);
+    }
+    sy_dir_close(&d);
+    return cur_max;
+}
+
+static int file_contains_name(const char *path, const char *name) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 4 << 20) < 0 || !b) return 0;
+    long nl = tx_len(name, 256);
+    int hit = (nl > 0 && tx_find((const char *)b, (long)n, name, nl) >= 0) ? 1 : 0;
+    mm_free(b);
+    return hit;
+}
+
+static int review_is_cited(const char *repo, const char *name) {
+    char p1[1200], p2[1200];
+    if (!cx_fmt(p1, sizeof p1, "%s/prd_mempalace.md", repo) && file_contains_name(p1, name)) return 1;
+    if (!cx_fmt(p2, sizeof p2, "%s/build/review-receipts.tsv", repo) && file_contains_name(p2, name)) return 1;
+    return 0;
+}
+
 static void scan_sub(const char *cache_root, const char *sub, const char *repo,
                      int execute, long min_age_s, long now_s, long *freed_mb, int *kept) {
     char base[1200];
     if (fsx_join(base, sizeof base, cache_root, sub) < 0) return;
     sy_dir_t d;
     if (sy_dir_open(&d, base) < 0) return;
+    int is_chains = tx_eqz(sub, "chains");
     while (sy_dir_next(&d) == 1) {
         const char *nm = d.name;
         if (tx_eqz(nm, ".") || tx_eqz(nm, "..")) continue;
@@ -173,7 +252,11 @@ static void scan_sub(const char *cache_root, const char *sub, const char *repo,
         char ver[32];
         int keep = 0;
         if (extract_ver(nm, ver) < 0) {
-            keep = 1;
+            if (is_chains && (starts_with(nm, "bg-") || starts_with(nm, "exp-"))) {
+                if (now_s - st.mtime < min_age_s || has_live_proc(full)) keep = 1;
+            } else {
+                keep = 1;
+            }
         } else {
             int idx = pub_index(ver);
             if (idx < 0) keep = 1;                    /* not published */
@@ -194,9 +277,88 @@ static void scan_sub(const char *cache_root, const char *sub, const char *repo,
             continue;
         }
         long mb = dir_size_mb(full);
-        printf("PRUNE %s %ld\n", full, mb);
-        *freed_mb += mb;
-        if (execute) remove_tree(full);
+        if (execute) {
+            if (remove_tree(full) == 0) {
+                printf("PRUNE %s %ld\n", full, mb);
+                *freed_mb += mb;
+            } else {
+                (*kept)++;
+            }
+        } else {
+            printf("PRUNE %s %ld\n", full, mb);
+            *freed_mb += mb;
+        }
+    }
+    sy_dir_close(&d);
+}
+
+static void scan_review(const char *cache_root, const char *repo, int execute,
+                        long review_age_s, long now_s, long *freed_mb, int *kept) {
+    char base[1200];
+    if (fsx_join(base, sizeof base, cache_root, "review") < 0) return;
+    sy_dir_t d;
+    if (sy_dir_open(&d, base) < 0) return;
+    while (sy_dir_next(&d) == 1) {
+        const char *nm = d.name;
+        if (tx_eqz(nm, ".") || tx_eqz(nm, "..")) continue;
+        char full[1600];
+        if (fsx_join(full, sizeof full, base, nm) < 0) continue;
+        sy_stat_t st;
+        if (sy_lstat(full, &st) < 0) continue;
+        if (st.kind != 'd' && st.kind != 'f') continue;
+        long newest = (long)st.mtime;
+        if (st.kind == 'd') newest = newest_mtime_tree(full, newest, 0);
+        if (now_s - newest < review_age_s || review_is_cited(repo, nm) || has_live_proc(full)) {
+            (*kept)++;
+            continue;
+        }
+        long mb = (st.kind == 'd') ? dir_size_mb(full) : ((long)st.size / (1024 * 1024));
+        if (execute) {
+            int ok = (st.kind == 'd') ? (remove_tree(full) == 0) : (sy_unlink(full) == 0);
+            if (ok) {
+                printf("PRUNE %s %ld\n", full, mb);
+                *freed_mb += mb;
+            } else {
+                (*kept)++;
+            }
+        } else {
+            printf("PRUNE_REVIEW path=%s newest_mtime=%ld mb=%ld\n", full, newest, mb);
+            printf("PRUNE %s %ld\n", full, mb);
+            *freed_mb += mb;
+        }
+    }
+    sy_dir_close(&d);
+}
+
+static void scan_tmp_prefixes(const char *tmp_root, int execute, long min_age_s,
+                              long now_s, long *freed_mb, int *kept) {
+    if (!tmp_root || !tmp_root[0]) return;
+    sy_dir_t d;
+    if (sy_dir_open(&d, tmp_root) < 0) return;
+    while (sy_dir_next(&d) == 1) {
+        const char *nm = d.name;
+        if (tx_eqz(nm, ".") || tx_eqz(nm, "..")) continue;
+        if (!starts_with(nm, "unisacc-") && !starts_with(nm, "commit-own-")) continue;
+        char full[1600];
+        if (fsx_join(full, sizeof full, tmp_root, nm) < 0) continue;
+        sy_stat_t st;
+        if (sy_lstat(full, &st) < 0 || st.kind != 'd') continue;
+        if (now_s - (long)st.mtime < min_age_s || has_live_proc(full)) {
+            (*kept)++;
+            continue;
+        }
+        long mb = dir_size_mb(full);
+        if (execute) {
+            if (remove_tree(full) == 0) {
+                printf("PRUNE %s %ld\n", full, mb);
+                *freed_mb += mb;
+            } else {
+                (*kept)++;
+            }
+        } else {
+            printf("PRUNE %s %ld\n", full, mb);
+            *freed_mb += mb;
+        }
     }
     sy_dir_close(&d);
 }
@@ -231,10 +393,19 @@ static void scan_files(const char *cache_root, const char *sub, const char *suff
         if (fsx_join(full, sizeof full, base, d.name) < 0) continue;
         if (sy_lstat(full, &st) < 0 || st.kind != 'f') continue;
         if (now_s - (long)st.mtime < file_age_s) { (*kept)++; continue; }
-        printf("PRUNE_FILE %s %ld\n", full, (long)st.size);
-        *freed_bytes += (long)st.size;
-        (*removed)++;
-        if (execute) (void)sy_unlink(full);
+        if (execute) {
+            if (sy_unlink(full) == 0) {
+                printf("PRUNE_FILE %s %ld\n", full, (long)st.size);
+                *freed_bytes += (long)st.size;
+                (*removed)++;
+            } else {
+                (*kept)++;
+            }
+        } else {
+            printf("PRUNE_FILE %s %ld\n", full, (long)st.size);
+            *freed_bytes += (long)st.size;
+            (*removed)++;
+        }
     }
     sy_dir_close(&d);
 }
@@ -243,14 +414,17 @@ int main(int argc, char **argv) {
     int execute = 0;
     const char *cache_root = 0;
     const char *repo = ".";
+    const char *tmp_root = 0;
     long min_age_s = 86400;
     long file_age_s = 604800;
+    long review_age_s = 1209600;
     int a;
     for (a = 1; a < argc; a++) {
         if (tx_eqz(argv[a], "--dry-run")) execute = 0;
         else if (tx_eqz(argv[a], "--execute")) execute = 1;
         else if (tx_eqz(argv[a], "--cache-root") && a + 1 < argc) cache_root = argv[++a];
         else if (tx_eqz(argv[a], "--repo") && a + 1 < argc) repo = argv[++a];
+        else if (tx_eqz(argv[a], "--tmp-root") && a + 1 < argc) tmp_root = argv[++a];
         else if (tx_eqz(argv[a], "--min-age-s") && a + 1 < argc) {
             const char *s = argv[++a];
             long v = 0;
@@ -261,8 +435,13 @@ int main(int argc, char **argv) {
             long v = 0;
             while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
             file_age_s = v;
+        } else if (tx_eqz(argv[a], "--review-age-s") && a + 1 < argc) {
+            const char *s = argv[++a];
+            long v = 0;
+            while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+            review_age_s = v;
         } else {
-            fprintf(stderr, "cache-prune: usage: [--dry-run|--execute] [--cache-root DIR] [--repo DIR] [--min-age-s N] [--file-age-s N]\n");
+            fprintf(stderr, "cache-prune: usage: [--dry-run|--execute] [--cache-root DIR] [--repo DIR] [--tmp-root DIR] [--min-age-s N] [--file-age-s N] [--review-age-s N]\n");
             return 2;
         }
     }
@@ -278,19 +457,40 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    char lpath[1280];
+    int lfd = -1;
+    if (!cx_fmt(lpath, sizeof lpath, "%s/cache-prune.lock", cache_root)) {
+        lfd = sy_open(lpath, O_RDWR | O_CREAT, 0600);
+        if (lfd >= 0 && sy_flock(lfd, 6) != 0) {
+            sy_close(lfd);
+            fprintf(stderr, "REFUSE cache-prune: lock-held path=%s\n", lpath);
+            printf("REFUSE cache-prune: lock-held path=%s\n", lpath);
+            return 2;
+        }
+    }
+    if (execute && has_live_chain_or_batch(cache_root)) {
+        if (lfd >= 0) { sy_flock(lfd, 8); sy_close(lfd); }
+        fprintf(stderr, "REFUSE cache-prune: live-chain-or-batch\n");
+        printf("REFUSE cache-prune: live-chain-or-batch\n");
+        return 2;
+    }
+
     long now_s = sy_wall_s();
     long freed_mb = 0;
     int kept = 0;
     scan_sub(cache_root, "prerun", repo, execute, min_age_s, now_s, &freed_mb, &kept);
     scan_sub(cache_root, "chains", repo, execute, min_age_s, now_s, &freed_mb, &kept);
+    scan_review(cache_root, repo, execute, review_age_s, now_s, &freed_mb, &kept);
+    if (tmp_root) scan_tmp_prefixes(tmp_root, execute, min_age_s, now_s, &freed_mb, &kept);
     {
         long freed_bytes = 0;
         int removed = 0, kept_files = 0;
         unsigned long r;
         for (r = 0; r < sizeof g_files / sizeof g_files[0]; r++)
             scan_files(cache_root, g_files[r][0], g_files[r][1], execute, file_age_s, now_s, &freed_bytes, &removed, &kept_files);
-        printf("CACHE_PRUNE_FILES freed_kb=%ld removed=%d kept=%d\n", freed_bytes / 1024, removed, kept_files);
+        printf("CACHE_PRUNE_FILES freed_kb=%ld freed_bytes=%ld removed=%d kept=%d\n", freed_bytes / 1024, freed_bytes, removed, kept_files);
     }
     printf("CACHE_PRUNE freed_mb=%ld kept=%d\n", freed_mb, kept);
+    if (lfd >= 0) { sy_flock(lfd, 8); sy_close(lfd); }
     return 0;
 }
