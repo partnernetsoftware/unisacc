@@ -1,0 +1,144 @@
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+/* tools/check-commit-own-cleanup.cx -- verifies commit-own removes its slot root and .lock on refusal. */
+
+int main(void) {
+    int pass = 0, fail = 0;
+    char td[256], repo[320], tdir[320], cobin[320], cmd[2048];
+    if (sy_mkdtemp(sy_tmpdir(), "ck-co-clean-", td, sizeof td) != 0) {
+        sy_printf("FAIL\tmkdtemp\n");
+        return 2;
+    }
+    cx_fmt(repo, sizeof repo, "%s/repo", td);
+    cx_fmt(tdir, sizeof tdir, "%s/tmp", td);
+    cx_fmt(cobin, sizeof cobin, "%s/co-bin", td);
+    sy_mkdir_all(repo, 0700);
+    sy_mkdir_all(tdir, 0700);
+
+    /* Compile commit-own binary from current tree */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/commit-own.cx -o '%s' >/dev/null 2>&1", cobin);
+    {
+        char *av[] = { (char *)"sh", (char *)"-c", cmd, 0 };
+        char *o = 0; size_t n = 0;
+        int brc = cx_runv_timeout(av, 45, &o, &n);
+        if (o) mm_free(o);
+        if (brc != 0) { sy_printf("FAIL\tcompile_commit_own\trc=%d\n", brc); (void)sy_remove_all(td); return 1; }
+    }
+
+    /* Setup tiny repo with a pre-commit hook that always refuses (exit 1) */
+    cx_fmt(cmd, sizeof cmd,
+           "ln -sf \"$(pwd)/unisacc.com\" '%s/unisacc.com' && "
+           "git -C '%s' init -q && git -C '%s' branch -m main && git -C '%s' config user.email t@t && git -C '%s' config user.name t && "
+           "printf 'a\\n' > '%s/a.txt' && git -C '%s' add a.txt && git -C '%s' commit -q -m init && "
+           "printf '#!/bin/sh\\necho REFUSE_TEST_HOOK\\nexit 1\\n' > '%s/.git/hooks/pre-commit' && chmod +x '%s/.git/hooks/pre-commit' && "
+           "printf 'b\\n' >> '%s/a.txt'",
+           repo, repo, repo, repo, repo, repo, repo, repo, repo, repo, repo);
+    {
+        char *av[] = { (char *)"sh", (char *)"-c", cmd, 0 };
+        char *o = 0; size_t n = 0;
+        (void)cx_runv_timeout(av, 30, &o, &n);
+        if (o) mm_free(o);
+    }
+
+    /* Run commit-own with TMPDIR=tdir against the refusing hook */
+    {
+        char rcmd[1024];
+        cx_fmt(rcmd, sizeof rcmd, "cd '%s' && TMPDIR='%s' '%s' -m 'refused' --whole a.txt 2>&1", repo, tdir, cobin);
+        char *av[] = { (char *)"sh", (char *)"-c", rcmd, 0 };
+        char *o = 0; size_t n = 0;
+        int rc = cx_runv_timeout(av, 45, &o, &n);
+        int hit = (o && tx_find(o, (long)n, "REFUSE_TEST_HOOK", 16) >= 0);
+        if (rc != 0 && hit) { sy_printf("PASS\tc1_refused_commit_ran_hook\trc=%d\n", rc); pass++; }
+        else { sy_printf("FAIL\tc1_refused_commit_ran_hook\trc=%d\t%s\n", rc, o ? o : ""); fail++; }
+        if (o) mm_free(o);
+    }
+
+    /* Check tdir has no leftover commit-own-*.root after refusal */
+    {
+        char lcmd[512];
+        cx_fmt(lcmd, sizeof lcmd, "find '%s' -maxdepth 2 -name 'commit-own-*.root' | wc -l | tr -d ' \\t\\n'", tdir);
+        char *av[] = { (char *)"sh", (char *)"-c", lcmd, 0 };
+        char *o = 0; size_t n = 0;
+        int rc = cx_runv_timeout(av, 10, &o, &n);
+        int left = (rc == 0 && o && n > 0 && o[0] == '0') ? 0 : 1;
+        if (left == 0) { sy_printf("PASS\tc2_no_leftover_root_after_refusal\n"); pass++; }
+        else { sy_printf("FAIL\tc2_no_leftover_root_after_refusal\tleft=%s\n", o ? o : "?"); fail++; }
+        if (o) mm_free(o);
+    }
+
+    /* c3: successful commit keeps warm slot .root */
+    {
+        char scmd[1024], lcmd[512];
+        cx_fmt(scmd, sizeof scmd,
+               "printf '#!/bin/sh\\nexit 0\\n' > '%s/.git/hooks/pre-commit' && chmod +x '%s/.git/hooks/pre-commit' && "
+               "cd '%s' && TMPDIR='%s' '%s' -m 'ok' --whole a.txt 2>&1",
+               repo, repo, repo, tdir, cobin);
+        char *av[] = { (char *)"sh", (char *)"-c", scmd, 0 };
+        char *o = 0; size_t n = 0;
+        int rc = cx_runv_timeout(av, 45, &o, &n);
+        if (o) mm_free(o);
+        cx_fmt(lcmd, sizeof lcmd, "find '%s' -maxdepth 2 -name 'commit-own-*.root' | wc -l | tr -d ' \\t\\n'", tdir);
+        char *av2[] = { (char *)"sh", (char *)"-c", lcmd, 0 };
+        o = 0; n = 0;
+        int rc2 = cx_runv_timeout(av2, 10, &o, &n);
+        int kept = (rc == 0 && rc2 == 0 && o && n > 0 && o[0] >= '1') ? 1 : 0;
+        if (kept) { sy_printf("PASS\tc3_successful_commit_keeps_warm_slot\n"); pass++; }
+        else { sy_printf("FAIL\tc3_successful_commit_keeps_warm_slot\trc=%d\tkept=%s\n", rc, o ? o : "?"); fail++; }
+        if (o) mm_free(o);
+    }
+
+    /* c4: concurrent process holding s0.lock keeps s0.root intact when another commit is refused */
+    {
+        char ccmd[2048];
+        cx_fmt(ccmd, sizeof ccmd,
+               "sdir=$(dirname $(find '%s' -maxdepth 2 -name 'commit-own-s0.root' | head -n 1)); "
+               "printf 'held\\n' > \"$sdir/commit-own-s0.root/keep\" && "
+               "printf '#!/bin/sh\\nexit 1\\n' > '%s/.git/hooks/pre-commit' && chmod +x '%s/.git/hooks/pre-commit' && "
+               "printf 'c\\n' >> '%s/a.txt' && "
+               "flock -x \"$sdir/commit-own-s0.lock\" -c \"cd '%s' && TMPDIR='%s' '%s' -m 'refused2' --whole a.txt >/dev/null 2>&1 || true\" && "
+               "test -f \"$sdir/commit-own-s0.root/keep\"",
+               tdir, repo, repo, repo, repo, tdir, cobin);
+        char *av[] = { (char *)"sh", (char *)"-c", ccmd, 0 };
+        char *o = 0; size_t n = 0;
+        int rc = cx_runv_timeout(av, 45, &o, &n);
+        if (rc == 0) { sy_printf("PASS\tc4_concurrent_holder_slot_untouched\n"); pass++; }
+        else { sy_printf("FAIL\tc4_concurrent_holder_slot_untouched\trc=%d\n", rc); fail++; }
+        if (o) mm_free(o);
+    }
+
+    /* c5: --derive ok keeps warm d0.root (kills CO_DERIVE_SETUP _slot mutation) */
+    {
+        char dcmd[2048], lcmd[512];
+        cx_fmt(dcmd, sizeof dcmd,
+               "mkdir -p '%s/tools' && "
+               "printf 'int main(void){return 0;}\\n' > '%s/tools/derive.cx' && "
+               "printf '#!/bin/sh\\nexit 0\\n' > '%s/.git/hooks/pre-commit' && chmod +x '%s/.git/hooks/pre-commit' && "
+               "git -C '%s' add tools/derive.cx && git -C '%s' commit -q --no-verify -m drv && "
+               "printf 'd\\n' >> '%s/a.txt' && "
+               "cd '%s' && TMPDIR='%s' '%s' --derive -m 'drv-ok' --whole a.txt 2>&1",
+               repo, repo, repo, repo, repo, repo, repo, repo, tdir, cobin);
+        char *av[] = { (char *)"sh", (char *)"-c", dcmd, 0 };
+        char *o = 0; size_t n = 0;
+        int rc = cx_runv_timeout(av, 45, &o, &n);
+        cx_fmt(lcmd, sizeof lcmd, "find '%s' -maxdepth 2 -name 'commit-own-d*.root' | wc -l | tr -d ' \\t\\n'", tdir);
+        char *av2[] = { (char *)"sh", (char *)"-c", lcmd, 0 };
+        char *o2 = 0; size_t n2 = 0;
+        int rc2 = cx_runv_timeout(av2, 10, &o2, &n2);
+        int kept = (rc == 0 && rc2 == 0 && o2 && n2 > 0 && o2[0] >= '1') ? 1 : 0;
+        if (kept) { sy_printf("PASS\tc5_derive_ok_keeps_warm_slot\n"); pass++; }
+        else { sy_printf("FAIL\tc5_derive_ok_keeps_warm_slot\trc=%d\tkept=%s\tout=%s\n", rc, o2 ? o2 : "?", o ? o : ""); fail++; }
+        if (o) mm_free(o);
+        if (o2) mm_free(o2);
+    }
+
+    (void)sy_remove_all(td);
+    sy_printf("CHECK_COMMIT_OWN_CLEANUP\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}
