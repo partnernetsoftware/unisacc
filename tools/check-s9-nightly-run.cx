@@ -80,7 +80,8 @@ int main(int argc, char **argv) {
             }
             if (neg && !pass) {
                 static const char child[] =
-                    "int main(void) { fputs(\"" REFUSAL_LINE "\\n" REFUSAL_DETAIL "\\n\", stderr); return 2; }\n";
+                    "int main(void) { if (getenv(\"S9_FAKE_NO_REPORT\")) { puts(\"S9_NIGHTLY\\tstatus=PASS\\treport=-\"); return 0; }"
+                    " fputs(\"" REFUSAL_LINE "\\n" REFUSAL_DETAIL "\\n\", stderr); return 2; }\n";
                 char to[4400];
                 if (cx_fmt(to,sizeof to,"%s/%s",org,ov[0]) || cx_write(to,child,sizeof child-1)) die("refusal-child");
             }
@@ -90,7 +91,7 @@ int main(int argc, char **argv) {
         rc = runv(g4, dir, 20, buf, sizeof buf);
         ck(rc == 0, "clone");
         runv(cp2, dir, 10, buf, sizeof buf);
-        {   /* std and ext packages are materialized, not tracked: a clone has none, so bootstrap it as every checkout must */
+        if (pass || fm) {   /* warmed PASS/FAIL cases need std sooner; the refusal case bootstraps an empty clone */
             char *bs[] = {"sh", "tools/std-bootstrap.sh", 0};
             if (sy_setenv("UNISACC_LAUNCHER", com, 1)) die("launcher env");
             rc = runv(bs, cl, 85, buf, sizeof buf);
@@ -146,14 +147,26 @@ int main(int argc, char **argv) {
     }
     if (neg && !pass) {
         v[5] = cl;
+        char sysfs[4400]; sy_stat_t st;
+        if (cx_fmt(sysfs, sizeof sysfs, "%s/cx/sys/fs.cx", cl)) die("clone std path");
+        ck(sy_stat(sysfs, &st) == -ENOENT, "clone-starts-without-std");
         rc = runv(v,root,20,buf,sizeof buf);
         ck(rc == 2 && strstr(buf,"S9_NIGHTLY_RUN status=REFUSED") &&
            strstr(buf,"reason=" REFUSAL_LINE "\n") && !strstr(buf,REFUSAL_DETAIL), "child-refusal-output");
+        ck(sy_stat(sysfs, &st) == 0 && st.kind == 'f', "nightly-materializes-pinned-std");
         char *s = cx_read(idx,&n);
         const char *marker = "\tcommit\tREFUSED\t-\t";
         const char *row = s ? strstr(s,marker) : 0;
         const char *reason = row ? strchr(row + strlen(marker),'\t') : 0;
         ck(reason && !strcmp(reason+1,REFUSAL_LINE "\n"), "child-refusal-index-reason");
+        free(s);
+        if (sy_setenv("S9_FAKE_NO_REPORT", "1", 1)) die("no-report fixture env");
+        rc = runv(v,root,20,buf,sizeof buf);
+        ck(rc == 2 && strstr(buf,"S9_NIGHTLY_RUN status=REFUSED") &&
+           strstr(buf,"reason=child-exit-0-without-pass-report"), "zero-without-report-refused");
+        if (sy_unsetenv("S9_FAKE_NO_REPORT")) die("no-report fixture unset");
+        s = cx_read(idx,&n);
+        ck(s && strstr(s,"\tchild-exit-0-without-pass-report\n"), "zero-without-report-indexed");
         free(s);
     }
     v[5] = cl; v[14] = "--fake"; v[15] = fake; v[16] = 0;
