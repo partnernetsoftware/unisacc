@@ -1,0 +1,82 @@
+/* Prove the audit distinguishes a launched producer from a mentioned file,
+ * and an asserted contract from a successful but unrelated batch. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use cxlib.netpack
+
+static int failed;
+static char table[4400], base[4400], dir[4096];
+static const char *header = "id\tartifact\tguarantee\tproducer\tconsumer\tbatch\texec\tassertion\tstatus\n";
+static const char *empty_baseline = "id\tstatus\tartifact\tproducer\treason\n";
+
+static void ck(int ok, const char *name) {
+    if (!ok) failed++;
+    if (sy_write_all(1, ok ? "PASS\tcontracts." : "FAIL\tcontracts.", sizeof "PASS\tcontracts." - 1) ||
+        sy_write_all(1, name, (long)strlen(name)) ||
+        sy_write_all(1, "\n", 1)) failed++;
+}
+
+static int contains(const char *output, const char *expected) {
+    size_t n = strlen(expected);
+    for (const char *p = output; p && *p;) {
+        const char *nl = strchr(p, '\n');
+        if (!nl) return 0;
+        if ((size_t)(nl + 1 - p) == n && !memcmp(p, expected, n)) return 1;
+        p = nl + 1;
+    }
+    return 0;
+}
+
+static int audit(char *rows, const char *allowed, np_result *r) {
+    char text[4096], why[256];
+    char *av[] = {"sh", "./unisacc.com", "tools/check-contracts.cx", "--", table, base, 0};
+    if (cx_fmt(text, sizeof text, "%s%s", header, rows) || sy_write_atomic(table, text, (long)strlen(text), 0600) ||
+        sy_write_atomic(base, allowed, (long)strlen(allowed), 0600)) return -1;
+    if (np_run(av, 0, 0, 45, r, why, sizeof why)) return -1;
+    return r->rc;
+}
+
+int main(void) {
+    const char *tmp = sy_tmpdir();
+    if (!tmp || sy_mkdtemp(tmp, "contracts-fixture-", dir, sizeof dir)) return 2;
+    if (cx_fmt(table, sizeof table, "%s/contracts.tsv", dir) || cx_fmt(base, sizeof base, "%s/baseline.tsv", dir)) {
+        cx_rmtree(dir); return 2;
+    }
+    np_result r = {0};
+    char *rows =
+        "actual\texit-142\tWatchdog timeout\ttools/bound.c:491\ttests/bound-rc142.cx:39\tbound-rc142\ttools/bound\tbound-rc142.deadline-rc142\tcheck\n"
+        "mentions\texit-142\tWatchdog timeout\ttools/bound.c:491\ttests/bound-rc142.cx:39\tbound-rc142\ttests/bound-rc142.cx\tbound-rc142.deadline-rc142\tcheck\n"
+        "wrong-assertion\texit-142\tWatchdog timeout\ttools/bound.c:491\ttests/bound-rc142.cx:39\tbound-rc142\ttools/bound\tbound-rc142.deadline-rc142-extra\tcheck\n"
+        "missing\texit-124\tChild timeout\ttools/bound.c:491\ttests/bound-rc142.cx:39\tNONE\t-\t-\tunverified\n"
+        "existing\twork.pid\tManual PID\t-\ttests/bound-rc142.cx:39\tMANUAL\t-\t-\tmanual\n"
+        "repurposed\tother.pid\tAnother manual PID\t-\ttests/bound-rc142.cx:39\tMANUAL\t-\t-\tmanual\n";
+    int rc = audit(rows, "id\tstatus\tartifact\tproducer\treason\nexisting\tmanual\twork.pid\t-\tOperator action\n"
+                         "repurposed\tmanual\toriginal.pid\t-\tAn older contract\n"
+                         "stale\tunverified\tunused\t-\tNo longer required\n", &r);
+    ck(rc == 1 && contains(r.out, "CONTRACT PASS id=actual batch=bound-rc142 exec=tools/bound\n"), "real-watchdog-accepted");
+    ck(rc == 1 && contains(r.out, "CONTRACT FAIL id=mentions reason=producer-not-executed\n"), "argv-mention-is-not-execution");
+    ck(rc == 1 && contains(r.out, "CONTRACT FAIL id=wrong-assertion reason=contract-not-asserted\n"), "assertion-prefix-is-not-proof");
+    ck(rc == 1 && contains(r.out, "CONTRACT FAIL id=missing reason=no-real-producer-test\n"), "new-gap-fails");
+    ck(rc == 1 && contains(r.out, "CONTRACT KNOWN_RED id=existing reason=manual-producer\n"), "manual-is-not-pass");
+    ck(rc == 1 && contains(r.out, "CONTRACT FAIL id=repurposed reason=manual-producer\n"), "baseline-cannot-cover-another-artifact");
+    ck(rc == 1 && contains(r.out, "CONTRACT FAIL id=stale reason=stale-baseline\n"), "stale-baseline-fails");
+    if (failed) sy_eprintf("%s%s", r.out ? r.out : "", r.err ? r.err : "");
+    np_free(&r);
+    r = (np_result){0};
+    rc = audit("fake\twork.pid\tManual PID\t-\ttests/bound-rc142.cx:39\tNONE\t-\t-\tcheck\n", empty_baseline, &r);
+    ck(rc == 2 && contains(r.err, "CHECK_CONTRACTS REFUSE invalid-contract-table\n"), "unchecked-row-cannot-claim-check");
+    np_free(&r);
+    r = (np_result){0};
+    char *fact_rows =
+        "old-limit\tbuild/limits.tsv\tA stale bound\tbuild/limits.tsv:29\ttools/check-candidate-chain.cx:540\tNONE\tbg.parallel\t0000000000000000000000000000000000000000000000000000000000000000\tfact-literal\n"
+        "missing-key\tbuild/limits.tsv\tAbsent bound\tbuild/limits.tsv:29\ttools/check-candidate-chain.cx:540\tNONE\tno-such-limit\t0000000000000000000000000000000000000000000000000000000000000000\tfact-literal\n";
+    rc = audit(fact_rows, "id\tstatus\tartifact\tproducer\treason\nold-limit\tfact-literal\tbuild/limits.tsv\tbuild/limits.tsv:29\tLegacy fixture\n", &r);
+    ck(rc == 1 && contains(r.out, "CONTRACT FAIL id=old-limit reason=fact-digest-changed\n"), "baseline-does-not-waive-fact-drift");
+    ck(rc == 1 && contains(r.out, "CONTRACT FAIL id=missing-key reason=fact-input-unavailable\n"), "empty-fact-selection-fails");
+    np_free(&r);
+    ck(cx_rmtree(dir) == 0, "scratch-cleaned");
+    sy_printf("CHECK_CONTRACTS_FIXTURE\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
