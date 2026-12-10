@@ -23,6 +23,15 @@ on:
         description: 'Private v{version} draft containing unisacc.com'
         type: string
         required: true
+      slice_chain_rev:
+        description: 'Chain REV for native slice receipts; omit only for smoke without slice receipts'
+        type: string
+        required: false
+      slice_chain_proof:
+        description: 'Three base64 lines: pack input table, candidate-chain receipt, APE receipt'
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -221,6 +230,43 @@ jobs:
           test "$rc" = 0
           cat cell-tools/std-materialize-*.id >> cell-tools/manifest.tsv
           cat cell-tools/manifest.tsv
+      - name: Cross-compile the native slice receipt producers
+        if: inputs.slice_chain_rev != '' || inputs.slice_chain_proof != ''
+        shell: bash
+        env:
+          SLICE_CHAIN_REV: ${{ inputs.slice_chain_rev }}
+          SLICE_CHAIN_PROOF: ${{ inputs.slice_chain_proof }}
+        run: |
+          set -euo pipefail
+          [[ "$SLICE_CHAIN_REV" =~ ^[0-9a-f]{40}$ && -n "$SLICE_CHAIN_PROOF" ]]
+          for t in lnx/x86_64 lnx/arm64 osx/x86_64 osx/arm64 win/x86_64 win/arm64; do
+            ext=""
+            if [ "${t%/*}" = win ]; then ext=".exe"; fi
+            tool="cell-tools/slice-native-verify-${t%/*}-${t#*/}${ext}"
+            rc=0
+            build_path=one-step
+            if [ -n "$ext" ]; then
+              # The Windows image route cannot lower inbound host-call wrappers.
+              build_path=two-step
+              tape="$RUNNER_TEMP/slice-native-verify-${t#*/}.tape"
+              timeout 60 sh ./unisacc.com -b "$t" -S -o "$tape" tools/slice-native-verify.cx \
+                cx/runtime/model_number.cx cx/compiler/bindstage.cx &&
+                timeout 60 sh ./unisacc.com -b "$t" -o "$tool" "$tape" || rc=$?
+            else
+              timeout 60 sh ./unisacc.com -b "$t" -o "$tool" tools/slice-native-verify.cx || rc=$?
+            fi
+            if [ "$rc" = 0 ]; then
+              printf '%s\t%s\t%s\t%s\t%s\n' "$APE_SHA" "$COMMIT" "$tool" \
+                "$(sha256sum < "$tool" | cut -d' ' -f1)" "$build_path" >> cell-tools/manifest.tsv
+            else
+              printf 'SLICE_NATIVE_BUILD\tREFUSE\ttarget=%s\tbuild_path=%s\trc=%s\n' "$t" "$build_path" "$rc" | tee "$tool.refuse"
+              if [ -f "$tool" ]; then unlink "$tool"; fi
+            fi
+          done
+      - name: 非切片收据运行声明
+        if: inputs.slice_chain_rev == '' && inputs.slice_chain_proof == ''
+        shell: bash
+        run: echo 'SLICE_NATIVE_VERIFY NOT_RUN reason=no-chain-proof'
       - name: Build the ARM64 core differential from the candidate checkout
         id: cell-material
         shell: bash
@@ -250,6 +296,7 @@ jobs:
             cell-tools/stdio-crossunit-osx-*
             cell-tools/check-stream-pipe-osx-*
             cell-tools/surf-probe-*
+            cell-tools/slice-native-verify-*
             cell-tools/std-materialize-osx-x86_64
             cell-tools/std-materialize-osx-arm64
             cell-tools/std-materialize-win-x86_64.exe
@@ -1069,6 +1116,87 @@ jobs:
             --run-id "${{ github.run_id }}" \
             --out-dir "$OUT_DIR" \
             --expect-out "${OUT_DIR}/expect.tsv"
+      - name: Produce candidate-bound native slice receipts
+        if: inputs.slice_chain_rev != ''
+        timeout-minutes: 2
+        shell: bash
+        env:
+          SLICE_CHAIN_REV: ${{ inputs.slice_chain_rev }}
+          SLICE_CHAIN_PROOF: ${{ inputs.slice_chain_proof }}
+        run: |
+          set -euo pipefail
+          umask 077
+          digest() {
+            if command -v sha256sum >/dev/null; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -d' ' -f1
+          }
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          ape=candidate/unisacc.com
+          test "$(digest "$ape")" = "$APE_SHA"
+          ext=""
+          if [ "${TARGET%/*}" = win ]; then ext=".exe"; fi
+          tool="cell-tools/slice-native-verify-${TARGET%/*}-${TARGET#*/}${ext}"
+          if [ -f "$tool.refuse" ]; then
+            cat "$tool.refuse"
+            exit 1
+          fi
+          build_path=one-step
+          if [ -n "$ext" ]; then build_path=two-step; fi
+          sha=$(awk -F '\t' -v a="$APE_SHA" -v c="$COMMIT" -v p="$tool" -v b="$build_path" \
+            '$1==a && $2==c && $3==p && $5==b { n++; h=$4 } END { if(n != 1) exit 1; print h }' cell-tools/manifest.tsv)
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+          test "$(digest "$tool")" = "$sha"
+          if [ -z "$ext" ]; then chmod +x "$tool"; fi
+          proof=native-slice-proof
+          if ! command -v openssl >/dev/null; then printf 'SLICE_NATIVE_PROOF\tREFUSE\tmissing-tool=openssl\n' >&2; exit 1; fi
+          if ! command -v fold >/dev/null; then printf 'SLICE_NATIVE_PROOF\tREFUSE\tmissing-tool=fold\n' >&2; exit 1; fi
+          test "${#SLICE_CHAIN_PROOF}" -le 60000
+          pack_name=pack-inputs
+          mkdir "$proof"
+          mkdir "$proof/ape-final"
+          {
+            for file in "$pack_name.tsv" ape-final/candidate-chain.rcpt ape-final/ape-receipt.txt; do
+              if ! IFS= read -r encoded || [ -z "$encoded" ]; then
+                printf 'SLICE_NATIVE_PROOF\tREFUSE\tmissing=%s\n' "$file" >&2
+                exit 1
+              fi
+              printf '%s\n' "$encoded" | fold -w 64 | openssl base64 -d > "$proof/$file"
+              test -s "$proof/$file"
+            done
+            if IFS= read -r extra; then
+              printf 'SLICE_NATIVE_PROOF\tREFUSE\textra-line\n' >&2
+              exit 1
+            fi
+          } <<< "$SLICE_CHAIN_PROOF"
+          if ! curl --fail --silent --show-error --location --max-time 20 \
+            https://github.com/partnernetsoftware/unisacc/releases/download/v0.2.16/unisacc.com \
+            -o "$proof/bootstrap"; then
+            printf 'SLICE_NATIVE_PROOF\tREFUSE\tlauncher-download\n' >&2
+            exit 1
+          fi
+          test "$(digest "$proof/bootstrap")" = 1173ad640ca9c6038ae1993bcc061b2c492efd9122702ada7289ca973dd7ae76
+          if [ -e ./unisacc.com ] || [ -L ./unisacc.com ]; then mv ./unisacc.com "$proof/root-launcher"; fi
+          trap 'if [ -e "$proof/root-launcher" ] || [ -L "$proof/root-launcher" ]; then mv -f "$proof/root-launcher" ./unisacc.com; else unlink ./unisacc.com; fi' EXIT
+          cp "$proof/bootstrap" ./unisacc.com
+          out="slice-receipts/${TARGET%/*}-${TARGET#*/}"
+          mkdir -p "$out"
+          run_verifier() {
+            if command -v timeout >/dev/null; then timeout 60 "$@"; else "$@"; fi
+          }
+          run_verifier "./$tool" --produce --target "$TARGET" --candidate "$ape" \
+            --chain-dir "$proof" --rev "$SLICE_CHAIN_REV" \
+            --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --out-dir "$out"
+          test -s "$out/index.tsv"
+          printf 'SLICE_NATIVE_BUILD\ttarget=%s\tbuild_path=%s\tape_sha256=%s\tproducer_sha256=%s\n' \
+            "$TARGET" "$build_path" "$APE_SHA" "$sha" | tee "$out/build.tsv"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.slice_chain_rev != '' && success()
+        with:
+          name: slice-receipts-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            slice-receipts/${{ matrix.os }}-${{ matrix.arch }}/*.rcpt
+            slice-receipts/${{ matrix.os }}-${{ matrix.arch }}/*.tsv
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
