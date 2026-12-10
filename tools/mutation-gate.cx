@@ -859,10 +859,36 @@ static int mg_read_prep_id(const char *out_dir, char pid_out[32]) {
     return 0;
 }
 
+static void require_command_field(const char *command, const char *option) {
+    if (strpbrk(command, "\t\r\n")) die2("command-field-separator", option);
+}
+
+static int run_baseline_command(const char *dir, const char *command, char *out, int cap, int bound) {
+    char q[4096], spec[8192];
+    shq(q, sizeof q, command);
+    cx_fmt(spec, sizeof spec, "cd %s && exec setsid -w sh -c %s 2>&1", dir, q);
+    return sh(spec, out, cap, bound);
+}
+
+static int check_failed(const char *out, int rc, int *failures) {
+    int n = 0;
+    if (!rc || failures) {
+        while ((out = strstr(out, "failed=")) != 0) {
+            out += 7;
+            n = atoi(out);
+            if (n > 0) break;
+        }
+    }
+    if (failures) *failures = n > 0 ? n : 0;
+    return rc != 0 || n > 0;
+}
+
 static void prep(void) {
     char cmd[16384], q1[2048], q2[2048], q3[2048], out[8192], p[1024]; int rc, i, f;
     long t0 = sy_now_ms();
     if (!g_patch || !g_base || !g_nchk) die2("usage", "need --patch --base --check (--out optional)");
+    for (i = 0; i < g_nchk; i++) require_command_field(g_chk[i], "option=--check");
+    if (g_build_cmd) require_command_field(g_build_cmd, "option=--build");
     if (g_scope_product && !g_cov) die2("--scope product requires --coverage-check", "");
     if (g_scope_product && (!g_build_cmd || !g_build_cmd[0])) die2("--scope product requires --build", "");
     if (g_scope_product && !has_expect_fail()) die2("--scope product requires --expect-fail", "");
@@ -1003,26 +1029,24 @@ static void prep(void) {
     for (i = 0; i < g_n_noncx_prod; i++) {
         fprintf(stderr, "MG_WARN product non-.cx file has 0 mutants: %s\n", g_noncx_prod[i]);
     }
+    char slot[2064];
+    cx_fmt(slot, sizeof slot, "%s/slot-0", q3);
     if (g_build_cmd && g_build_cmd[0]) {
-        char qb[4096], sc[8192];
-        shq(qb, sizeof qb, g_build_cmd);
-        cx_fmt(sc, sizeof sc, "cd %s/slot-0 && exec setsid -w sh -c %s 2>&1", q3, qb);
-        rc = sh(sc, out, sizeof out, step_budget(55));
+        rc = run_baseline_command(slot, g_build_cmd, out, sizeof out, step_budget(55));
         printf("MG_BASELINE build rc=%d\n", rc);
         if (rc != 0) { fprintf(stderr, "%.2000s\n", out); die2("baseline build failed:", g_build_cmd); }
     }
     /* baseline: every check must be green on the unmutated patched tree */
     for (i = 0; i < g_nchk; i++) {
-        char sc[8192]; int failed;
-        { char qc[4096]; shq(qc, sizeof qc, g_chk[i]); cx_fmt(sc, sizeof sc, "cd %s/slot-0 && exec setsid -w sh -c %s 2>&1", q3, qc); }
-        rc = sh(sc, out, sizeof out, step_budget(g_baseline_timeout_s));
-        { const char *fp = strstr(out, "failed="); failed = fp ? atoi(fp + 7) : 0; }
+        rc = run_baseline_command(slot, g_chk[i], out, sizeof out, step_budget(g_baseline_timeout_s));
+        int failed;
+        int refused = check_failed(out, rc, &failed);
         printf("MG_BASELINE check=%d rc=%d failed=%d\n", i, rc, failed);
         if (rc == 124 || rc == 142 || rc == 137) {
             fprintf(stderr, "MG_BASELINE REFUSE timeout check=%d rc=%d cmd=%s\n", i, rc, g_chk[i]);
             die2("MG_BASELINE timeout:", g_chk[i]);
         }
-        if (rc != 0 || failed > 0) { fprintf(stderr, "%.2000s\n", out); die2("baseline check not green on patched tree:", g_chk[i]); }
+        if (refused) { fprintf(stderr, "%.2000s\n", out); die2("baseline check not green on patched tree:", g_chk[i]); }
     }
     /* harness self-test: the compile gate must reject a broken file, otherwise every mutant would be judged
        on a stale or unparsed tree (a non-waiting wrapper once made every rc 0) */
@@ -1051,7 +1075,7 @@ static void prep(void) {
             shq(qc, sizeof qc, g_chk[0]);
             cx_fmt(sc, sizeof sc, "cd %s/slot-0 && exec setsid -w sh -c %s 2>&1", q3, qc);
             rc = sh(sc, out, sizeof out, step_budget(55));
-            { const char *fp2 = strstr(out, "failed="); if (rc == 0 && fp2 && atoi(fp2 + 7) > 0) rc = 1; }
+            if (rc == 0 && check_failed(out, rc, 0)) rc = 1;
         }
         spit(fp, orig, on); mm_free(orig);
         if (rc < 0 || rc == 124 || rc >= 125) {
@@ -1079,12 +1103,6 @@ static void prep(void) {
 }
 
 /* ---------- worker ---------- */
-static int killed_by(const char *out, int rc) {
-    const char *p = out;
-    if (rc != 0) return 1;
-    while ((p = strstr(p, "failed=")) != 0) { if (atoi(p + 7) > 0) return 1; p += 7; }
-    return 0;
-}
 
 enum Quality { Q_SURVIVED, Q_WEAK, Q_UNKNOWN, Q_NAMED, Q_INVALID };
 static const char *quality_labels[] = {"SURVIVED", "KILL-weak", "UNKNOWN", "KILL-named", "INVALID"};
@@ -1118,6 +1136,7 @@ static int buf_has_infra(const char *b, size_t n) {
 
 static int quality_check(const char *out, int rc, int check) {
     if (rc < 0 || rc >= 124) return Q_UNKNOWN;
+    if (!check_failed(out, rc, 0)) return Q_SURVIVED;
     int named = 0, infrastructure = 0;
     for (const char *s = out; *s;) {
         const char *e = strchr(s, '\n');
@@ -1139,7 +1158,7 @@ static int quality_check(const char *out, int rc, int check) {
     }
     if (named) return Q_NAMED;
     if (rc > 1) return Q_UNKNOWN;
-    return killed_by(out, rc) ? Q_WEAK : Q_SURVIVED;
+    return Q_WEAK;
 }
 
 static void cstr_esc(char *dst, int cap, const char *src) {
@@ -1214,6 +1233,30 @@ static int mg_acquire_slot_lock(const char *slock) {
     return fd;
 }
 
+/* Prep accepts only a green baseline. Re-run the persisted commands on this
+ * clean slot before recording any mutant result, including in split workers. */
+static void worker_baseline(const char *dir) {
+    char out[8192], detail[128];
+    if (!g_nchk) die2("worker-baseline-missing-checks", "");
+    if (g_build_cmd && g_build_cmd[0]) {
+        require_command_field(g_build_cmd, "option=--build");
+        int rc = run_baseline_command(dir, g_build_cmd, out, sizeof out, 55);
+        if (rc) {
+            cx_fmt(detail, sizeof detail, "build expected_rc=0 got_rc=%d", rc);
+            die2("worker-baseline-mismatch", detail);
+        }
+    }
+    for (int i = 0; i < g_nchk; i++) {
+        require_command_field(g_chk[i], "option=--check");
+        int rc = run_baseline_command(dir, g_chk[i], out, sizeof out, 55);
+        int failed;
+        if (check_failed(out, rc, &failed)) {
+            cx_fmt(detail, sizeof detail, "check=%d expected_rc=0 got_rc=%d failed=%d", i, rc, failed);
+            die2("worker-baseline-mismatch", detail);
+        }
+    }
+}
+
 static void worker(void) {
     char p[1024], out_abs[1024], q3[2048], sd[1024], res[1024], slock[1024]; size_t n; char *tsv, *s, *e; int fd_rows = 0;
     load_conf();
@@ -1225,6 +1268,7 @@ static void worker(void) {
     cx_fmt(slock, sizeof slock, "%s/slot-%d.lock", g_out, g_slot);
     int lock_fd = mg_acquire_slot_lock(slock);
     cx_fmt(sd, sizeof sd, "%s/slot-%d", g_out, g_slot); shq(q3, sizeof q3, sd);
+    worker_baseline(q3);
     cx_fmt(p, sizeof p, "%s/mutants.tsv", g_out); tsv = slurp(p, &n); if (!tsv) die2("missing", p);
     cx_fmt(res, sizeof res, "%s/res-%d.tsv", g_out, g_slot);
     { char acc[1 << 15]; int ak = 0;
@@ -1335,7 +1379,7 @@ static void worker(void) {
                         quality = observation; quality_rc = rc; check_id = i;
                     }
                 }
-                if (!verdict && killed_by(out, rc)) { verdict = 1; first_kill_rc = rc; }
+                if (!verdict && check_failed(out, rc, 0)) { verdict = 1; first_kill_rc = rc; }
                 if (verdict && ((!(g_quality || g_scope_product)) || (!is_cov_row && quality == Q_NAMED) || (is_cov_row && g_scope_product && best_cov_rank == 4))) break;
             }
         }
@@ -1479,6 +1523,29 @@ static void dyn_app(DynBuf *d, const char *s, size_t n) {
     cp(d->b + d->len, (long)(d->cap - d->len), s, (long)n);
     d->len += n;
     d->b[d->len] = 0;
+}
+
+/* The receipt is often exported by itself. Keep the exact TSV bytes in one
+ * trailing field so command provenance survives without a second artifact. */
+static void write_mutation_receipt(const char *path, const char *prefix) {
+    char conf[1024];
+    size_t n;
+    cx_fmt(conf, sizeof conf, "%s/conf.tsv", g_out);
+    char *bytes = slurp(conf, &n);
+    if (!bytes || !n || n >= 16384) die2("receipt-conf-unreadable-or-too-long", conf);
+    size_t k = strlen(prefix);
+    char *row = mm_alloc((long)(k + 2 * n + 1));
+    const char *hex = "0123456789abcdef";
+    cp(row, (long)(k + 2 * n + 1), prefix, (long)k);
+    for (size_t i = 0; i < n; i++) {
+        unsigned int c = (unsigned char)bytes[i];
+        row[k++] = hex[c >> 4];
+        row[k++] = hex[c & 15];
+    }
+    row[k++] = '\n';
+    spit(path, row, k);
+    mm_free(row);
+    mm_free(bytes);
 }
 
 static int report(void) {
@@ -1696,11 +1763,11 @@ static int report(void) {
         const char *eff_base = g_conf_base[0] ? g_conf_base : (g_base ? g_base : "-");
         cx_fmt(rp, sizeof rp, "%s/mutation-receipt.tsv", g_out);
         cx_fmt(rbuf, sizeof rbuf,
-               "prep_id\tpatch_sha\tbase\tcheck_sha\tmutants\tkilled\tsurvived\tcompile_fail\tscore_adj\tadj_sha\tclass\tverdict\tmin\tmissing\tselection_weak\tguard_mutants\tguard_survived\n"
-               "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%.9f\t%s\t%s\t%s\t%.9f\t%d\t%d\t%d\t%d\n",
+               "prep_id\tpatch_sha\tbase\tcheck_sha\tmutants\tkilled\tsurvived\tcompile_fail\tscore_adj\tadj_sha\tclass\tverdict\tmin\tmissing\tselection_weak\tguard_mutants\tguard_survived\tconf_hex\n"
+               "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%.9f\t%s\t%s\t%s\t%.9f\t%d\t%d\t%d\t%d\t",
                cur_prep[0] ? cur_prep : "-", psha, eff_base, csha,
                N, K, S, C, sa, asha, g_class, verdict ? "FAIL" : "PASS", eff_min, missing, sel_weak, GN, GS);
-        spit(rp, rbuf, strlen(rbuf));
+        write_mutation_receipt(rp, rbuf);
     }
     if (g_scope_product && (md_K + md_S + md_L != md_N || md_C + md_D != md_F))
         die2("MUTATION_DIFF accounting mismatch", "");

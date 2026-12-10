@@ -55,6 +55,54 @@ static void quality_file(const char *relative, const char *body) {
         exit(2);
 }
 
+static void command_config_fixture(const char *entry) {
+    char script[4096], out[4096], path[1024], command[1024];
+    const char *values[] = {"o=$(printf x) || exit $?; printf '%s\n' \"$o\"",
+                            "printf '\r'", "printf '\t'"};
+    const char *names[] = {"prep-refuses-check-lf", "prep-refuses-check-cr", "prep-refuses-check-tab"};
+    for (int i = 0; i < 3; i++) {
+        if (ckk_shq(command, sizeof command, values[i])) exit(2);
+        cx_fmt(script, sizeof script, "%s prep --repo '%s/cov-repo' --base HEAD --patch '%s/long.patch' "
+               "--out '%s/bad-command-%d' --par 1 --max 1 --check %s 2>&1", entry, T, T, T, i, command);
+        int rc = ckk_sh_t("check-mutation-gate", script, out, sizeof out, 15);
+        cx_fmt(path, sizeof path, "%s/bad-command-%d/conf.tsv", T, i);
+        ck(rc == 2 && ckk_has(out, sizeof out, "REFUSE command-field-separator option=--check") &&
+           sy_exists(path) == 0, names[i]);
+        printf("COMMAND_CONFIG %s rc=%d\n", names[i], rc);
+        puts(out);
+    }
+    cx_fmt(script, sizeof script, "%s prep --repo '%s/cov-repo' --base HEAD --patch '%s/long.patch' "
+           "--out '%s/bad-build' --par 1 --max 1 --check true --build 'printf x\ntrue' 2>&1", entry, T, T, T);
+    int rc = ckk_sh_t("check-mutation-gate", script, out, sizeof out, 15);
+    cx_fmt(path, sizeof path, "%s/bad-build/conf.tsv", T);
+    ck(rc == 2 && ckk_has(out, sizeof out, "REFUSE command-field-separator option=--build") &&
+       sy_exists(path) == 0, "prep-refuses-build-lf");
+    puts(out);
+    cx_fmt(script, sizeof script, "mkdir -p '%s/bad-worker/m' && ln -s '%s/slot-0' '%s/bad-worker/slot-0'", T, T, T);
+    if (ckk_sh_t("check-mutation-gate", script, out, sizeof out, 10)) exit(2);
+    quality_file("bad-worker/conf.tsv", "par\t1\ncheck\to=$(printf x) || exit $?; printf '%s\n' \"$o\"\n");
+    quality_file("bad-worker/mutants.tsv", "0\tprobe.c\t1\tint\tregistered\n");
+    quality_file("bad-worker/m/0.line", "int main(void) { return 1; }");
+    cx_fmt(script, sizeof script, "%s worker --out '%s/bad-worker' --slot 0 --mutants 0..0 2>&1", entry, T);
+    rc = ckk_sh_t("check-mutation-gate", script, out, sizeof out, 15);
+    cx_fmt(path, sizeof path, "%s/bad-worker/res-0.tsv", T);
+    ck(rc == 2 && ckk_has(out, sizeof out, "REFUSE worker-baseline-mismatch check=0 expected_rc=0 got_rc=2") &&
+       sy_exists(path) == 0, "worker-refuses-truncated-command-before-scoring");
+    printf("COMMAND_CONFIG worker-truncated-check rc=%d\n", rc);
+    puts(out);
+    quality_file("bad-worker/conf.tsv", "par\t1\nbuild\tfalse\ncheck\ttrue\n");
+    rc = ckk_sh_t("check-mutation-gate", script, out, sizeof out, 15);
+    ck(rc == 2 && ckk_has(out, sizeof out, "REFUSE worker-baseline-mismatch build expected_rc=0 got_rc=1") &&
+       sy_exists(path) == 0, "worker-refuses-bad-build-before-scoring");
+    puts(out);
+    quality_file("bad-worker/conf.tsv", "par\t1\ncheck\techo 'failed=0 failed=1'\n");
+    rc = ckk_sh_t("check-mutation-gate", script, out, sizeof out, 15);
+    int refused = rc == 2 && ckk_has(out, sizeof out, "REFUSE worker-baseline-mismatch check=0 expected_rc=0 got_rc=0 failed=1") &&
+                  sy_exists(path) == 0;
+    ck(refused, "worker-refuses-later-failed-assertions-with-zero-rc");
+    if (!refused) puts(out);
+}
+
 static int quality_fixture(const char *native) {
     char script[4096], out[4096], data[1024], path[1024];
     char quoted[1024];
@@ -62,7 +110,7 @@ static int quality_fixture(const char *native) {
     const char *entry = native ? quoted : "sh ./unisacc.com tools/mutation-gate.cx --";
     cx_fmt(script, sizeof script, "mkdir -p '%s'/slot-0 '%s'/m && cp ./unisacc.com '%s'/slot-0/", T, T, T);
     if (ckk_sh_t("check-mutation-gate", script, out, sizeof out, 10)) return 2;
-    quality_file("slot-0/probe.c", "int main(void) { return 0; }\n");
+    quality_file("slot-0/probe.c", "int main(void) { return 9; }\n");
     quality_file("slot-0/check.sh",
                  "#!/bin/sh\n"
                  "if grep -q 'return 0;' probe.c; then printf 'FAIL deliberate\n'; exit 1; fi\n"
@@ -87,7 +135,7 @@ static int quality_fixture(const char *native) {
         cx_fmt(path, sizeof path, "m/%d.line", i);
         if (i == 10) quality_file(path, "@@ deliberately broken @@");
         else {
-            cx_fmt(data, sizeof data, "int main(void) { return %d; }", i);
+            cx_fmt(data, sizeof data, "int main(void) { return %d; }", i == 0 ? 9 : i);
             quality_file(path, data);
         }
     }
@@ -140,6 +188,10 @@ static int quality_fixture(const char *native) {
     rc = ckk_sh_t("check-mutation-gate", script, out, sizeof out, 10);
     ck(rc == 0 && ckk_has(out, sizeof out, "missing=0") && ckk_has(out, sizeof out, "verdict=PASS") &&
        sy_exists(path) == 1, "quality-no-discovered-function-is-complete");
+    cx_fmt(data, sizeof data, "cut -f18 '%s/mutation-receipt.tsv' > '%s/receipt-conf.hex' && "
+           "{ printf 'conf_hex\\n'; od -An -v -tx1 '%s/conf.tsv' | tr -d ' \\n'; printf '\\n'; } | "
+           "cmp - '%s/receipt-conf.hex'", T, T, T, T);
+    ck(ckk_sh_t("check-mutation-gate", data, out, sizeof out, 10) == 0, "quality-receipt-retains-exact-conf");
     quality_file("conf.tsv", "par\t1\ncov\t1\n"
                  "patch_sha\t0000000000000000000000000000000000000000000000000000000000000000\n"
                  "check\tsh check.sh\n");
@@ -199,6 +251,7 @@ static int quality_fixture(const char *native) {
     ck(rc == 2 && ckk_has(out, sizeof out, "no mutant") && !ckk_has(out, sizeof out, "verdict=INCOMPLETE") &&
        table_conf && strstr(table_conf, "\ncov_unemitted\t0\n"), "quality-real-prep-table-only-no-mutant");
     if (table_conf) free(table_conf);
+    command_config_fixture(entry);
     return 0;
 }
 
