@@ -1,0 +1,250 @@
+/* Audit production coverage in build/contracts.tsv. Baselines describe gaps, not passes.
+ * The Linux pilot traces the actual registered batch rather than scanning its source.
+ * Run from the repository root: check-contracts.cx -- [TABLE BASELINE].
+ * A fact-literal row uses artifact=TSV, exec=first-column key and assertion=SHA256
+ * of matching rows (including line terminators, in file order). `--digest TSV KEY`
+ * reports that identity; it never refreshes a pin or asserts fixture correctness. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use sys.sha
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.outfmt
+#pragma cx use text.text
+
+static const char *table_header = "id\tartifact\tguarantee\tproducer\tconsumer\tbatch\texec\tassertion\tstatus";
+static const char *baseline_header = "id\tstatus\tartifact\tproducer\treason";
+static char root[4096], scratch[4096], launcher[4400];
+static struct { const char *id, *status, *artifact, *producer; int used; } gaps[64];
+static const char *ids[64];
+static int ngap, nrow, passed, known, recorded, failed;
+static long end_ms;
+
+/* The file bytes stay alive until all their borrowed fields have been used. */
+static char *load(const char *path, const char *header) {
+    sy_stat_t st;
+    if (sy_stat(path, &st) || st.kind != 'f' || st.size < 1 || st.size > 262144) return 0;
+    size_t n;
+    char *data = cx_read(path, &n);
+    if (!data) return 0;
+    char *nl = strchr(data, '\n');
+    if (!nl || strlen(data) != n || data[n - 1] != '\n') { free(data); return 0; }
+    *nl = 0;
+    if (!tx_eqz(data, header)) { free(data); return 0; }
+    return data;
+}
+
+static int fields(char **next, char **v, int n) {
+    char *p = *next;
+    char *nl = strchr(p, '\n');
+    if (!nl) return 0;
+    *nl = 0;
+    *next = nl + 1;
+    for (int i = 0; i < n; i++) {
+        char *sep = strchr(p, '\t');
+        if ((sep != 0) != (i + 1 < n) || !*p || sep == p) return 0;
+        v[i] = p;
+        if (sep) { *sep = 0; p = sep + 1; }
+    }
+    return 1;
+}
+
+static int token(const char *p, int path) {
+    if (!*p || *p == '/' || strstr(p, "..")) return 0;
+    for (; *p; p++) {
+        int c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '-' || c == '.' || (path && c == '/')) continue;
+        return 0;
+    }
+    return 1;
+}
+
+static int baseline(char *p) {
+    while (*p) {
+        char *v[5];
+        if (ngap == 64 || !fields(&p, v, 5) || !token(v[0], 0) ||
+            (!tx_eqz(v[1], "manual") && !tx_eqz(v[1], "unverified") && !tx_eqz(v[1], "fact-literal"))) return 0;
+        for (int i = 0; i < ngap; i++) if (tx_eqz(gaps[i].id, v[0])) return 0;
+        gaps[ngap].id = v[0]; gaps[ngap].status = v[1];
+        gaps[ngap].artifact = v[2]; gaps[ngap++].producer = v[3];
+    }
+    return 1;
+}
+
+static int known_gap(char **v) {
+    for (int i = 0; i < ngap; i++) {
+        if (!tx_eqz(gaps[i].id, v[0]) || !tx_eqz(gaps[i].status, v[8]) ||
+            !tx_eqz(gaps[i].artifact, v[1]) || !tx_eqz(gaps[i].producer, v[3])) continue;
+        gaps[i].used = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int has_assertion(const char *body, const char *line) {
+    size_t n = strlen(line);
+    for (const char *p = body; *p;) {
+        const char *nl = strchr(p, '\n');
+        if (!nl) return 0;
+        if ((size_t)(nl - p) == n && !memcmp(p, line, n)) return 1;
+        p = nl + 1;
+    }
+    return 0;
+}
+
+static int trace_exec(const char *path, const char *producer) {
+    sy_stat_t st;
+    if (sy_stat(path, &st) || st.kind != 'f' || st.size <= 0 || st.size > 1048576) return 0;
+    size_t n;
+    char *trace = cx_read(path, &n);
+    if (!trace) return 0;
+    char prefix[4500];
+    int found = 0;
+    if (!cx_fmt(prefix, sizeof prefix, "execve(\"%s/%s\", [", root, producer)) {
+        size_t m = strlen(prefix);
+        char *p = trace;
+        while (*p) {
+            char *nl = strchr(p, '\n');
+            if (!nl) break;
+            /* strace -f -o prefixes each syscall with its numeric PID. */
+            while (*p >= '0' && *p <= '9') p++;
+            while (*p == ' ') p++;
+            if (nl - p >= (long)m + 3 && !strncmp(p, prefix, m) && !memcmp(nl - 3, "= 0", 3)) {
+                found = 1; break;
+            }
+            p = nl + 1;
+        }
+    }
+    free(trace);
+    return found;
+}
+
+static const char *run_batch(char **v) {
+    char parent[4400], trace[4400], assertion[256], why[256];
+    if (cx_fmt(parent, sizeof parent, "%s/%s", scratch, v[0]) ||
+        cx_fmt(trace, sizeof trace, "%s/%s.trace", scratch, v[0]) ||
+        cx_fmt(assertion, sizeof assertion, "PASS\t%s", v[7]) || sy_mkdir(parent, 0700)) return "batch-setup";
+    char *av[] = {"strace", "-f", "-qq", "-s", "4096", "-e", "trace=execve", "-o", trace, "--",
+                  "sh", launcher, "tests/run-batch.cx", "--", root, parent, v[5], 0};
+    char *env[] = {"UNISACC_BATCH_TIMES=off", "UNISACC_TABLES=", 0};
+    np_result r = {0};
+    long remaining = (end_ms - sy_now_ms()) / 1000;
+    if (remaining < 1) return "audit-deadline";
+    if (remaining > 35) remaining = 35;
+    const char *problem = 0;
+    if (np_run(av, root, env, (int)remaining, &r, why, sizeof why) || r.rc || !r.out ||
+        !of_find_batch_run(r.out, (long)r.outn, v[5], "PASS")) problem = "batch-not-pass";
+    else if (!trace_exec(trace, v[6])) problem = "producer-not-executed";
+    else if (!has_assertion(r.out, assertion)) problem = "contract-not-asserted";
+    if (problem && r.out && *r.out) sy_eprintf("CONTRACT_BATCH id=%s\n%s", v[5], r.out);
+    if (problem && r.err && *r.err) sy_eprintf("%s", r.err);
+    np_free(&r);
+    return problem;
+}
+
+static int fact_digest(const char *path, const char *key, char out[65]) {
+    sy_stat_t st;
+    if (!token(path, 1) || !token(key, 0) || sy_stat(path, &st) ||
+        st.kind != 'f' || st.size <= 0 || st.size > 1048576) return 0;
+    size_t n;
+    char *raw = cx_read(path, &n);
+    if (!raw) return 0;
+    np_buf selection = {0};
+    size_t kn = strlen(key);
+    int valid = strlen(raw) == n && n && raw[n - 1] == '\n';
+    for (const char *p = raw; valid && *p;) {
+        const char *nl = strchr(p, '\n');
+        if (nl - p > (long)kn && p[kn] == '\t' && !memcmp(p, key, kn)) np_put(&selection, p, (size_t)(nl + 1 - p));
+        p = nl + 1;
+    }
+    int ok = valid && selection.n;
+    if (ok && sy_sha256_hex(selection.p, (long)selection.n, out)) cx_sha256_hex(selection.p, selection.n, out);
+    free(selection.p); free(raw);
+    return ok;
+}
+
+static int digest_shape(const char *s) {
+    if (strlen(s) != 64) return 0;
+    for (; *s; s++) if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f'))) return 0;
+    return 1;
+}
+
+static int report_known(char **v, const char *reason) {
+    if (!known_gap(v)) return 0;
+    known++;
+    sy_printf("CONTRACT KNOWN_RED id=%s reason=%s\n", v[0], reason);
+    return 1;
+}
+
+static int contract_rows(char *p) {
+    while (*p) {
+        char *v[9];
+        if (nrow == 64 || !fields(&p, v, 9) || !token(v[0], 0)) return 0;
+        for (int i = 0; i < nrow; i++) if (tx_eqz(ids[i], v[0])) return 0;
+        ids[nrow++] = v[0];
+        const char *reason = 0;
+        if (tx_eqz(v[8], "check")) {
+            if (!token(v[5], 0) || tx_eqz(v[5], "NONE") || tx_eqz(v[5], "MANUAL") ||
+                !strchr(v[6], '/') || !token(v[6], 1) || !token(v[7], 0) || tx_eqz(v[3], "-")) return 0;
+            reason = run_batch(v);
+        } else if (tx_eqz(v[8], "fact-literal")) {
+            if (!tx_eqz(v[5], "NONE") || !digest_shape(v[7])) return 0;
+            char sha[65];
+            if (!fact_digest(v[1], v[6], sha)) reason = "fact-input-unavailable";
+            else if (!tx_eqz(sha, v[7])) reason = "fact-digest-changed";
+            else if (report_known(v, "fact-literal-pinned")) continue;
+            else reason = "unregistered-fact-literal";
+        } else if (tx_eqz(v[8], "fact-derived")) {
+            if (!token(v[5], 0) || tx_eqz(v[5], "NONE") || tx_eqz(v[5], "MANUAL") || !tx_eqz(v[7], "-")) return 0;
+            char sha[65];
+            if (!fact_digest(v[1], v[6], sha)) reason = "fact-input-unavailable";
+            else {
+                recorded++;
+                sy_printf("CONTRACT RECORDED id=%s batch=%s verification=separate-batch\n", v[0], v[5]);
+                continue;
+            }
+        } else {
+            const char *type = tx_eqz(v[8], "manual") ? "MANUAL" : tx_eqz(v[8], "unverified") ? "NONE" : 0;
+            if (!type || !tx_eqz(v[5], type) || !tx_eqz(v[6], "-") || !tx_eqz(v[7], "-")) return 0;
+            reason = tx_eqz(type, "NONE") ? "no-real-producer-test" : "manual-producer";
+            if (report_known(v, reason)) continue;
+        }
+        if (reason) { failed++; sy_printf("CONTRACT FAIL id=%s reason=%s\n", v[0], reason); }
+        else { passed++; sy_printf("CONTRACT PASS id=%s batch=%s exec=%s\n", v[0], v[5], v[6]); }
+    }
+    return nrow > 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && tx_eqz(argv[1], "--digest")) {
+        char sha[65];
+        if (!fact_digest(argv[2], argv[3], sha)) { sy_eprintf("CHECK_CONTRACTS REFUSE fact-input-unavailable\n"); return 2; }
+        sy_printf("%s\n", sha);
+        return 0;
+    }
+    if (argc != 1 && argc != 3) { sy_eprintf("usage: check-contracts [TABLE BASELINE] | --digest TSV KEY\n"); return 2; }
+    char *table = load(argc == 3 ? argv[1] : "build/contracts.tsv", table_header);
+    char *allow = load(argc == 3 ? argv[2] : "tests/contracts-baseline.tsv", baseline_header);
+    const char *tmp = sy_tmpdir();
+    if (!table || !allow || !baseline(allow + strlen(allow) + 1) ||
+        sy_cwd(root, sizeof root) < 0 || strchr(root, '"') || strchr(root, '\\') ||
+        cx_fmt(launcher, sizeof launcher, "%s/%s", root, "unisacc.com") || !tmp ||
+        sy_mkdtemp(tmp, "unisacc-affected-contracts-", scratch, sizeof scratch)) {
+        sy_eprintf("CHECK_CONTRACTS REFUSE table-or-work-directory\n");
+        free(table); free(allow); return 2;
+    }
+    end_ms = sy_now_ms() + 65000;
+    int valid = contract_rows(table + strlen(table) + 1);
+    for (int i = 0; i < ngap; i++) if (!gaps[i].used) {
+        failed++;
+        sy_printf("CONTRACT FAIL id=%s reason=stale-baseline\n", gaps[i].id);
+    }
+    if (cx_rmtree(scratch)) { failed++; sy_eprintf("CONTRACT FAIL reason=scratch-cleanup\n"); }
+    free(table); free(allow);
+    if (!valid) { sy_eprintf("CHECK_CONTRACTS REFUSE invalid-contract-table\n"); return 2; }
+    sy_printf("CHECK_CONTRACTS\trows=%d\tpass=%d\tknown_red=%d\trecorded=%d\tfail=%d\n", nrow, passed, known, recorded, failed);
+    return failed ? 1 : 0;
+}
