@@ -7,6 +7,7 @@
 #pragma unisa use cxlib.netpack
 #pragma unisa use cxlib.die
 #pragma unisa use cxlib.toolprep
+#pragma cx use cxlib.limits
 
 #define REFUSAL_LINE "s9-nightly: REFUSE output: not-session-root"
 #define REFUSAL_DETAIL "extra refusal detail"
@@ -33,18 +34,42 @@ static int runv(char **v, const char *cwd, int sec, char *out, int cap) {
     return rc;
 }
 
-int main(int argc, char **argv) {
+enum { FIXTURE_OWNED_OK = 19 };
+
+static int fixture_owned(const char *root, const char *mode, int seconds, int timeout_test) {
+    char dir[4400], launcher[4400], tool[4400], clone[4400];
+    if (cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", root) ||
+        cx_fmt(tool, sizeof tool, "%s/tools/check-s9-nightly-run.cx", root) ||
+        cx_fmt(dir, sizeof dir, "%s/s9nr-XXXXXX", sy_tmpdir()) || !mkdtemp(dir)) die("tmpdir");
+    char *worker[] = {"sh", launcher, tool, "--", "--worker-dir", dir, (char *)mode, 0};
+    char *stall[] = {"sh", "-c", "mkdir \"$1/clone\" && exec sleep 10", "fixture", dir, 0};
+    np_result child = {0};
+    int transport = np_run(timeout_test ? stall : worker, root, 0, seconds, &child, why, sizeof why);
+    if (child.out) fputs(child.out, stdout);
+    if (child.err) fputs(child.err, stderr);
+    int timed = transport && strstr(why, "timed out");
+    int rc = transport ? 1 : child.rc;
+    np_free(&child);
+    int created = !cx_fmt(clone, sizeof clone, "%s/clone", dir) && sy_exists(clone) == 1;
+    char *cleanup[] = {"rm", "-rf", "--", dir, 0};
+    sy_stat_t st;
+    int clean = runv(cleanup, root, 5, 0, 0) == 0 && sy_stat(dir, &st) == -ENOENT;
+    ck(clean && (!timeout_test || (timed && created)),
+       timeout_test ? "timeout-clone-removed" : "fixture-clone-removed");
+    int ok = clean && (timeout_test ? timed && created : rc == 0);
+    return ok ? FIXTURE_OWNED_OK : 1;
+}
+
+static int fixture_worker(const char *am, const char *owned_dir) {
     /* 模式: neg=拒绝检查; pass=假 PASS 跑; fail=假 FAIL 跑; 无参=neg+pass。
      * 各模式单独批次:公共准备(克隆/编译假 s9)后每次假跑约 25s,合并在 s9 并行 wave 下超 55s。 */
-    const char *am = argc == 2 ? argv[1] : "";
     int fm = !strcmp(am, "fail"), neg = !*am || !strcmp(am, "neg"), pass = !*am || !strcmp(am, "pass");
-    if (argc > 2 || (argc == 2 && !fm && !neg && !pass) || (argc == 2 && !*am)) die("usage: [neg|pass|fail]");
     char root[4096], dir[4400], org[4400], cl[4400], ev[4400], fake[4400], src[4400], com[4400], tool[4400], logp[4400], idx[4400], buf[8000], nr[4400], nocl[4400];
     char *v[24];
     int rc;
     size_t n;
     if (sy_realpath(".", root, sizeof root) < 0) die("cwd");
-    if (cx_fmt(dir, sizeof dir, "%s/s9nr-XXXXXX", sy_tmpdir()) || !mkdtemp(dir)) die("tmpdir");
+    if (cx_fmt(dir, sizeof dir, "%s", owned_dir)) die("worker-dir");
     if (cx_fmt(org, sizeof org, "%s/origin", dir) || cx_fmt(cl, sizeof cl, "%s/clone", dir) ||
         cx_fmt(ev, sizeof ev, "%s/evidence", dir) || cx_fmt(fake, sizeof fake, "%s/fake.bin", dir) ||
         cx_fmt(src, sizeof src, "%s/tests/fixtures/s9-nightly-fake.cx", root) ||
@@ -200,6 +225,49 @@ int main(int argc, char **argv) {
     unsetenv("S9_FAKE_FAIL");
     }
     printf("check-s9-nightly-run failed=%d\n", failed);
-    if (!failed) printf("S9_NIGHTLY_RUN_OK\n");
     return failed ? 1 : 0;
+}
+
+static void fixture_supervisor_refuses_failed_worker(const char *root) {
+    char dir[4400], shim[4400], launcher[4400], source[4400];
+    const char stub[] = "printf 'S9_FIXTURE_WORKER_EXIT_7\\n' >&2\nexit 7\n";
+    if (cx_fmt(dir, sizeof dir, "%s/s9nr-status-XXXXXX", sy_tmpdir()) || !mkdtemp(dir))
+        die("supervisor-status-dir");
+    int prepared = !cx_fmt(shim, sizeof shim, "%s/unisacc.com", dir) &&
+                   !cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", root) &&
+                   !cx_fmt(source, sizeof source, "%s/tools/check-s9-nightly-run.cx", root) &&
+                   cx_write(shim, stub, sizeof stub - 1) == 0;
+    char *v[] = {"sh", launcher, source, "--", "fail", 0};
+    np_result child = {0};
+    int transport = prepared ? np_run(v, dir, 0, 12, &child, why, sizeof why) : -1;
+    int ok = !transport && child.rc == 1 && child.err && strstr(child.err, "S9_FIXTURE_WORKER_EXIT_7") &&
+             child.out && strstr(child.out, "PASS\tcheck-s9-nightly-run.fixture-clone-removed") &&
+             !strstr(child.out, "S9_NIGHTLY_RUN_OK");
+    ck(ok, "supervisor-propagates-worker-failure");
+    np_free(&child);
+    char *cleanup[] = {"rm", "-rf", "--", dir, 0};
+    if (runv(cleanup, root, 5, 0, 0)) die("supervisor-status-cleanup");
+    /* This observer must not return through the supervisor status it checks. */
+    if (!ok) tool_die("check-s9-nightly-run", "supervisor-propagates-worker-failure", 0, 1);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--worker-dir")) return fixture_worker(argv[3], argv[2]);
+    const char *mode = argc == 2 ? argv[1] : "";
+    if (argc > 2 || (argc == 2 && strcmp(mode, "neg") && strcmp(mode, "pass") && strcmp(mode, "fail")))
+        die("usage: [neg|pass|fail]");
+    char root[4096];
+    if (sy_realpath(".", root, sizeof root) < 0) die("cwd");
+    int budget = (int)lm_get("batch.budget", 0);
+    if (budget <= 5) die("batch.budget");
+    int rc = fixture_owned(root, mode, budget - 5, 0) != FIXTURE_OWNED_OK;
+    if (!strcmp(mode, "neg")) {
+        if (fixture_owned(root, mode, 2, 1) != FIXTURE_OWNED_OK) rc = 1;
+        fixture_supervisor_refuses_failed_worker(root);
+    }
+    if (rc) {
+        return 1;
+    }
+    puts("S9_NIGHTLY_RUN_OK");
+    return 0;
 }
