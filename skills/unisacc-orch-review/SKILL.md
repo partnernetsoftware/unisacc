@@ -66,6 +66,9 @@ description: 对执行者交付做对抗复核并裁决能否落库时调用;覆
 - 跑 `tools/affected.cx --files ... --run` 选出的批次。
 - 改过的每个 .cx 用已装产品实编一遍。
 - 涉及 register 的跑冷环境 33 秒门。
+- 变异证据须 CONF_HEX_MATCH=yes 且门在 7bcacc54 或之后;检查回显子进程 failed=N 行会使门拒绝;手选命名变异不是门的选择。
+- "symbol not declared" 不算行为先红。
+- 检查迁移到新 helper 可能打破 headers=tree 编译(签名池 8192):接受前跑该检查全部登记批次。
 
 ## (8) 裁决格式
 
