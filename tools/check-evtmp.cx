@@ -1,0 +1,226 @@
+/* tools/check-evtmp.cx -- unit check for tools/cxlib/evtmp.cx.
+ * Covers:
+ *   1. PASS (verdict=0): temp dir removed, no evidence dir created, no EVIDENCE line.
+ *   2. FAIL (verdict=1, <= 50 MB): moved to $HOME/.cache/unisacc/evidence/<batch>/<runid>/, EVIDENCE line printed.
+ *   3. FAIL (verdict=1, > 50 MB): trimmed to *.out, *.err, *.tsv, conf.tsv only, big.bin dropped.
+ *   4. FAIL (verdict=1, cross-device /dev/shm -> HOME): rename fails, copies small files (<= 1 MB) only.
+ */
+#pragma cx use cxlib.evtmp
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.io
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+static void ck_i(const char *name, int got, int want) {
+    if (got == want) {
+        g_pass++;
+        sy_printf("PASS\tcheck-evtmp.%s\n", name);
+    } else {
+        g_fail++;
+        sy_printf("FAIL\tcheck-evtmp.%s\texpected=%d\tgot=%d\n", name, want, got);
+    }
+}
+
+static long find_sub(const char *hay, size_t hn, const char *needle, size_t nn) {
+    if (nn == 0 || nn > hn) return -1;
+    for (size_t i = 0; i + nn <= hn; i++) {
+        if (mm_cmp(hay + i, needle, nn) == 0) return (long)i;
+    }
+    return -1;
+}
+
+static int parse_ev_path(const char *out, size_t n, char *dst, size_t cap) {
+    const char *pfx = "EVIDENCE\tpath=";
+    size_t pl = tx_len(pfx, 32);
+    long pos = find_sub(out, n, pfx, pl);
+    if (pos < 0) return -1;
+    size_t s = (size_t)pos + pl;
+    size_t e = s;
+    while (e < n && out[e] != '\n' && out[e] != '\r') e++;
+    if (e <= s || e - s >= cap) return -1;
+    mm_copy(dst, cap, out + s, e - s);
+    dst[e - s] = 0;
+    return 0;
+}
+
+static int run_sub(const char *home, const char *mode, const char *arg1, char *out, size_t cap) {
+    char cmd[4096];
+    if (cx_fmt(cmd, sizeof cmd,
+               "HOME='%s' sh ./unisacc.com tools/check-evtmp.cx -- --sub '%s' '%s' 2>&1",
+               home, mode, arg1 ? arg1 : "")) return -1;
+    char *av[] = {"sh", "-c", cmd, 0};
+    char *o = 0;
+    size_t on = 0;
+    int rc = cx_runv_timeout(av, 40, &o, &on);
+    if (cap > 0) {
+        size_t m = o ? on : 0;
+        if (m >= cap) m = cap - 1;
+        if (m) mm_copy(out, cap, o, m);
+        out[m] = 0;
+    }
+    if (o) mm_free(o);
+    return rc;
+}
+
+static int streq(const char *a, const char *b) {
+    size_t i = 0;
+    while (a[i] && b[i] && a[i] == b[i]) i++;
+    return a[i] == b[i];
+}
+
+static int do_sub(const char *mode, const char *arg1) {
+    if (streq(mode, "pass")) {
+        char d[4096];
+        if (ev_open("b-pass", d, sizeof d) != 0) return 2;
+        char f[4096];
+        if (cx_fmt(f, sizeof f, "%s/a.out", d)) return 2;
+        if (sy_write_file(f, "ok\n", 3, 0644) != 0) return 2;
+        int rc = ev_close(d, "b-pass", 0);
+        sy_printf("DIR\t%s\n", d);
+        return rc ? 3 : 0;
+    }
+    if (streq(mode, "fail-small")) {
+        char d[4096];
+        if (ev_open("b-fail", d, sizeof d) != 0) return 2;
+        char f1[4096], f2[4096];
+        if (cx_fmt(f1, sizeof f1, "%s/c2c.out", d)) return 2;
+        if (cx_fmt(f2, sizeof f2, "%s/note.txt", d)) return 2;
+        if (sy_write_file(f1, "child-log\n", 10, 0644) != 0) return 2;
+        if (sy_write_file(f2, "extra\n", 6, 0644) != 0) return 2;
+        int rc = ev_close(d, "b-fail", 1);
+        sy_printf("DIR\t%s\n", d);
+        return rc ? 3 : 0;
+    }
+    if (streq(mode, "fail-trim")) {
+        char d[4096];
+        if (ev_open("b-trim", d, sizeof d) != 0) return 2;
+        char f[4096];
+        const char *keeps[] = {"keep.out", "keep.err", "keep.tsv", "conf.tsv"};
+        for (int i = 0; i < 4; i++) {
+            if (cx_fmt(f, sizeof f, "%s/%s", d, keeps[i])) return 2;
+            if (sy_write_file(f, "k\n", 2, 0644) != 0) return 2;
+        }
+        char big[4096];
+        if (cx_fmt(big, sizeof big, "%s/big.bin", d)) return 2;
+        char *tav[] = {"truncate", "-s", "53477376", big, 0};
+        char *to = 0; size_t tn = 0;
+        int trc = cx_runv_timeout(tav, 20, &to, &tn);
+        if (to) mm_free(to);
+        if (trc != 0) return 4;
+        int rc = ev_close(d, "b-trim", 1);
+        sy_printf("DIR\t%s\n", d);
+        return rc ? 3 : 0;
+    }
+    if (streq(mode, "fail-xdev")) {
+        if (!arg1 || !arg1[0]) return 2;
+        int rc = ev_close(arg1, "b-xdev", 1);
+        return rc ? 3 : 0;
+    }
+    if (streq(mode, "fail-empty-batch")) {
+        char d[4096];
+        if (ev_open("", d, sizeof d) != 0) return 2;
+        int rc = ev_close(d, "", 1);
+        return rc ? 3 : 0;
+    }
+    if (streq(mode, "fail-sanitize")) {
+        char d[4096];
+        if (ev_open("a0/bad", d, sizeof d) != 0) return 2;
+        int rc = ev_close(d, "a0/bad", 1);
+        return rc ? 3 : 0;
+    }
+    return 2;
+}
+
+static int file_exists(const char *dir, const char *rel) {
+    char p[4096];
+    if (cx_fmt(p, sizeof p, "%s/%s", dir, rel)) return 0;
+    return sy_exists(p) == 1 ? 1 : 0;
+}
+
+static void rm_rf(const char *dir) {
+    char *av[] = {"rm", "-rf", "--", (char *)dir, 0};
+    char *o = 0; size_t n = 0;
+    cx_runv_timeout(av, 30, &o, &n);
+    if (o) mm_free(o);
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 3 && streq(argv[1], "--sub")) {
+        return do_sub(argv[2], argc >= 4 ? argv[3] : "");
+    }
+
+    char fake_home[4096];
+    if (sy_mkdtemp("/tmp", "evtmp-home-", fake_home, (int)sizeof fake_home) < 0) return 2;
+
+    char out[8192], evpath[4096];
+
+    /* 1. PASS removes dir, no evidence dir, no EVIDENCE line */
+    int rc1 = run_sub(fake_home, "pass", "", out, sizeof out);
+    ck_i("pass-rc", rc1, 0);
+    ck_i("pass-no-evidence-line", parse_ev_path(out, tx_len(out, sizeof out), evpath, sizeof evpath) < 0 ? 1 : 0, 1);
+    ck_i("pass-no-evidence-dir", file_exists(fake_home, ".cache/unisacc/evidence/b-pass"), 0);
+
+    /* 2. FAIL <= 50 MB moves dir and prints EVIDENCE */
+    int rc2 = run_sub(fake_home, "fail-small", "", out, sizeof out);
+    ck_i("fail-small-rc", rc2, 0);
+    int has2 = parse_ev_path(out, tx_len(out, sizeof out), evpath, sizeof evpath) == 0 ? 1 : 0;
+    ck_i("fail-small-evidence-line", has2, 1);
+    ck_i("fail-small-batch-dir", has2 && find_sub(evpath, tx_len(evpath, sizeof evpath), "/evidence/b-fail/", 17) >= 0 ? 1 : 0, 1);
+    ck_i("fail-small-keeps-out", has2 ? file_exists(evpath, "c2c.out") : 0, 1);
+    ck_i("fail-small-keeps-txt", has2 ? file_exists(evpath, "note.txt") : 0, 1);
+
+    /* 2b. Empty batch -> unknown, bad chars -> sanitized */
+    int rc2e = run_sub(fake_home, "fail-empty-batch", "", out, sizeof out);
+    ck_i("fail-empty-batch-rc", rc2e, 0);
+    int has2e = parse_ev_path(out, tx_len(out, sizeof out), evpath, sizeof evpath) == 0 ? 1 : 0;
+    ck_i("fail-empty-batch-dir", has2e && find_sub(evpath, tx_len(evpath, sizeof evpath), "/evidence/unknown/", 18) >= 0 ? 1 : 0, 1);
+
+    int rc2s = run_sub(fake_home, "fail-sanitize", "", out, sizeof out);
+    ck_i("fail-sanitize-rc", rc2s, 0);
+    int has2s = parse_ev_path(out, tx_len(out, sizeof out), evpath, sizeof evpath) == 0 ? 1 : 0;
+    ck_i("fail-sanitize-dir", has2s && find_sub(evpath, tx_len(evpath, sizeof evpath), "/evidence/a0_bad/", 17) >= 0 ? 1 : 0, 1);
+
+    /* 3. FAIL > 50 MB trims to *.out *.err *.tsv conf.tsv */
+    int rc3 = run_sub(fake_home, "fail-trim", "", out, sizeof out);
+    ck_i("fail-trim-rc", rc3, 0);
+    int has3 = parse_ev_path(out, tx_len(out, sizeof out), evpath, sizeof evpath) == 0 ? 1 : 0;
+    ck_i("fail-trim-evidence-line", has3, 1);
+    ck_i("fail-trim-keeps-out", has3 ? file_exists(evpath, "keep.out") : 0, 1);
+    ck_i("fail-trim-keeps-err", has3 ? file_exists(evpath, "keep.err") : 0, 1);
+    ck_i("fail-trim-keeps-tsv", has3 ? file_exists(evpath, "keep.tsv") : 0, 1);
+    ck_i("fail-trim-keeps-conf", has3 ? file_exists(evpath, "conf.tsv") : 0, 1);
+    ck_i("fail-trim-drops-big", has3 ? file_exists(evpath, "big.bin") : 1, 0);
+
+    /* 4. FAIL cross-device (/dev/shm -> /tmp fake_home): rename fails, copies small files only */
+    char xdir[4096];
+    if (sy_mkdtemp("/dev/shm", "evtmp-xdev-", xdir, (int)sizeof xdir) == 0) {
+        char sf[4096], lf[4096];
+        cx_fmt(sf, sizeof sf, "%s/small.out", xdir);
+        cx_fmt(lf, sizeof lf, "%s/large.bin", xdir);
+        sy_write_file(sf, "s\n", 2, 0644);
+        char *tav[] = {"truncate", "-s", "2097152", lf, 0};
+        char *to = 0; size_t tn = 0;
+        cx_runv_timeout(tav, 20, &to, &tn);
+        if (to) mm_free(to);
+        int rc4 = run_sub(fake_home, "fail-xdev", xdir, out, sizeof out);
+        ck_i("fail-xdev-rc", rc4, 0);
+        int has4 = parse_ev_path(out, tx_len(out, sizeof out), evpath, sizeof evpath) == 0 ? 1 : 0;
+        ck_i("fail-xdev-evidence-line", has4, 1);
+        ck_i("fail-xdev-keeps-small", has4 ? file_exists(evpath, "small.out") : 0, 1);
+        ck_i("fail-xdev-drops-large", has4 ? file_exists(evpath, "large.bin") : 1, 0);
+        ck_i("fail-xdev-src-removed", sy_exists(xdir) == 1 ? 1 : 0, 0);
+    } else {
+        g_fail++;
+        sy_printf("FAIL\tcheck-evtmp.fail-xdev-setup\texpected=0\tgot=1\n");
+    }
+
+    rm_rf(fake_home);
+    sy_printf("CHECK_EVTMP\tpass=%d\tfail=%d\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}
