@@ -9,28 +9,35 @@
 #pragma unisa use sys.time
 #pragma unisa use text.text
 #pragma unisa use mem.heap
+#pragma unisa use cxlib.ckassert
 static int bad;
 static char base[4400],fake[4400],candidate[4400];
 static void join(char *p,const char *a,const char *b){if(cx_fmt(p,4400,"%s/%s",a,b))exit(2);}
 static void put(const char *p,const char *s){if(cx_write(p,s,strlen(s)))exit(2);}
 static int has(const char *p,const char *s){size_t n=0;char *b=cx_read(p,&n);int yes=b&&strstr(b,s);free(b);return yes;}
-static void ck(int yes,const char *s){sy_printf("%s\tpartition.%s\n",yes?"PASS":"FAIL",s);if(!yes)bad++;}
-static int call(const char *dir,const char *until){char *v[]={candidate,"--partition-fixture",fake,(char*)dir,(char*)dir,(char*)until,0};return cx_runv_timeout(v,10,0,0);}
+static void ck_part(int yes,const char *s){sy_printf("%s\tpartition.%s\n",yes?"PASS":"FAIL",s);if(!yes)bad++;}
+static int call_out(const char *dir,const char *until,char **out,size_t *outn){char *v[]={candidate,"--partition-fixture",fake,(char*)dir,(char*)dir,(char*)until,0};return cx_runv_timeout(v,10,out,outn);}
+static void ck_call_ok(const char *dir,const char *until,const char *label){
+ char *o=0;size_t on=0;int rc=call_out(dir,until,&o,&on);
+ ck_run_fail_tail(rc==0,label,rc,o,on);
+ if(rc!=0)bad++;
+ if(o)free(o);
+}
 static void scenario(const char *total,int slices,const char *last){
  char dir[4400],p[4400],trace[4400],tag[80],needle[120];join(dir,base,total);sy_mkdir(dir,0755);join(trace,dir,"trace");
  if(sy_setenv("PARTITION_TOTAL",total,1)||sy_setenv("PARTITION_TRACE",trace,1))exit(2);
  for(int i=0;i<slices;i++){
-  cx_fmt(tag,sizeof tag,"gen1-osx-x86_64-front%d",i);ck(call(dir,tag)==0,"until-front");
-  join(p,dir,"checkpoint.tsv");cx_fmt(needle,sizeof needle,"DONE\t%s\t",tag);ck(has(p,needle),"front-checkpoint");
-  cx_fmt(needle,sizeof needle,"front\t%d\t",i*32);ck(has(trace,needle),"front-offset");
-  cx_fmt(needle,sizeof needle,"front\t%d\t",(i+1)*32);ck(!has(trace,needle),"until-stops-next-front");
+  cx_fmt(tag,sizeof tag,"gen1-osx-x86_64-front%d",i);ck_call_ok(dir,tag,"partition.until-front");
+  join(p,dir,"checkpoint.tsv");cx_fmt(needle,sizeof needle,"DONE\t%s\t",tag);ck_part(has(p,needle),"front-checkpoint");
+  cx_fmt(needle,sizeof needle,"front\t%d\t",i*32);ck_part(has(trace,needle),"front-offset");
+  cx_fmt(needle,sizeof needle,"front\t%d\t",(i+1)*32);ck_part(!has(trace,needle),"until-stops-next-front");
  }
- join(p,dir,"chain-front-gen1-osx-x86_64.tsv");cx_fmt(needle,sizeof needle,"# total\t%s\n",total);ck(has(p,needle),"persisted-real-inventory");
- cx_fmt(needle,sizeof needle,"gen1-osx-x86_64-front%d\t",slices-1);ck(has(p,needle),"inventory-last-slice");
- ck(has(trace,last),"tail-count");
- ck(call(dir,"gen1-osx-x86_64-merge")==0,"until-merge");ck(has(trace,"merge\n")&&!has(trace,"stub\n"),"merge-boundary");
- ck(call(dir,"gen1-osx-x86_64-stub")==0,"until-stub");ck(has(trace,"stub\n"),"stub-boundary");
- size_t before=0,after=0;char *b=cx_read(trace,&before);free(b);ck(call(dir,"gen1-osx-x86_64-front0")==0,"resume-existing-boundary");b=cx_read(trace,&after);free(b);ck(before==after,"resume-no-child");
+ join(p,dir,"chain-front-gen1-osx-x86_64.tsv");cx_fmt(needle,sizeof needle,"# total\t%s\n",total);ck_part(has(p,needle),"persisted-real-inventory");
+ cx_fmt(needle,sizeof needle,"gen1-osx-x86_64-front%d\t",slices-1);ck_part(has(p,needle),"inventory-last-slice");
+ ck_part(has(trace,last),"tail-count");
+ ck_call_ok(dir,"gen1-osx-x86_64-merge","partition.until-merge");ck_part(has(trace,"merge\n")&&!has(trace,"stub\n"),"merge-boundary");
+ ck_call_ok(dir,"gen1-osx-x86_64-stub","partition.until-stub");ck_part(has(trace,"stub\n"),"stub-boundary");
+ size_t before=0,after=0;char *b=cx_read(trace,&before);free(b);ck_call_ok(dir,"gen1-osx-x86_64-front0","partition.resume-existing-boundary");b=cx_read(trace,&after);free(b);ck_eq_i((long)before,(long)after,"partition.resume-no-child");if(before!=after)bad++;
 }
 int main(int argc,char **argv){
  if(argc!=5||argv[2][0]!='/'||sy_realpath(argv[3],candidate,sizeof candidate)<0)return 2;
@@ -40,18 +47,20 @@ int main(int argc,char **argv){
  put(p,"#!/bin/sh\nset -eu\ncase \"$3\" in\nfront) mkdir \"$6\"; printf 'first\\t%s\\ncount\\t%s\\ntotal\\t%s\\n' \"$7\" \"$8\" \"$PARTITION_TOTAL\" > \"$6/part.tsv\"; printf 'front\\t%s\\t%s\\n' \"$7\" \"$8\" >> \"$PARTITION_TRACE\";;\nmerge) mkdir \"$6\"; printf 'merge\\n' >> \"$PARTITION_TRACE\";;\nstub-replay) mkdir \"$7\"; printf 'replay\\n' > \"$7/replay.phase\"; sha256sum \"$7/replay.phase\" | awk '{print $1}' > \"$7/replay.phase.sha256\"; printf 'stub-replay\\n' >> \"$PARTITION_TRACE\";;\nstub-final) printf 'stub\\n' > \"$7/stub.c\"; printf 'stub\\n' >> \"$PARTITION_TRACE\";;\nstub) mkdir \"$7\"; printf 'stub\\n' > \"$7/stub.c\"; printf 'stub\\n' >> \"$PARTITION_TRACE\";;\n*) exit 2;;\nesac\n");
  scenario("44",2,"front\t32\t12\n");scenario("64",2,"front\t32\t32\n");scenario("96",3,"front\t64\t32\n");scenario("97",4,"front\t96\t1\n");scenario("128",4,"front\t96\t32\n");
  join(p,base,"129");sy_mkdir(p,0755);char trace[4400];join(trace,p,"trace");sy_setenv("PARTITION_TRACE",trace,1);sy_setenv("PARTITION_TOTAL","129",1);
- ck(call(p,"-")==2,"WF_MAX-refused");ck(!has(trace,"front\t32\t"),"WF_MAX-no-extra-child");
+ { char *o=0;size_t on=0;int rc=call_out(p,"-",&o,&on);ck_eq_i(2,rc,"partition.WF_MAX-refused");if(rc!=2)bad++;if(o)free(o); }
+ ck_part(!has(trace,"front\t32\t"),"WF_MAX-no-extra-child");
  char dir[4400];join(dir,base,"runner97");sy_mkdir(dir,0755);join(trace,dir,"trace");sy_setenv("PARTITION_TRACE",trace,1);sy_setenv("PARTITION_TOTAL","97",1);
- char *v[]={runner,"--partition-fixture",dir,candidate,fake,0};ck(cx_runv_timeout(v,15,0,0)==0,"runner-consumes-inventory");
- join(p,dir,"checkpoint.tsv");ck(has(p,"DONE\tgen1-osx-x86_64-front3\t")&&has(p,"DONE\tgen1-osx-x86_64-stub-replay\t")&&has(p,"DONE\tgen1-osx-x86_64-stub\t"),"runner-four-boundaries");
+ char *v[]={runner,"--partition-fixture",dir,candidate,fake,0};
+ { char *o=0;size_t on=0;int rc=cx_runv_timeout(v,15,&o,&on);ck_run_fail_tail(rc==0,"partition.runner-consumes-inventory",rc,o,on);if(rc!=0)bad++;if(o)free(o); }
+ join(p,dir,"checkpoint.tsv");ck_part(has(p,"DONE\tgen1-osx-x86_64-front3\t")&&has(p,"DONE\tgen1-osx-x86_64-stub-replay\t")&&has(p,"DONE\tgen1-osx-x86_64-stub\t"),"runner-four-boundaries");
  join(p,dir,"chain-front-gen1-osx-x86_64.tsv");
  put(p,"# total\t97\ngen1-osx-x86_64-front0\t0\t32\ngen1-osx-x86_64-front1\t32\t32\ngen1-osx-x86_64-front2\t64\t32\ngen1-osx-x86_64-front3\t96\t1\ngen1-osx-x86_64-merge\t-1\t0\ngen1-osx-x86_64-stub\t-1\t0\ngen1-osx-x86_64-stub-replay\t-1\t0\n");
- ck(cx_runv_timeout(v,10,0,0)==2,"runner-refuses-reordered-stub");
+ { int rc=cx_runv_timeout(v,10,0,0);ck_eq_i(2,rc,"partition.runner-refuses-reordered-stub");if(rc!=2)bad++; }
  put(p,"# total\t97\ngen1-osx-x86_64-front0\t0\t32\ngen1-osx-x86_64-front1\t32\t32\ngen1-osx-x86_64-front2\t64\t32\ngen1-osx-x86_64-front3\t96\t1\ngen1-osx-x86_64-merge\t-1\t0\ngen1-osx-x86_64-stub-bogus\t-1\t0\ngen1-osx-x86_64-stub\t-1\t0\n");
- ck(cx_runv_timeout(v,10,0,0)==2,"runner-refuses-unknown-tag");
+ { int rc=cx_runv_timeout(v,10,0,0);ck_eq_i(2,rc,"partition.runner-refuses-unknown-tag");if(rc!=2)bad++; }
  put(p,"# total\t97\ngen1-osx-x86_64-front0\t0\t32\ngen1-osx-x86_64-front1\t32\t32\ngen1-osx-x86_64-front2\t64\t32\ngen1-osx-x86_64-front3\t96\t1\ngen1-osx-x86_64-merge\t-1\t0\ngen1-osx-x86_64-stub-replay\t-1\t0\ngen1-osx-x86_64-stub\t-1\t0\ngen1-osx-x86_64-extra\t-1\t0\n");
- ck(cx_runv_timeout(v,10,0,0)==2,"runner-refuses-extra-row");
- put(p,"# total\t96\n");ck(cx_runv_timeout(v,10,0,0)==2,"runner-refuses-inventory-drift");
- ck(call(dir,"gen1-osx-x86_64-front0")==2,"candidate-refuses-inventory-drift");
+ { int rc=cx_runv_timeout(v,10,0,0);ck_eq_i(2,rc,"partition.runner-refuses-extra-row");if(rc!=2)bad++; }
+ put(p,"# total\t96\n");{ int rc=cx_runv_timeout(v,10,0,0);ck_eq_i(2,rc,"partition.runner-refuses-inventory-drift");if(rc!=2)bad++; }
+ { char *o=0;size_t on=0;int rc=call_out(dir,"gen1-osx-x86_64-front0",&o,&on);ck_eq_i(2,rc,"partition.candidate-refuses-inventory-drift");if(rc!=2)bad++;if(o)free(o); }
  sy_printf("CHECK_CHAIN_PARTITION\tfailed=%d\tevidence=%s\n",bad,base);return bad?1:0;
 }
