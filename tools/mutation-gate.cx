@@ -54,6 +54,9 @@
  * An unfinished plan reports INCOMPLETE with its selected count and identities, but publishes neither
  * coverage counts nor mutation-receipt.tsv. rc 2 on refusal
  * (bad arguments, patch does not apply, baseline check not green, no mutant).  N = 0 is a refusal.
+ * Missing or invalid rows are incomplete. Check exits 124/137/142/143 are counted separately as
+ * check-timeout-or-signal. A discovered function with no generated probe is no-coverage-evidence;
+ * a plan with no discovered functions is not incomplete for that reason.
  *
 
  * Two usage traps, both learned the hard way:
@@ -95,6 +98,7 @@ static int g_quality, g_expect_n;
 static int g_expect_check[64], g_expect_code[64];
 static const char *g_expect_name[64];
 static int g_nchk, g_max = 30, g_par = 0, g_cov, g_mutchecks, g_git, g_slot = -1, g_deadline = 280, g_deadline_set;
+static int g_cov_unemitted;
 static const char *g_prep_id = 0, *g_exp_checks = 0, *g_class = "tool";
 static int g_mut_lo = -1, g_mut_hi = -1, g_nice = 0, g_select_guard = 0, g_baseline_timeout_s = 55;
 static char g_conf_patch_sha[65], g_conf_base[128];
@@ -277,7 +281,8 @@ static void expect_failure(const char *type, const char *value) {
 static void save_conf(void) {
     char p[1024], b[16384]; int k = 0, i;
     cx_fmt(p, sizeof p, "%s/conf.tsv", g_out);
-    k += snprintf(b + k, sizeof b - k, "par\t%d\nmax\t%d\nmin\t%g\ncov\t%d\n", g_par, g_max, g_min, g_cov);
+    k += snprintf(b + k, sizeof b - k, "par\t%d\nmax\t%d\nmin\t%g\ncov\t%d\ncov_unemitted\t%d\n",
+                  g_par, g_max, g_min, g_cov, g_cov_unemitted);
     if (g_base && g_base[0]) {
         if (cx_fmt(b + k, sizeof b - k, "base\t%s\n", g_base)) die2("conf", "too long");
         k += (int)strlen(b + k);
@@ -327,6 +332,7 @@ static void load_conf(void) {
     cx_fmt(p, sizeof p, "%s/conf.tsv", g_out);
     b = slurp(p, &n); if (!b) die2("missing", p);
     g_nchk = g_expect_n = 0;
+    g_cov_unemitted = -1;
     for (s = b; s < b + n; s = e + 1) {
         e = s; while (e < b + n && *e != '\n') e++; *e = 0;
         if (!strncmp(s, "par\t", 4)) g_par = atoi(s + 4);
@@ -334,6 +340,7 @@ static void load_conf(void) {
         else if (!strncmp(s, "patch_sha\t", 10)) { cp(g_conf_patch_sha, sizeof g_conf_patch_sha - 1, s + 10, (long)strlen(s + 10)); }
         else if (!strncmp(s, "max\t", 4)) g_max = atoi(s + 4);
         else if (!strncmp(s, "cov\t", 4)) g_cov = atoi(s + 4);
+        else if (!strncmp(s, "cov_unemitted\t", 14)) g_cov_unemitted = atoi(s + 14);
         else if (!strcmp(s, "scope\tproduct")) g_scope_product = 1;
         else if (!strncmp(s, "hunks\t", 6)) g_hunks = atoi(s + 6);
         else if (!strncmp(s, "build\t", 6)) g_build_cmd = s + 6;
@@ -753,9 +760,12 @@ static void gen_cov(int f, char **L, int *sts, int nlines, int ln, int *seen, in
                 if (k < nseen_cap) seen[k] = j;
                 const char *br = strchr(l, '{');
                 int o = (int)(br - l);
-                if (splice(d, sizeof d, l, o + 1, o + 1, " *(volatile int *)0 = 0; ")) return;
-                cx_fmt(desc, sizeof desc, "abort at entry of %.60s", l);
-                add(f, j, NK - 2, d, desc);
+                int before = g_nc;
+                if (!splice(d, sizeof d, l, o + 1, o + 1, " *(volatile int *)0 = 0; ")) {
+                    cx_fmt(desc, sizeof desc, "abort at entry of %.60s", l);
+                    add(f, j, NK - 2, d, desc);
+                }
+                if (g_nc == before) g_cov_unemitted++;
                 return;
             }
         }
@@ -766,9 +776,12 @@ static void gen_cov(int f, char **L, int *sts, int nlines, int ln, int *seen, in
     const char *ins = " { FILE *_mgf = fopen(\"__MG_PROBE__\", \"w\"); if (_mgf) { fputs(\"__MG_TOKEN__\\n\", _mgf); fclose(_mgf); } *(volatile int *)0 = 0; } ";
     if (!find_func_open(L, sts, nlines, ln, 1, &hj, &bj, &o)) return;
     if (!seen_line_add(seen, nseen_cap, bj)) return;
-    if (splice(d, sizeof d, L[bj - 1], o + 1, o + 1, ins)) return;
-    cx_fmt(desc, sizeof desc, "abort at entry of %.60s", L[hj - 1]);
-    add(f, bj, NK - 2, d, desc);
+    int before = g_nc;
+    if (!splice(d, sizeof d, L[bj - 1], o + 1, o + 1, ins)) {
+        cx_fmt(desc, sizeof desc, "abort at entry of %.60s", L[hj - 1]);
+        add(f, bj, NK - 2, d, desc);
+    }
+    if (g_nc == before) g_cov_unemitted++;
 }
 
 static void gen_retc(int f, char **L, int *sts, int nlines, int ln, int *seen, int nseen_cap) {
@@ -1471,6 +1484,7 @@ static void dyn_app(DynBuf *d, const char *s, size_t n) {
 static int report(void) {
     char p[1024], sv[1 << 16], unc[8192]; size_t n; char *tsv, *s, *e; int N = 0, K = 0, S = 0, C = 0, CN = 0, CK = 0, CS = 0, GN = 0, GS = 0, sk = 0, missing = 0, selected = 0, verdict;
     int A = 0, CW = 0, uk = 0, md_N = 0, md_K = 0, md_S = 0, md_L = 0, md_A = 0, md_F = 0, md_C = 0, md_D = 0; char **AU, **AJ; int nau, naj;
+    int check_timeout_or_signal = 0;
     DynBuf sum_buf = {0}, md_buf = {0};
     FILE *quality_file = 0;
     int qualities[Q_INVALID + 1] = {0}, qa = 0;
@@ -1590,9 +1604,14 @@ static int report(void) {
             if (!iscov) { qualities[q]++; qa += q_adj; }
             fprintf(quality_file, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n", id, fl, ln, kd, quality_labels[q], qr, qi, q_adj);
         }
-        if (!r || qrc == 124 || qrc == 137 || qrc == 142 || qrc == 143) { missing++; continue; }
+        if (!r) { missing++; continue; }
         if (q == Q_INVALID) {
-            if (iscov || isguard) missing++;
+            missing++;
+            continue;
+        }
+        if (qrc == 124 || qrc == 137 || qrc == 142 || qrc == 143) {
+            check_timeout_or_signal++;
+            missing++;
             continue;
         }
         if (!strncmp(r, "compile_fail", 12) || !strncmp(r, "build_fail", 10)) {
@@ -1641,7 +1660,9 @@ static int report(void) {
     double sc = N ? (double)K / N : 0.0;
     int NA = N - A; double sa = NA > 0 ? (double)K / NA : (N > 0 ? 1.0 : 0.0);
     /* uncovered > 0 fails unless every uncovered function is allowed by the reviewer list */
-    int incomplete = missing || (g_cov && !CN);
+    /* Legacy prep configurations did not record the discovered-but-unemitted probe count. */
+    int no_coverage_evidence = g_cov_unemitted < 0 ? g_cov && !CN : g_cov_unemitted > 0;
+    int incomplete = missing || no_coverage_evidence;
     verdict = (N > 0 && sa + 1e-9 >= eff_min && CS == CW && !incomplete) ? 0 : 1;
     if (strlen(g_conf_patch_sha) != 64) die2("missing patch_sha in conf.tsv", g_out);
     if (g_patch && g_patch[0]) {
@@ -1685,11 +1706,12 @@ static int report(void) {
         die2("MUTATION_DIFF accounting mismatch", "");
     if (incomplete) {
         char head[512];
-        const char *reason = missing ? "selected-results-missing" : "no-coverage-evidence";
+        const char *reason = check_timeout_or_signal ? "check-timeout-or-signal"
+                           : no_coverage_evidence ? "no-coverage-evidence" : "selected-results-missing";
         if (cx_fmt(head, sizeof head,
-                   "MUTATION_GATE prep_id=%s patch_sha=%s selected=%d missing=%d verdict=INCOMPLETE reason=%s\n",
-                   cur_prep[0] ? cur_prep : "-", g_conf_patch_sha[0] ? g_conf_patch_sha : "-",
-                   selected, missing, reason)) die2("incomplete-summary", g_out);
+                   "MUTATION_GATE prep_id=%s patch_sha=%s selected=%d missing=%d verdict=INCOMPLETE reason=%s check_timeout_or_signal=%d cov_unemitted=%d\n",
+                   cur_prep[0] ? cur_prep : "-", g_conf_patch_sha, selected, missing, reason,
+                   check_timeout_or_signal, g_cov_unemitted < 0 ? 0 : g_cov_unemitted)) die2("incomplete-summary", g_out);
         dyn_app(&sum_buf, head, strlen(head));
     } else { char head[16384];
       int hk = snprintf(head, sizeof head, "MUTATION_GATE mutants=%d killed=%d survived=%d compile_fail=%d missing=%d score=%d/%d(=%.2f) adjudicated=%d score_adj=%d/%d(=%.2f) min=%.2f verdict=%s\n", N, K, S, C, missing, K, N, sc, A, K, NA, sa, eff_min, verdict ? "FAIL" : "PASS");
