@@ -2,11 +2,16 @@
  * prepare|case|summary ROOT OLD_PRODUCT NEW_PRODUCT ABS_OUT [CASE TARGET]
  * Explicit products only; identical absolute source paths and flags on both lanes.
  * Comparison of cross-produced images only, never native execution qualification. */
+/* Registered Windows batches compare every byte except the virtual data-stack
+ * fields and ARM64 stack-entry ADRP, whose exact deltas follow WIN_STACK. */
 #pragma cx use cxlib.netpack
 #pragma cx use text.text
 #pragma cx use compiler.fwdsig
 static char root[4096],old[4096],fresh[4096],out[4096];
 static const char *opt_flag;
+static int pe_stack_contract;
+static const char *stack_fact = "exec/facts/enc-literals.tsv";
+static const char *pe_contract = "tests/netregen-pe-contract.tsv";
 static char new_models[4096];
 static char reference_product[4096];
 static const char *names[]={"small","nested","multi","module","boundary"};
@@ -34,12 +39,160 @@ static void fixtures(int create){for(int i=0;i<7;i++){char p[4400];path(p,out,fi
 static np_buf identity(void){np_buf b={0};np_puts(&b,"netregen-bytes-material-v1\nstatus\tPREPARED-no-test-result\n");row(&b,"root",root);row(&b,"out",out);bound_file(&b,"old-product",old);bound_file(&b,"new-product",fresh);char p[4400];path(p,root,"tests/check-netregen-bytes.cx");bound_file(&b,"harness",p);path(p,root,"exec/facts/pp-targets.tsv");bound_file(&b,"target-table",p);
  if(new_models[0])bound_file(&b,"new-models",new_models);
  if(opt_flag)row(&b,"optimization",opt_flag);
+ if(pe_stack_contract){
+    char fact[4400];
+    path(fact,root,stack_fact);bound_file(&b,"windows-stack-fact",fact);
+    path(fact,root,pe_contract);bound_file(&b,"windows-pe-contract",fact);
+ }
  size_t n;char *s=load(p,&n);/* Match actual target rows, not a substitute local list. */
  int rows=0;for(char *at=s;*at;){char *e=strchr(at,'\n');if(!e)die("target table newline");if(*at!='#'&&e!=at){char expected[100];const char *t=rows<6?targets[rows]:"";const char *slash=strchr(t,'/');if(!slash)die("six targets required");if(cx_fmt(expected,sizeof expected,"%.*s\t%s\t",(int)(slash-t),t,slash+1))die("target row bound");if((size_t)(e-at)<strlen(expected)||memcmp(at,expected,strlen(expected)))die("target table differs");rows++;}at=e+1;}free(s);if(rows!=6)die("six targets required");
  for(int i=0;i<7;i++){path(p,out,files[i]);bound_file(&b,"positive-source",p);}return b;}
 static void bind(int create){fixtures(create);np_buf b=identity();char p[4400];path(p,out,"material.tsv");if(create)save(p,b.p,b.n);else equal(p,b.p,b.n);free(b.p);}
 static void shardpath(char p[4400],int c,int t,const char *suffix){char leaf[100];if(cx_fmt(leaf,sizeof leaf,"%s-%d.%s",names[c],t,suffix))die("shard path");path(p,out,leaf);}
-static np_buf observation(int c,int t){char a[4400],b[4400],ha[65],hb[65];shardpath(a,c,t,"old.image");shardpath(b,c,t,"new.image");size_t an,bn;char *as=load(a,&an),*bs=load(b,&bn);cx_sha256_hex(as,an,ha);cx_sha256_hex(bs,bn,hb);if(!an||an!=bn||memcmp(as,bs,an)){fprintf(stderr,"NETREGEN_DIFF\tcase=%s\ttarget=%s\topt=%s\told=%s\tnew=%s\told_len=%zu\tnew_len=%zu\n",names[c],targets[t],opt_flag?opt_flag:"none",ha,hb,an,bn);die("machine image bytes differ or empty");}free(as);free(bs);np_buf r={0};np_puts(&r,"netregen-bytes-observation-v1\n");row(&r,"case",names[c]);row(&r,"target",targets[t]);row(&r,"scope","cross-produced-image-bytes-not-native-execution");row(&r,"old-sha256",ha);row(&r,"new-sha256",hb);char p[4400],h[65];path(p,out,"material.tsv");hash(p,h);row(&r,"material-sha256",h);for(int k=0;k<2;k++){const char *suffix=k?"new.status":"old.status";shardpath(p,c,t,suffix);equal(p,"rc\t0\n",5);bound_file(&r,suffix,p);shardpath(p,c,t,k?"new.argv":"old.argv");bound_file(&r,k?"new-argv":"old-argv",p);shardpath(p,c,t,k?"new.stdout":"old.stdout");bound_file(&r,k?"new-stdout":"old-stdout",p);shardpath(p,c,t,k?"new.stderr":"old.stderr");bound_file(&r,k?"new-stderr":"old-stderr",p);}return r;}
+static unsigned pe_le(const unsigned char *p, int n) {
+    unsigned v = 0;
+    for (int i = n - 1; i >= 0; i--) v = (v << 8) | p[i];
+    return v;
+}
+
+typedef struct { unsigned growth, adrp_offset; } PeStack;
+
+static void read_pe_contract(unsigned values[3]) {
+    const char *keys[] = {"legacy-stack","accepted-stack","arm64-entry-adrp-offset"};
+    char p[4400];
+    path(p,root,pe_contract);
+    size_t n;
+    char *input = load(p,&n);
+    for (char *at=input; at<input+n;) {
+        char *lf=memchr(at,'\n',(size_t)(input+n-at));
+        if (!lf) die("PE contract row newline");
+        if (*at!='#') {
+            char *tab=memchr(at,'\t',(size_t)(lf-at)), *end;
+            int k=0;
+            if (!tab) die("PE contract columns");
+            while (k<3 && (strlen(keys[k])!=(size_t)(tab-at) || memcmp(at,keys[k],(size_t)(tab-at)))) k++;
+            unsigned long value=strtoul(tab+1,&end,10);
+            if (k==3 || values[k] || tab[1]<'1' || tab[1]>'9' || end+1>=lf || *end!='\t' ||
+                memchr(end+1,'\t',(size_t)(lf-end-1)) || value>0x7fffffff) die("PE contract row value");
+            values[k]=(unsigned)value;
+        }
+        at=lf+1;
+    }
+    free(input);
+    if (!values[0] || values[1]<=values[0] || (values[1]-values[0])%4096 ||
+        !values[2] || values[2]%4) die("PE contract missing or unaligned fact");
+}
+
+static PeStack windows_stack(void) {
+    unsigned values[3]={0};
+    read_pe_contract(values);
+    const char key[] = "lower\tWIN_STACK\t";
+    char p[4400];
+    path(p,root,stack_fact);
+    size_t n;
+    char *text = load(p,&n);
+    unsigned stack = 0;
+    for (char *at = text; at < text + n;) {
+        char *lf = memchr(at,'\n',(size_t)(text+n-at));
+        if (!lf) die("WIN_STACK fact newline");
+        if ((size_t)(lf-at) > sizeof key-1 && !memcmp(at,key,sizeof key-1)) {
+            char *end;
+            unsigned long value = strtoul(at+sizeof key-1,&end,10);
+            if (stack || end != lf || at[sizeof key-1] < '1' || at[sizeof key-1] > '9' ||
+                value != values[1]) die("WIN_STACK differs from reviewed PE contract");
+            stack = (unsigned)value;
+        }
+        at = lf + 1;
+    }
+    free(text);
+    if (!stack) die("WIN_STACK fact missing");
+    PeStack contract={stack-values[0],values[2]};
+    return contract;
+}
+
+static const char *pe_stack_delta(const unsigned char *a,const unsigned char *b,size_t n,int arm,PeStack contract) {
+    unsigned growth=contract.growth;
+    if (n < 64 || memcmp(a,"MZ",2)) return "PE stack header";
+    size_t pe = pe_le(a+60,4);
+    if (pe > n || n - pe < 24 || memcmp(a+pe,"PE\0\0",4) ||
+        pe_le(a+pe+4,2) != (arm ? 0xaa64u : 0x8664u) ||
+        pe_le(a+pe+20,2) != 240 || n - pe < 24 + 240) return "PE stack header";
+    size_t opt = pe + 24, sections = opt + 240;
+    unsigned count = pe_le(a+pe+6,2);
+    if (pe_le(a+opt,2) != 0x20b || pe_le(a+opt+108,4) != 16 ||
+        !count || count > (n-sections)/40) return "PE stack sections";
+    size_t data = 0, reloc = 0, text = 0;
+    for (unsigned i = 0; i < count; i++) {
+        size_t sh = sections + 40*i;
+        if (!memcmp(a+sh,".data\0\0",8)) { if (data) return "PE duplicate data section"; data = sh; }
+        if (!memcmp(a+sh,".reloc\0",8)) { if (reloc) return "PE duplicate reloc section"; reloc = sh; }
+        if (!memcmp(a+sh,".text\0\0",8)) { if (text) return "PE duplicate text section"; text = sh; }
+    }
+    if (!data || !reloc || !text || pe_le(a+opt+152,4) != pe_le(a+reloc+12,4))
+        return "PE stack sections";
+    size_t adrp = n;
+    if (arm) {
+        unsigned entry = pe_le(a+opt+16,4), va = pe_le(a+text+12,4);
+        size_t raw = pe_le(a+text+20,4), raw_size = pe_le(a+text+16,4);
+        size_t stack_insn = contract.adrp_offset;
+        if (entry < va || raw < sections+40*count || raw > n || raw_size > n-raw ||
+            entry-va > raw_size || raw_size-(entry-va) < stack_insn+4) return "PE stack entry extent";
+        adrp = raw + (entry-va) + stack_insn;
+        unsigned x = pe_le(a+adrp,4), y = pe_le(b+adrp,4);
+        unsigned px = (((x>>5)&0x7ffff)<<2) | ((x>>29)&3);
+        unsigned py = (((y>>5)&0x7ffff)<<2) | ((y>>29)&3);
+        if ((x&0x9f000000) != 0x90000000 || (x&0x9f00001f) != (y&0x9f00001f) ||
+            py < px || py-px != growth/4096) return "PE stack entry ADRP delta";
+    }
+    size_t field[] = {opt+56,opt+152,data+8,reloc+12};
+    const char *why[] = {"PE SizeOfImage stack delta","PE relocation directory stack delta",
+                         "PE data VirtualSize stack delta","PE relocation section stack delta"};
+    for (int i = 0; i < 4; i++) {
+        unsigned old_value=pe_le(a+field[i],4), new_value=pe_le(b+field[i],4);
+        if (new_value < old_value || new_value-old_value != growth) return why[i];
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] == b[i]) continue;
+        int declared = arm && i >= adrp && i-adrp < 4;
+        for (int k = 0; k < 4; k++) if (i >= field[k] && i-field[k] < 4) declared = 1;
+        if (!declared) {
+            fprintf(stderr,"NETREGEN_UNDECLARED_BYTE\toffset=%zu\n",i);
+            return "PE byte outside declared stack fields";
+        }
+    }
+    return 0;
+}
+
+static const char *image_difference(const char *a,size_t an,const char *b,size_t bn,int windows,int arm) {
+    if (!an || an != bn) return "machine image bytes differ or empty";
+    if (windows) return pe_stack_delta((const unsigned char *)a,(const unsigned char *)b,an,arm,windows_stack());
+    return memcmp(a,b,an) ? "machine image bytes differ or empty" : 0;
+}
+
+static np_buf observation(int c,int t) {
+    char a[4400],b[4400],ha[65],hb[65];
+    shardpath(a,c,t,"old.image");shardpath(b,c,t,"new.image");
+    size_t an,bn;
+    char *as=load(a,&an),*bs=load(b,&bn);
+    cx_sha256_hex(as,an,ha);cx_sha256_hex(bs,bn,hb);
+    const char *why=image_difference(as,an,bs,bn,pe_stack_contract,t==5);
+    if(why){
+        fprintf(stderr,"NETREGEN_DIFF\tcase=%s\ttarget=%s\topt=%s\told=%s\tnew=%s\told_len=%zu\tnew_len=%zu\n",names[c],targets[t],opt_flag?opt_flag:"none",ha,hb,an,bn);
+        die(why);
+    }
+    free(as);free(bs);
+    np_buf r={0};np_puts(&r,"netregen-bytes-observation-v1\n");row(&r,"case",names[c]);row(&r,"target",targets[t]);row(&r,"scope","cross-produced-image-bytes-not-native-execution");
+    if(pe_stack_contract)row(&r,"comparison","byte-exact-except-fact-derived-windows-stack-fields");
+    row(&r,"old-sha256",ha);row(&r,"new-sha256",hb);
+    char p[4400],h[65];path(p,out,"material.tsv");hash(p,h);row(&r,"material-sha256",h);
+    for(int k=0;k<2;k++){
+        const char *suffix=k?"new.status":"old.status";shardpath(p,c,t,suffix);equal(p,"rc\t0\n",5);bound_file(&r,suffix,p);
+        shardpath(p,c,t,k?"new.argv":"old.argv");bound_file(&r,k?"new-argv":"old-argv",p);
+        shardpath(p,c,t,k?"new.stdout":"old.stdout");bound_file(&r,k?"new-stdout":"old-stdout",p);
+        shardpath(p,c,t,k?"new.stderr":"old.stderr");bound_file(&r,k?"new-stderr":"old-stderr",p);
+    }
+    return r;
+}
 static int compile(int c,int t,int lane){const char *stems[]={"old","new","legacy"};const char *stem=stems[lane];char image[4400],source[4400],other[4400],p[4400],why[512],suffix[80];int file=c==0?0:c==1?1:c==2?2:c==3?4:6;path(source,out,files[file]);path(other,out,"other.c");if(cx_fmt(suffix,sizeof suffix,"%s.image",stem))die("lane suffix");shardpath(image,c,t,suffix);struct stat st;if(!lstat(image,&st)||errno!=ENOENT)die("fresh image required");
  char *v[14];int vn=0;const char *product=lane==2?reference_product:lane?fresh:old;if(!native_product(product))v[vn++]="sh";v[vn++]=(char *)product;if(lane==1&&new_models[0]){v[vn++]="--models";v[vn++]=new_models;}if(opt_flag)v[vn++]=(char *)opt_flag;v[vn++]="-b";v[vn++]=(char *)targets[t];v[vn++]="-o";v[vn++]=image;v[vn++]=source;if(c==2)v[vn++]=other;v[vn]=0;np_buf args={0};for(int i=0;v[i];i++){np_puts(&args,v[i]);np_puts(&args,"\n");}if(cx_fmt(suffix,sizeof suffix,"%s.argv",stem))die("lane suffix");shardpath(p,c,t,suffix);save(p,args.p,args.n);free(args.p);
  np_result r={0};int transport=np_run(v,root,0,25,&r,why,sizeof why);if(cx_fmt(suffix,sizeof suffix,"%s.stdout",stem))die("lane suffix");shardpath(p,c,t,suffix);save(p,r.out?r.out:"",r.outn);if(cx_fmt(suffix,sizeof suffix,"%s.stderr",stem))die("lane suffix");shardpath(p,c,t,suffix);save(p,r.err?r.err:"",r.errn);char status[100];if(cx_fmt(status,sizeof status,"rc\t%d\n",transport?-1:r.rc))die("status bound");if(cx_fmt(suffix,sizeof suffix,"%s.status",stem))die("lane suffix");shardpath(p,c,t,suffix);save(p,status,strlen(status));int rejected=r.rc!=0,diagnostic=r.err&&strstr(r.err,"error:"),bad=transport||rejected||diagnostic;np_free(&r);if(transport||(bad&&lane!=2)||(diagnostic&&!rejected))die("compile failed; evidence retained");return rejected;
@@ -121,9 +274,73 @@ static int netregen_main(int argc,char **argv){if(argc>1&&!strcmp(argv[1],"opt-f
  if(run){int c,t;fixed_key(argv[6],argv[7],&c,&t);compile(c,t,0);compile(c,t,1);bind(0);np_buf r=observation(c,t);char p[4400];shardpath(p,c,t,"observation.tsv");save(p,r.p,r.n);fwrite(r.p,1,r.n,stdout);free(r.p);puts("NETREGEN_BYTES\tSHARD_SAME");return 0;}
  for(int c=0;c<5;c++)for(int t=0;t<6;t++){np_buf r=observation(c,t);char p[4400];shardpath(p,c,t,"observation.tsv");equal(p,r.p,r.n);fwrite(r.p,1,r.n,stdout);free(r.p);}bind(0);puts("NETREGEN_BYTES\tPASS\tshards=30\tscope=cross-produced-images-only");return 0;}
 
-int main(int argc,char **argv){
+static void pe_controls(int c,int t) {
+    char p[4400],fact[4400];
+    path(p,out,"material.tsv");
+    size_t n;
+    char *material=load(p,&n);
+    np_buf expected={0};
+    path(fact,root,stack_fact);bound_file(&expected,"windows-stack-fact",fact);
+    path(fact,root,pe_contract);bound_file(&expected,"windows-pe-contract",fact);
+    const char *binding=strstr(material,expected.p);
+    if (!binding || binding==material || binding[-1]!='\n') die("PE controls missing material fact binding");
+    free(expected.p);free(material);
+    puts("PASS\tpe-material-binds-stack-facts");
+    size_t an,bn;
+    shardpath(p,c,t,"old.image");unsigned char *a=(unsigned char *)load(p,&an);
+    shardpath(p,c,t,"new.image");unsigned char *b=(unsigned char *)load(p,&bn);
+    if (an!=bn || bn<=544) die("PE controls image size");
+    PeStack contract=windows_stack();
+    b[544]^=1;
+    const char *why=pe_stack_delta(a,b,bn,t==5,contract);
+    if (!why || strcmp(why,"PE byte outside declared stack fields")) die("PE controls undeclared-byte accepted");
+    b[544]^=1;
+    puts("PASS\tpe-undeclared-byte-refused");
+    size_t opt=pe_le(a+60,4)+24, sections=opt+240;
+    size_t data=0,reloc=0,text=0;
+    unsigned count=pe_le(a+opt-18,2);
+    for (unsigned i=0;i<count;i++) {
+        size_t off=sections+40*i;
+        if (!memcmp(a+off,".data\0\0",8)) data=off;
+        if (!memcmp(a+off,".reloc\0",8)) reloc=off;
+        if (!memcmp(a+off,".text\0\0",8)) text=off;
+    }
+    if (!data || !reloc || !text) die("PE controls missing section");
+    size_t fields[]={opt+56,opt+152,data+8,reloc+12};
+    const char *reasons[]={"PE SizeOfImage stack delta",
+                           "PE relocation directory stack delta",
+                           "PE data VirtualSize stack delta",
+                           "PE relocation section stack delta"};
+    for (int i=0;i<4;i++) {
+        b[fields[i]]^=1;
+        why=pe_stack_delta(a,b,bn,t==5,contract);
+        if (!why || strcmp(why,reasons[i])) die(reasons[i]);
+        b[fields[i]]^=1;
+        printf("PASS\tpe-wrong-stack-delta-refused: %s\n",reasons[i]);
+    }
+    if (t==5) {
+        size_t insn=(size_t)pe_le(a+text+20,4)+pe_le(a+opt+16,4)-pe_le(a+text+12,4)+contract.adrp_offset;
+        b[insn]^=0x20;
+        why=pe_stack_delta(a,b,bn,1,contract);
+        if (!why || strcmp(why,"PE stack entry ADRP delta")) die("PE stack entry ADRP delta");
+        puts("PASS\tpe-wrong-stack-delta-refused: PE stack entry ADRP delta");
+    }
+    free(a);free(b);
+    puts("NETREGEN_PE_CONTROLS");
+}
 
- if(argc>1&&!strcmp(argv[1],"batch")){
+int main(int argc,char **argv){
+ if(argc==6&&!strcmp(argv[1],"compare-images")){
+  limits(argv[2]);
+  int c,t;fixed_key("small",argv[3],&c,&t);
+  size_t an,bn;char *a=load(argv[4],&an),*b=load(argv[5],&bn);
+  const char *why=image_difference(a,an,b,bn,t>=4,t==5);
+  free(a);free(b);if(why)die(why);
+  puts("NETREGEN_BYTES\tCOMPARE_MATCH");return 0;
+ }
+
+ int controls=argc>1&&!strcmp(argv[1],"batch-pe-controls");
+ if(argc>1&&(!strcmp(argv[1],"batch")||controls)){
   if(argc==12 && !strcmp(argv[10],"--opt")){
    const char *flags[]={"-O0","-O1","-O2","-O3","-Os"};
    int c,t;fixed_key(argv[6],argv[7],&c,&t);
@@ -131,9 +348,13 @@ int main(int argc,char **argv){
    opt_flag=flags[c];argc-=2;
   }
   if(argc!=10||strcmp(argv[8],"--new-models"))die("batch ROOT OLD_PRODUCT NEW_PRODUCT ABS_OUT CASE TARGET --new-models ABS_PKG");
+  int c,t;fixed_key(argv[6],argv[7],&c,&t);pe_stack_contract=t>=4;
+  if(controls&&!pe_stack_contract)die("PE controls require a Windows target");
   char *prep[]={argv[0],"prepare",argv[2],argv[3],argv[4],argv[5],argv[8],argv[9],0};
   int rc=netregen_main(8,prep);if(rc)return rc;
-  char *run[]={argv[0],"case",argv[2],argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],argv[9],0};rc=netregen_main(10,run);if(!rc)puts("NETREGEN_SHARD_SAME");return rc;
+  char *run[]={argv[0],"case",argv[2],argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],argv[9],0};
+  rc=netregen_main(10,run);
+  if(!rc){if(controls)pe_controls(c,t);else puts("NETREGEN_SHARD_SAME");}return rc;
  }
  return netregen_main(argc,argv);
 }
