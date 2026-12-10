@@ -63,6 +63,17 @@ static int find_old(const char *tok, long tl) {
     return -1;
 }
 
+static int find_old_unique(const char *tok, long tl) {
+    int hit = -1;
+    for (int i = 0; i < g_nm; i++) {
+        if (tx_same(g_old[i], tx_len(g_old[i], 64), tok, tl)) {
+            if (hit >= 0 && !tx_eqz(g_new[hit], g_new[i])) return -1;
+            hit = i;
+        }
+    }
+    return hit;
+}
+
 static int find_new(const char *tok, long tl) {
     for (int i = 0; i < g_nm; i++) {
         if (tx_same(g_new[i], tx_len(g_new[i], 96), tok, tl)) return i;
@@ -97,6 +108,7 @@ static int canonicalize_use_mod(const char *m, long ml, char *out, long cap) {
 }
 
 static int file_uses_or_is_mod(const char *src, long n, const char *mod);
+static int find_old_ctx(const char *src, long n, const char *tok, long tl);
 static char g_need_mods[64][96];
 static int g_nneed = 0;
 
@@ -113,7 +125,7 @@ static void collect_missing_direct_uses(const char *src, long n) {
             long tl = i - s0;
             long j = i; while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
             if (j < n && src[j] == '(' && !(s0 > 0 && (src[s0 - 1] == '.' || (s0 > 1 && src[s0 - 2] == '-' && src[s0 - 1] == '>')))) {
-                int idx = find_old(src + s0, tl);
+                int idx = find_old_ctx(src, (long)n, src + s0, tl);
                 if (idx < 0) idx = find_new(src + s0, tl);
                 if (idx >= 0 && !file_uses_or_is_mod(src, n, g_mod[idx])) {
                     /* Skip unmapped cross-repo canonical names (e.g. json.json when textx.json/text.json is used) */
@@ -262,11 +274,42 @@ static char g_pubs[256][64];
 static int g_npubs = 0;
 static char g_pub_pfx[64];
 
+static int find_old_ctx(const char *src, long n, const char *tok, long tl) {
+    int first = -1, ctx_hit = -1;
+    for (int i = 0; i < g_nm; i++) {
+        if (!tx_same(g_old[i], tx_len(g_old[i], 64), tok, tl)) continue;
+        if (first < 0) first = i;
+        if (g_pub_pfx[0] && tx_eqz(g_pfx[i], g_pub_pfx)) return i;
+        if (ctx_hit < 0 && file_uses_or_is_mod(src, n, g_mod[i])) ctx_hit = i;
+    }
+    return ctx_hit >= 0 ? ctx_hit : first;
+}
+
 static void collect_file_pubs(const char *src, long n) {
     g_npubs = 0;
     g_pub_pfx[0] = 0;
     if (tx_find(src, n, "#pragma cx pub ", 15) >= 0) return; /* already has pub list -> idempotent */
     if (tx_find(src, n, "#pragma cx module ", 18) < 0 && tx_find(src, n, "#pragma unisa module ", 21) < 0) return;
+    /* Pass 1: infer g_pub_pfx from unambiguous function definitions in this module */
+    long p0 = 0;
+    while (p0 < n && !g_pub_pfx[0]) {
+        long l0 = p0; while (p0 < n && src[p0] != '\n') p0++;
+        long l1 = p0; if (p0 < n && src[p0] == '\n') p0++;
+        long ll = l1 - l0;
+        if (ll < 6 || src[l0] == ' ' || src[l0] == '\t' || src[l0] == '#' || src[l0] == '/' || src[l0] == '*' || src[l0] == '{') continue;
+        if (tx_prefix(src + l0, ll, "static ", 7) || tx_prefix(src + l0, ll, "extern ", 7)) continue;
+        int lp = tx_chr(src + l0, ll, '('), lb = tx_chr(src + l0, ll, '{');
+        if (lp > 0 && lb >= 0 && !(lp + 1 < ll && src[l0 + lp + 1] == '*')) {
+            int e = lp;
+            while (e > 0 && (src[l0 + e - 1] == ' ' || src[l0 + e - 1] == '\t')) e--;
+            int s = e; while (s > 0 && is_id(src[l0 + s - 1])) s--;
+            int nl = e - s;
+            if (nl >= 4 && nl < 64) {
+                int uidx = find_old_unique(src + l0 + s, nl);
+                if (uidx >= 0 && g_pfx[uidx][0]) tx_copy(g_pub_pfx, 64, g_pfx[uidx], tx_len(g_pfx[uidx], 63));
+            }
+        }
+    }
     long p = 0;
     while (p < n) {
         long l0 = p; while (p < n && src[p] != '\n') p++;
@@ -285,7 +328,7 @@ static void collect_file_pubs(const char *src, long n) {
             int s = e; while (s > 0 && is_id(src[l0 + s - 1])) s--;
             int nl = e - s;
             if (nl >= 4 && nl < 64) {
-                int idx = find_old(src + l0 + s, nl);
+                int idx = find_old_ctx(src, n, src + l0 + s, nl);
                 if (idx >= 0 && g_npubs < 256) {
                     const char *nm = g_new[idx];
                     long nml = tx_len(nm, 63);
@@ -315,6 +358,7 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[a], "--write")) wr = 1;
         else if (tx_eqz(argv[a], "--verify-table")) vtab = 1;
         else if (tx_eqz(argv[a], "--check-uses")) chk_uses = 1;
+        else if (tx_eqz(argv[a], "--prune-unused-use")) ;
         else file = argv[a];
     }
     if (!vtab && (!file || (!dry && !chk && !wr && !chk_uses))) {
@@ -533,7 +577,7 @@ int main(int argc, char **argv) {
         if (is_id(c) && !(c >= '0' && c <= '9')) {
             long s0 = i; while (i < (long)n && is_id(src[i])) i++;
             long tl = i - s0;
-            int idx = find_old(src + s0, tl);
+            int idx = find_old_ctx(src, (long)n, src + s0, tl);
             /* Skip struct member access .field or ->field */
             int is_member = (s0 > 0 && src[s0 - 1] == '.') || (s0 >= 2 && src[s0 - 2] == '-' && src[s0 - 1] == '>');
             long p_after = i; while (p_after < (long)n && (src[p_after] == ' ' || src[p_after] == '\t')) p_after++;
@@ -600,6 +644,16 @@ int main(int argc, char **argv) {
                         for (long k = mb; k < me; k++) if (out[k] == '.') tail = k + 1;
                         long plen = me - tail;
                         if (plen > 0) {
+                            char mpfx[64];
+                            mpfx[0] = 0;
+                            long mlen = me - mb;
+                            for (int mi = 0; mi < g_nm; mi++) {
+                                if (tx_same(g_mod[mi], tx_len(g_mod[mi], 96), out + mb, mlen) && g_pfx[mi][0]) {
+                                    tx_copy(mpfx, 64, g_pfx[mi], tx_len(g_pfx[mi], 63));
+                                    break;
+                                }
+                            }
+                            long mplen = tx_len(mpfx, 63);
                             int used = 0;
                             long q = 0;
                             while (q < olen && !used) {
@@ -608,11 +662,22 @@ int main(int argc, char **argv) {
                                 long qle = q;
                                 if (q < olen && out[q] == '\n') q++;
                                 if (qle - qlb >= 7 && tx_same(out + qlb, 7, "#pragma", 7)) continue;
-                                for (long s = qlb; s + plen + 1 < qle; s++) {
+                                for (long s = qlb; s < qle; s++) {
                                     unsigned char pc = (s > qlb) ? (unsigned char)out[s - 1] : 0;
                                     int prev_id = (pc >= 'a' && pc <= 'z') || (pc >= 'A' && pc <= 'Z') || (pc >= '0' && pc <= '9') || pc == '_';
-                                    if (out[s] == out[tail] && !prev_id &&
+                                    if (prev_id) continue;
+                                    if (s + plen + 1 < qle && out[s] == out[tail] &&
                                         tx_same(out + s, plen, out + tail, plen) && out[s + plen] == '_') {
+                                        used = 1;
+                                        break;
+                                    }
+                                    if (mplen > 0 && s + mplen + 1 < qle && out[s] == mpfx[0] &&
+                                        tx_same(out + s, mplen, mpfx, mplen) && out[s + mplen] == '_') {
+                                        used = 1;
+                                        break;
+                                    }
+                                    if (mlen == 8 && tx_same(out + mb, 8, "text.fmt", 8) && s + 6 <= qle &&
+                                        tx_same(out + s, 6, "cx_fmt", 6)) {
                                         used = 1;
                                         break;
                                     }
