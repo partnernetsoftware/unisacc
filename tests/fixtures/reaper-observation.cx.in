@@ -1,0 +1,110 @@
+/* Projected into the real reaper after its imports. Fixture PIDs never reach the kernel. */
+enum { FX_ROOT = 1999999990, FX_CHILD = 1999999991, FX_STRANGER = 1999999992 };
+static int mode, root_killed, root_reaped, child_kills, child_reads, stranger_signals, scans, slept;
+static long fx_now(void) { return slept; }
+static void fx_sleep(int ms) { slept += ms; }
+static int fx_dir_open(sy_dir_t *d, const char *path) {
+    (void)path; scans++; d->h = 0; return mode == 2 ? -EACCES : 0;
+}
+static int fx_dir_next(sy_dir_t *d) {
+    int pos = d->h++;
+    if (pos > 1 || (pos == 1 && mode != 6 && mode != 7 && mode != 9 &&
+                    !(mode == 10 && child_kills))) return 0;
+    memcpy(d->name, pos ? "1999999992" : "1999999991", 11); d->name_n = 10; return 1;
+}
+static int fx_dir_close(sy_dir_t *d) { (void)d; return 0; }
+static int fx_open(const char *path) {
+    if (!strcmp(path, "/proc/1999999990/stat")) return mode == 11 ? -EACCES : root_killed ? -ENOENT : 10;
+    if (!strcmp(path, "/proc/1999999992/stat")) return mode == 7 ? -EPERM : 12;
+    if (strcmp(path, "/proc/1999999991/stat")) return -ENOENT;
+    if (mode == 12) return 0;
+    if (child_kills) {
+        child_reads++;
+        if (mode == 8) { slept = 80; return -ENOENT; }
+        if ((mode == 0 || (mode >= 6 && mode <= 9)) && child_reads > 1) return -ENOENT;
+        if (mode == 3) return -EACCES;
+    }
+    return 11;
+}
+static int fx_read(int fd, void *out, long cap) {
+    char line[192], start[16];
+    if (mode == 14) return -ESRCH;
+    if (mode == 15) return 0;
+    if (mode == 16 && cap > 0) { *(char *)out = ')'; return 1; }
+    if (fd == 11 && child_kills && mode == 4) strcpy(start, "?");
+    else if (fd == 12) snprintf(start, sizeof start, "%d", mode == 10 ? 13 : 0);
+    else snprintf(start, sizeof start, "%d", fd == 11 && child_kills && (mode == 5 || mode == 10) ? 12 : fd ? fd : 11);
+    int owner = fd == 12 && mode == 6 ? 1 : fd == 12 && mode == 10 ? FX_CHILD : FX_ROOT;
+    int group = fd == 12 && mode == 10 ? FX_ROOT : owner;
+    int n = snprintf(line, sizeof line, "%d (fixture) S %d %d 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %s 0\n",
+                     fd == 10 ? FX_ROOT : fd == 11 || fd == 0 ? FX_CHILD : FX_STRANGER,
+                     fd == 10 ? sy_pid() : owner, group, start);
+    if (n < 0 || n > cap || n >= sizeof line) return -EINVAL;
+    memcpy(out, line, n); return n;
+}
+static int fx_close(int fd) { (void)fd; return mode == 13 ? -EIO : 0; }
+static int fx_wait(int pid, int nohang, int *ex, int *rc, int *sig) {
+    (void)nohang; (void)ex; (void)rc; (void)sig;
+    if (pid == FX_ROOT && root_killed && !root_reaped) { root_reaped = 1; return pid; }
+    return -ECHILD;
+}
+static int fx_signal(int pid, int sig) {
+    if (pid == FX_STRANGER) stranger_signals++;
+    if (sig == SIGKILL) {
+        if (pid == FX_ROOT) root_killed++;
+        if (pid == FX_CHILD) child_kills++;
+    }
+    return 0;
+}
+static int fx_group(int pg, int sig) { (void)pg; (void)sig; return 0; }
+#define sy_dir_open fx_dir_open
+#define sy_dir_next fx_dir_next
+#define sy_dir_close fx_dir_close
+#define sy_open_read fx_open
+#define sy_read fx_read
+#define sy_close fx_close
+#define sy_wait_status fx_wait
+#define sy_signal fx_signal
+#define sy_killpg fx_group
+#define sy_now_ms fx_now
+#define sy_sleep_ms fx_sleep
+#include "reaper-body.h"
+int main(void) {
+    const char *names[] = {"kill-observed-after-one-scan", "still-live-through-deadline", "proc-unreadable",
+                           "owned-stat-unreadable", "starttime-unreadable", "pid-reused-after-kill",
+                           "unrelated-zero-starttime", "unrelated-hidden-stat", "vanished-at-deadline",
+                           "owned-zero-starttime", "reused-parent-stranger-untouched", "root-stat-unreadable"};
+    int failures = 0;
+    for (mode = 0; mode < sizeof names / sizeof *names; mode++) {
+        root_killed = root_reaped = child_kills = child_reads = stranger_signals = scans = slept = 0;
+        char report[256];
+        int rc = rp_kill_tree(FX_ROOT, 80, 0, 0, report, sizeof report);
+        int ok = 0;
+        if (mode == 0) ok = rc == 0 && child_kills == 1 && child_reads >= 3 && !report[0];
+        else if (mode == 1) ok = rc == 1 && slept == 80 && child_kills == 1 && strstr(report, "1999999991(11)");
+        else if (mode == 5) ok = rc == 0 && child_kills == 1 && child_reads >= 2 && !report[0];
+        else if (mode == 6 || mode == 7) ok = rc == 0 && child_kills == 1 && !report[0];
+        else if (mode == 10) ok = rc == 0 && child_kills == 1 && !stranger_signals && !report[0];
+        else if (mode == 11) ok = rc != 0 && !root_killed && !scans && strstr(report, "unconfirmed /proc identity");
+        else ok = rc != 0 && strstr(report, "unconfirmed /proc identity");
+        printf("%s\treaper.%s\trc=%d\treads=%d\tscans=%d\tms=%d\tstranger_signals=%d\treason=%s\n",
+               ok ? "PASS" : "FAIL", names[mode], rc, child_reads, scans, slept, stranger_signals, report);
+        failures += !ok;
+    }
+    /* Descriptor zero is valid after a caller closes stdin. A process that
+       vanishes during read is gone; an empty read or failed close is not proof. */
+    const char *stat_names[] = {"stat-fd-zero", "stat-close-unconfirmed", "stat-read-vanished",
+                                "stat-empty-unconfirmed", "stat-short-unconfirmed"};
+    const int stat_rc[] = {0, -1, 1, -1, -1};
+    for (mode = 12; mode < 17; mode++) {
+        int parent = 0, group = 0;
+        long long start = 0;
+        child_kills = 0;
+        int rc = kt_stat(FX_CHILD, &parent, &group, &start, 0);
+        int ok = rc == stat_rc[mode - 12] &&
+                 (mode != 12 || (parent == FX_ROOT && group == FX_ROOT && start == 11));
+        printf("%s\treaper.%s\trc=%d\n", ok ? "PASS" : "FAIL", stat_names[mode - 12], rc);
+        failures += !ok;
+    }
+    return failures != 0;
+}

@@ -273,6 +273,72 @@ static void check_capture(void) {
     np_free(&r);
 }
 
+/* Replace only observation/signal endpoints in a scratch copy. Use real
+   process tests above for kernel cleanup; this makes delayed observation
+   reproducible without inducing a hung kernel task or depending on load. */
+static int observe_projection(const char *unit, const char *header) {
+    size_t rn = 0, fn = 0;
+    char *r = cx_read("ext/sysx/reaper.cx", &rn);
+    char *f = cx_read("tests/fixtures/reaper-observation.cx.in", &fn);
+    size_t before = 0, imports = 0, body = 0;
+    for (size_t at = 0; r && at < rn; ) {
+        long end = tx_chr(r + at, rn - at, '\n');
+        size_t n = end < 0 ? rn - at : (size_t)end + 1;
+        if (!imports && (tx_prefix(r + at, n, "#pragma cx module ", 18) ||
+                         tx_prefix(r + at, n, "#pragma unisa module ", 21))) {
+            before = at;
+            imports = at + n;
+            body = imports;
+        } else if (imports && (tx_prefix(r + at, n, "#pragma cx use ", 15) ||
+                                tx_prefix(r + at, n, "#pragma unisa use ", 18))) {
+            body = at + n;
+        } else if (imports) {
+            break;
+        }
+        at += n;
+    }
+    int ok = 0;
+    if (body > imports && f && !cx_write(header, r + body, rn - body)) {
+        int fd = sy_open_new(unit, 0600);
+        if (fd >= 0) {
+            int failed = sy_write_all(fd, r, before) ||
+                         sy_write_all(fd, r + imports, body - imports) ||
+                         sy_write_all(fd, f, fn);
+            ok = sy_close(fd) == 0 && !failed;
+        }
+    }
+    free(r);
+    free(f);
+    return ok;
+}
+
+static void check_observation(void) {
+    char root[4096], compiler[4096], work[512], unit[640], header[640], conf[640], link[640], source[4200];
+    if (sy_cwd(root, sizeof root) || sy_realpath("unisacc.com", compiler, sizeof compiler) < 0 ||
+        cx_fmt(work, sizeof work, "%s/observe", fxdir) || cx_fmt(unit, sizeof unit, "%s/probe.cx", work) ||
+        cx_fmt(header, sizeof header, "%s/reaper-body.h", work) ||
+        cx_fmt(conf, sizeof conf, "%s/cxroot.tsv", work) || cx_fmt(link, sizeof link, "%s/cx", work) ||
+        cx_fmt(source, sizeof source, "%s/cx", root) || sy_mkdir(work, 0700)) {
+        ok(0, "observation-fixture-layout");
+        return;
+    }
+    static const char table[] = "CXROOT1\nR\tsys\tcx/sys\nR\tmem\tcx/mem\nR\ttext\tcx/text\n";
+    if (sy_symlink(source, link) || cx_write(conf, table, sizeof table - 1) || !observe_projection(unit, header)) {
+        ok(0, "observation-fixture-project");
+    } else {
+        char why[1024];
+        char *argv[] = {"sh", compiler, unit, "--", 0};
+        np_result r;
+        int rc = np_run(argv, 0, 0, 20, &r, why, sizeof why);
+        if (r.outn) sy_write_all(1, r.out, r.outn);
+        if (rc) fprintf(stderr, "%s\n", why);
+        if ((rc || r.rc) && r.errn) sy_write_all(2, r.err, r.errn);
+        ok(!rc && !r.rc && !r.residue, "observation-fixture-verdicts");
+        np_free(&r);
+    }
+    ok(sy_remove_all(work) == 0, "observation-fixture-cleanup");
+}
+
 int main(int argc, char **argv) {
     char rep[256];
     int root, g1, g2, keep_pid, eroot, d, res, dead, fds[2];
@@ -346,6 +412,7 @@ int main(int argc, char **argv) {
     ok(res == 0 && rep[0] == 0, "escape: kill_tree reports no residue");
     check_capture();
     cleanup();
+    check_observation();
     printf("CX_REAPER\tok=%d\tfailed=%d\n", nok, nfail);
     return nfail ? 1 : 0;
 }
