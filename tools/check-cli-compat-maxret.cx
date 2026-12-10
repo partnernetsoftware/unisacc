@@ -1,0 +1,138 @@
+/* tools/check-cli-compat-maxret.cx -- Class-level check for slice-migrate max_ret across all 20 units
+ * plus real VM execution of cli.o op=2 (cxc_compat_word) on all 6 forms (-l, -L, -x, separate & joined).
+ */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use text.text
+#pragma cx use text.num
+#pragma cx use mem.heap
+#pragma cx use cxlib.limits
+#pragma cx use cxlib.procrun
+#pragma cx use driver.stream_s1_m1
+#pragma cx use driver.tape_unit_table
+
+static int run_v(char **av, int timeout_s, char *out, long cap) {
+    char *o = 0; size_t on = 0;
+    int rc = cx_runv_timeout(av, timeout_s, &o, &on);
+    if (out && cap > 0) {
+        long cp = (long)on < cap - 1 ? (long)on : cap - 1;
+        if (o && cp > 0) for (long i = 0; i < cp; i++) out[i] = o[i];
+        out[cp] = 0;
+    }
+    mm_free(o);
+    return rc;
+}
+
+int main(void) {
+    int pass = 0, fail = 0;
+    int timeout_s = (int)lm_get("cmd.inner", 0);
+    if (timeout_s <= 0) { sy_eprintf("check-cli-compat-maxret: REFUSE missing cmd.inner\n"); return 2; }
+
+    /* c1: verify ALL 20 rows in exec/facts/slice-migrate.tsv match tape_unit_spec_for_self max_ret */
+    {
+        size_t n = 0; char *b = cx_read("exec/facts/slice-migrate.tsv", &n);
+        int rows = 0, ok = (b != 0);
+        long p = 0;
+        while (b && p < (long)n) {
+            long ls = p; while (p < (long)n && b[p] != '\n') p++;
+            long le = p; if (p < (long)n && b[p] == '\n') p++;
+            if (le <= ls || b[ls] == '#') continue;
+            const char *f[10]; long w[10]; int nf = 0; long q = ls;
+            while (nf < 10) {
+                long s0 = q; while (q < le && b[q] != '\t' && b[q] != '\r') q++;
+                f[nf] = b + s0; w[nf] = q - s0; nf++;
+                if (q >= le || b[q] != '\t') break;
+                q++;
+            }
+            if (nf < 7) { ok = 0; break; }
+            char u[64], mb[32];
+            tx_copy(u, sizeof u, f[0], w[0] < 63 ? w[0] : 63);
+            tx_copy(mb, sizeof mb, f[6], w[6] < 31 ? w[6] : 31);
+            TapeUnitSpec sp;
+            if (tape_unit_spec_for_self(u, &sp) != 0 || sp.max_ret != (int)tx_atol(mb)) ok = 0;
+            rows++;
+        }
+        mm_free(b);
+        if (ok && rows >= 20) { sy_printf("PASS\tc1_all_20_rows_max_ret_match\trows=%d\n", rows); pass++; }
+        else { sy_printf("FAIL\tc1_all_20_rows_max_ret_match\trows=%d\tok=%d\n", rows, ok); fail++; }
+    }
+
+    /* c2: real VM execution of cli.o op=2 (cxc_compat_word) on all 6 forms (-l, -L, -x, separate & joined) */
+    {
+        char root[256], probe_cx[320], probe_bin[320];
+        if (sy_mkdtemp(sy_tmpdir(), "cli-vm-", root, sizeof root) != 0) {
+            sy_printf("FAIL\tc2_cli_compat_all_6_forms_vm\tmkdtemp\n"); fail++;
+        } else {
+            cx_fmt(probe_cx, sizeof probe_cx, "%s/probe.cx", root);
+            cx_fmt(probe_bin, sizeof probe_bin, "%s/probe", root);
+            const char *psrc =
+                "int cxc_compat_word(const char *);\n"
+                "int main(void) {\n"
+                "  if (cxc_compat_word(\"-l\") != 'l') return 11;\n"
+                "  if (cxc_compat_word(\"-L\") != 'L') return 12;\n"
+                "  if (cxc_compat_word(\"-x\") != 'x') return 13;\n"
+                "  if (cxc_compat_word(\"-lm\") != 'l') return 14;\n"
+                "  if (cxc_compat_word(\"-L/tmp\") != 'L') return 15;\n"
+                "  if (cxc_compat_word(\"-xc\") != 'x') return 16;\n"
+                "  if (cxc_compat_word(\"-O2\") != 0) return 17;\n"
+                "  return 0;\n"
+                "}\n";
+            cx_write(probe_cx, psrc, (size_t)tx_len(psrc, 1024));
+            char *bav[] = { (char *)"sh", (char *)"./unisacc.com", probe_cx, (char *)"src/driver/cli_m1.cx", (char *)"-o", probe_bin, 0 };
+            if (run_v(bav, timeout_s, 0, 0) == 0) {
+                char *rav[] = { probe_bin, 0 };
+                int rrc = run_v(rav, timeout_s, 0, 0);
+                if (rrc == 0) { sy_printf("PASS\tc2_cli_compat_all_6_forms_vm\n"); pass++; }
+                else { sy_printf("FAIL\tc2_cli_compat_all_6_forms_vm\trc=%d\n", rrc); fail++; }
+            } else {
+                sy_printf("FAIL\tc2_cli_compat_all_6_forms_vm\tbuild\n"); fail++;
+            }
+            (void)sy_remove_all(root);
+        }
+    }
+
+    /* c3: slice-migrate-gen refuses cli max_ret=16 (under guest char-code range) with rc 2 */
+    {
+        char td[256], dir[512], p[512], out[2048];
+        if (sy_mkdtemp(sy_tmpdir(), "cli-gen-", td, sizeof td) != 0) {
+            sy_printf("FAIL\tc3_gen_refuses_cli_max_ret_16\tmkdtemp\n"); fail++;
+        } else {
+            cx_fmt(dir, sizeof dir, "%s/exec/facts", td); sy_mkdir_all(dir, 0700);
+            cx_fmt(dir, sizeof dir, "%s/exec/tape/guests", td); sy_mkdir_all(dir, 0700);
+            size_t sn = 0, gn = 0;
+            char *sb = cx_read("exec/facts/slice-migrate.tsv", &sn);
+            char *gb = cx_read("exec/tape/guests/cli_guest.cx", &gn);
+            if (sb && gb) {
+                long hit = tx_find(sb, (long)sn, "CLI1\tmain\t255", 13);
+                if (hit >= 0) { sb[hit + 10] = '1'; sb[hit + 11] = '6'; sb[hit + 12] = ' '; }
+                cx_fmt(p, sizeof p, "%s/exec/facts/slice-migrate.tsv", td); cx_write(p, sb, sn);
+                cx_fmt(p, sizeof p, "%s/exec/tape/guests/cli_guest.cx", td); cx_write(p, gb, gn);
+                char *av[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/slice-migrate-gen.cx",
+                               (char *)"--check", (char *)"--root", td, 0 };
+                int rc = run_v(av, timeout_s, out, sizeof out);
+                if (rc == 2 && tx_find(out, tx_len(out, sizeof out), "max-ret-under-guest-range", 25) >= 0) {
+                    sy_printf("PASS\tc3_gen_refuses_cli_max_ret_16\n"); pass++;
+                } else {
+                    sy_printf("FAIL\tc3_gen_refuses_cli_max_ret_16\trc=%d\t%s\n", rc, out); fail++;
+                }
+                if (hit >= 0) { sb[hit + 10] = '0'; sb[hit + 11] = ' '; sb[hit + 12] = ' '; }
+                cx_fmt(p, sizeof p, "%s/exec/facts/slice-migrate.tsv", td); cx_write(p, sb, sn);
+                int rc0 = run_v(av, timeout_s, out, sizeof out);
+                if (rc0 == 2 && tx_find(out, tx_len(out, sizeof out), "max-ret-under-guest-range", 25) >= 0) {
+                    sy_printf("PASS\tc4_gen_refuses_max_ret_0\n"); pass++;
+                } else {
+                    sy_printf("FAIL\tc4_gen_refuses_max_ret_0\trc=%d\t%s\n", rc0, out); fail++;
+                }
+            } else {
+                sy_printf("FAIL\tc3_gen_refuses_cli_max_ret_16\tread\n"); fail++;
+            }
+            mm_free(sb); mm_free(gb);
+            (void)sy_remove_all(td);
+        }
+    }
+
+    sy_printf("CHECK_CLI_COMPAT_MAXRET\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}
