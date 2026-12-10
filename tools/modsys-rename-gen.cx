@@ -213,6 +213,11 @@ static int find_seen_new(const char *nw) {
 static void emit_row(char *out, long *olen, char *mout, long *molen, const char *old_name, const char *cmod, const char *pfx, const char *new_name, const char *repo, const char *gen_from, int *nrows, int *nmirrors, int *nmlocal) {
     char final_new[128];
     tx_copy(final_new, sizeof final_new, new_name, tx_len(new_name, 127));
+    if (tx_eqz(cmod, "sys.proc") && tx_len(old_name, 128) > 8 && tx_same(old_name, 8, "sy_proc_", 8)) {
+        cx_fmt(final_new, sizeof final_new, "proc_ex_%s", old_name + 8);
+    } else if (tx_eqz(cmod, "core.transition") && tx_eqz(old_name, "cxtn_transition")) {
+        tx_copy(final_new, sizeof final_new, "transition_cxtn", 15);
+    }
     const char *mirror_of = "-";
     int si = find_seen_new(final_new);
     if (si >= 0) {
@@ -235,8 +240,12 @@ static void emit_row(char *out, long *olen, char *mout, long *molen, const char 
         tx_copy(g_seen_repo[g_nseen], 24, repo, tx_len(repo, 23));
         g_nseen++;
     }
-    char row[460];
-    cx_fmt(row, sizeof row, "%s\t%s\t%s\t%s\tok\t%s\t%s\t%s\n", old_name, cmod, pfx, final_new, repo, mirror_of, gen_from);
+    const char *sub_pkg = "-";
+    if (tx_eqz(cmod, "cxlib.netpack") || tx_eqz(cmod, "cxlib.ckassert") || tx_eqz(cmod, "cxlib.ckreceipt") ||
+        tx_eqz(cmod, "cxlib.commandlimits") || tx_eqz(cmod, "cxlib.sessionroot") || tx_eqz(cmod, "cxlib.ckrun") ||
+        tx_eqz(cmod, "cxlib.limits")) sub_pkg = "base";
+    char row[480];
+    cx_fmt(row, sizeof row, "%s\t%s\t%s\t%s\tok\t%s\t%s\t%s\t%s\n", old_name, cmod, pfx, final_new, repo, mirror_of, gen_from, sub_pkg);
     long rl = tx_len(row, sizeof row);
     if (tx_eqz(repo, "moltbaby") && tx_eqz(mirror_of, "-")) {
         if (*molen + rl < 524288) { for (long k = 0; k < rl; k++) mout[(*molen)++] = row[k]; }
@@ -270,7 +279,7 @@ int main(int argc, char **argv) {
     char *mout = (char *)mm_alloc(524288);
     if (!out || !mout) return 2;
     long olen = 0, molen = 0;
-    const char *hdr = "# old_name\tcanonical_module\tprefix\tnew_name\tstatus\towner_repo\tmirror_of\tgenerated_from\n";
+    const char *hdr = "# old_name\tcanonical_module\tprefix\tnew_name\tstatus\towner_repo\tmirror_of\tgenerated_from\tsub_package\n";
     long hl = tx_len(hdr, 128);
     for (long k = 0; k < hl; k++) { out[olen++] = hdr[k]; mout[molen++] = hdr[k]; }
 
@@ -422,12 +431,67 @@ int main(int argc, char **argv) {
     emit_row(out, &olen, mout, &molen, "cx_fmt", "text.fmt", ipfx, inew, "cx-pkgs", "-", &nrows, &nmirrors, &nmlocal);
     resolve_prefix("sys.fs", ipfx, sizeof ipfx, igf, sizeof igf); cx_fmt(inew, sizeof inew, "%s_read_alloc", ipfx);
     emit_row(out, &olen, mout, &molen, "cx_read", "sys.fs", ipfx, inew, "cx-pkgs", "-", &nrows, &nmirrors, &nmlocal);
-    cx_fmt(inew, sizeof inew, "%s_write_atomic_bytes", ipfx);
+    cx_fmt(inew, sizeof inew, "%s_write_atomic", ipfx);
     emit_row(out, &olen, mout, &molen, "cx_write", "sys.fs", ipfx, inew, "cx-pkgs", "-", &nrows, &nmirrors, &nmlocal);
     resolve_prefix("sys.sha", ipfx, sizeof ipfx, igf, sizeof igf); cx_fmt(inew, sizeof inew, "%s_hex", ipfx);
     emit_row(out, &olen, mout, &molen, "cx_sha256_hex", "sys.sha", ipfx, inew, "cx-pkgs", "-", &nrows, &nmirrors, &nmlocal);
     resolve_prefix("sys.proc", ipfx, sizeof ipfx, igf, sizeof igf); cx_fmt(inew, sizeof inew, "%s_runv_timeout", ipfx);
     emit_row(out, &olen, mout, &molen, "cx_runv_timeout", "sys.proc", ipfx, inew, "cx-pkgs", "-", &nrows, &nmirrors, &nmlocal);
+
+    /* Refuse any same-module new_name collision (two distinct old_names -> same new_name) */
+    {
+        int ncoll = 0;
+        long p1 = 0;
+        while (p1 < olen && out[p1] != '\n') p1++;
+        if (p1 < olen) p1++;
+        while (p1 < olen) {
+            long l1 = p1;
+            while (p1 < olen && out[p1] != '\n') p1++;
+            long e1 = p1;
+            if (p1 < olen) p1++;
+            /* parse col0=old1, col1=mod1, col3=new1 */
+            long c1b[5], c1e[5]; int nc1 = 0;
+            long q = l1;
+            while (q <= e1 && nc1 < 5) {
+                c1b[nc1] = q;
+                while (q < e1 && out[q] != '\t') q++;
+                c1e[nc1] = q;
+                nc1++;
+                if (q < e1) q++;
+            }
+            if (nc1 < 4) continue;
+            long p2 = p1;
+            while (p2 < olen) {
+                long l2 = p2;
+                while (p2 < olen && out[p2] != '\n') p2++;
+                long e2 = p2;
+                if (p2 < olen) p2++;
+                long c2b[5], c2e[5]; int nc2 = 0;
+                long q2 = l2;
+                while (q2 <= e2 && nc2 < 5) {
+                    c2b[nc2] = q2;
+                    while (q2 < e2 && out[q2] != '\t') q2++;
+                    c2e[nc2] = q2;
+                    nc2++;
+                    if (q2 < e2) q2++;
+                }
+                if (nc2 < 4) continue;
+                if (c1e[1] - c1b[1] == c2e[1] - c2b[1] && tx_same(out + c1b[1], c1e[1] - c1b[1], out + c2b[1], c2e[1] - c2b[1]) &&
+                    c1e[3] - c1b[3] == c2e[3] - c2b[3] && tx_same(out + c1b[3], c1e[3] - c1b[3], out + c2b[3], c2e[3] - c2b[3]) &&
+                    !(c1e[0] - c1b[0] == c2e[0] - c2b[0] && tx_same(out + c1b[0], c1e[0] - c1b[0], out + c2b[0], c2e[0] - c2b[0]))) {
+                    sy_eprintf("MODSYS_RENAME_GEN\tCOLLISION\tmodule=%.*s\tnew=%.*s\told1=%.*s\told2=%.*s\n",
+                               (int)(c1e[1] - c1b[1]), out + c1b[1], (int)(c1e[3] - c1b[3]), out + c1b[3],
+                               (int)(c1e[0] - c1b[0]), out + c1b[0], (int)(c2e[0] - c2b[0]), out + c2b[0]);
+                    ncoll++;
+                }
+            }
+        }
+        if (ncoll > 0) {
+            sy_eprintf("MODSYS_RENAME_GEN\tREFUSE\tcollisions=%d\n", ncoll);
+            mm_free(out); mm_free(mout);
+            return 1;
+        }
+    }
 
     if (docheck) {
         int64_t en = 0, men = 0;

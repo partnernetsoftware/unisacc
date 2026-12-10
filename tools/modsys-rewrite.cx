@@ -15,6 +15,7 @@
 #define MAX_MAP 8192
 static char g_old[MAX_MAP][64];
 static char g_mod[MAX_MAP][96];
+static char g_pfx[MAX_MAP][64];
 static char g_new[MAX_MAP][96];
 static int g_nm;
 
@@ -40,12 +41,13 @@ static int load_map(const char *path) {
         long f0 = ls, e0 = ls; while (e0 < le && b[e0] != '\t') e0++;
         long q = (e0 < le) ? e0 + 1 : le;
         long f1 = q; while (q < le && b[q] != '\t') q++; long e1 = q; if (q < le) q++;
-        while (q < le && b[q] != '\t') q++; if (q < le) q++; /* skip prefix */
+        long f2 = q; while (q < le && b[q] != '\t') q++; long e2 = q; if (q < le) q++;
         long f3 = q, e3 = q; while (e3 < le && b[e3] != '\t') e3++;
-        long l0 = e0 - f0, l1 = e1 - f1, l3 = e3 - f3;
+        long l0 = e0 - f0, l1 = e1 - f1, l2 = e2 - f2, l3 = e3 - f3;
         if (l0 > 0 && l0 < 63 && l1 > 0 && l1 < 95 && l3 > 0 && l3 < 95) {
             tx_copy(g_old[g_nm], 64, b + f0, l0);
             tx_copy(g_mod[g_nm], 96, b + f1, l1);
+            tx_copy(g_pfx[g_nm], 64, b + f2, l2 < 63 ? l2 : 63);
             tx_copy(g_new[g_nm], 96, b + f3, l3);
             g_nm++;
         }
@@ -120,10 +122,11 @@ static void collect_missing_direct_uses(const char *src, long n) {
                     /* Also check if short name of g_mod[idx] is already used (will be canonicalized in place) */
                     const char *ls = g_mod[idx];
                     for (const char *p = g_mod[idx]; *p; p++) if (*p == '.') ls = p + 1;
-                    char sp[128], sm[128];
+                    char sp[128], sm[128], sm2[128];
                     cx_fmt(sp, sizeof sp, "use %s\n", ls);
                     cx_fmt(sm, sizeof sm, "module %s\n", ls);
-                    if (tx_find(src, n, sp, tx_len(sp, 127)) < 0 && tx_find(src, n, sm, tx_len(sm, 127)) < 0) {
+                    cx_fmt(sm2, sizeof sm2, "module %s ", ls);
+                    if (tx_find(src, n, sp, tx_len(sp, 127)) < 0 && tx_find(src, n, sm, tx_len(sm, 127)) < 0 && tx_find(src, n, sm2, tx_len(sm2, 127)) < 0) {
                         int dup = 0;
                         for (int k = 0; k < g_nneed; k++) if (tx_eqz(g_need_mods[k], g_mod[idx])) { dup = 1; break; }
                         if (!dup && g_nneed < 64) tx_copy(g_need_mods[g_nneed++], 96, g_mod[idx], tx_len(g_mod[idx], 95));
@@ -138,11 +141,13 @@ static void collect_missing_direct_uses(const char *src, long n) {
 
 static int file_uses_or_is_mod(const char *src, long n, const char *mod) {
     if (tx_eqz(mod, "text.fmt")) return 1; /* declared prelude */
-    char pat1[128], pat2[128];
+    char pat1[128], pat2[128], pat3[128];
     cx_fmt(pat1, sizeof pat1, "use %s\n", mod);
     cx_fmt(pat2, sizeof pat2, "module %s\n", mod);
+    cx_fmt(pat3, sizeof pat3, "module %s ", mod);
     if (tx_find(src, n, pat1, tx_len(pat1, 127)) >= 0) return 1;
     if (tx_find(src, n, pat2, tx_len(pat2, 127)) >= 0) return 1;
+    if (tx_find(src, n, pat3, tx_len(pat3, 127)) >= 0) return 1;
     return 0;
 }
 
@@ -193,9 +198,10 @@ static void collect_file_statics(const char *src, long n) {
         long l1 = p; if (p < n && src[p] == '\n') p++;
         long ll = l1 - l0;
         if (!tx_prefix(src + l0, ll, "static ", 7)) continue;
-        /* Collect all old-prefix identifiers on top-level static declaration lines */
+        /* Collect declared static identifier only (stop at '=' or '(' so RHS/params never shadow public defs) */
         long i = l0 + 7;
         while (i < l1 && g_ns < MAX_STATICS) {
+            if (src[i] == '=' || src[i] == '(') break;
             if (is_id(src[i]) && !(src[i] >= '0' && src[i] <= '9')) {
                 long s0 = i; while (i < l1 && is_id(src[i])) i++;
                 long tl = i - s0;
@@ -254,9 +260,11 @@ static int is_file_static(const char *s, long n) {
 
 static char g_pubs[256][64];
 static int g_npubs = 0;
+static char g_pub_pfx[64];
 
 static void collect_file_pubs(const char *src, long n) {
     g_npubs = 0;
+    g_pub_pfx[0] = 0;
     if (tx_find(src, n, "#pragma cx pub ", 15) >= 0) return; /* already has pub list -> idempotent */
     if (tx_find(src, n, "#pragma cx module ", 18) < 0 && tx_find(src, n, "#pragma unisa module ", 21) < 0) return;
     long p = 0;
@@ -281,6 +289,12 @@ static void collect_file_pubs(const char *src, long n) {
                 if (idx >= 0 && g_npubs < 256) {
                     const char *nm = g_new[idx];
                     long nml = tx_len(nm, 63);
+                    if (tx_find(nm, nml, "__attribute__", 13) >= 0) continue;
+                    if (!g_pub_pfx[0] && g_pfx[idx][0]) tx_copy(g_pub_pfx, 64, g_pfx[idx], tx_len(g_pfx[idx], 63));
+                    if (g_pub_pfx[0]) {
+                        long ppl = tx_len(g_pub_pfx, 63);
+                        if (!(nml > ppl && tx_prefix(nm, nml, g_pub_pfx, ppl) && nm[ppl] == '_')) continue;
+                    }
                     int dup = 0;
                     for (int k = 0; k < g_npubs; k++) if (tx_same(g_pubs[k], tx_len(g_pubs[k], 63), nm, nml)) { dup = 1; break; }
                     if (!dup) tx_copy(g_pubs[g_npubs++], 64, nm, nml);
@@ -426,16 +440,37 @@ int main(int argc, char **argv) {
                     for (int k = 0; k < 11; k++) out[olen++] = rep[k];
                     i += 14;
                 }
+                long mline_s = i;
                 while (i < (long)n && src[i] != '\n') out[olen++] = src[i++];
+                long mline_e = i;
+                if (g_pub_pfx[0] && tx_find(src + mline_s, mline_e - mline_s, " prefix ", 8) < 0) {
+                    /* extract last segment of module name on this line */
+                    long ms2 = mline_s;
+                    if (tx_prefix(src + ms2, mline_e - ms2, "#pragma cx ", 11)) ms2 += 11;
+                    if (tx_prefix(src + ms2, mline_e - ms2, "module ", 7)) ms2 += 7;
+                    while (ms2 < mline_e && (src[ms2] == ' ' || src[ms2] == '\t')) ms2++;
+                    long me2 = ms2;
+                    while (me2 < mline_e && src[me2] != ' ' && src[me2] != '\t' && src[me2] != '\r') me2++;
+                    long last_s = ms2;
+                    for (long k = ms2; k < me2; k++) if (src[k] == '.') last_s = k + 1;
+                    long pl = tx_len(g_pub_pfx, 63);
+                    if (me2 > last_s && !tx_same(src + last_s, me2 - last_s, g_pub_pfx, pl)) {
+                        const char *pr = " prefix ";
+                        for (int k = 0; k < 8; k++) out[olen++] = pr[k];
+                        for (long k = 0; k < pl; k++) out[olen++] = g_pub_pfx[k];
+                    }
+                }
                 if (i < (long)n && src[i] == '\n') out[olen++] = src[i++];
                 if (!pub_emitted && g_npubs > 0) {
                     pub_emitted = 1;
                     for (int k = 0; k < g_npubs; k++) {
                         if (k % 8 == 0) {
-                            const char *ph = "#pragma cx pub";
-                            for (int m = 0; m < 14; m++) out[olen++] = ph[m];
+                            const char *ph = "#pragma cx pub ";
+                            for (int m = 0; m < 15; m++) out[olen++] = ph[m];
+                        } else {
+                            out[olen++] = ',';
+                            out[olen++] = ' ';
                         }
-                        out[olen++] = ' ';
                         long pl = tx_len(g_pubs[k], 63);
                         for (long m = 0; m < pl; m++) out[olen++] = g_pubs[k][m];
                         if (k % 8 == 7 || k + 1 == g_npubs) out[olen++] = '\n';
@@ -538,6 +573,63 @@ int main(int argc, char **argv) {
             continue;
         }
         out[olen++] = src[i++];
+    }
+
+    /* Prune unused '#pragma cx use PATH' lines when --prune-unused-use is passed (fixes E104 unused use) */
+    int prune_unused = 0;
+    for (int ai = 1; ai < argc; ai++) if (tx_same(argv[ai], tx_len(argv[ai], 32), "--prune-unused-use", 18)) prune_unused = 1;
+    if (prune_unused) {
+        char *out2 = (char *)mm_alloc((size_t)olen + 1);
+        long olen2 = 0, p = 0;
+        if (out2) {
+            while (p < olen) {
+                long lb = p;
+                while (p < olen && out[p] != '\n') p++;
+                long le = p;
+                if (p < olen && out[p] == '\n') p++;
+                int drop = 0;
+                if (le - lb > 15 && tx_same(out + lb, 15, "#pragma cx use ", 15)) {
+                    long mb = lb + 15;
+                    while (mb < le && (out[mb] == ' ' || out[mb] == '\t')) mb++;
+                    long me = mb;
+                    while (me < le && out[me] != ' ' && out[me] != '\t' && out[me] != '(' && out[me] != '\r') me++;
+                    long rest = me;
+                    while (rest < le && (out[rest] == ' ' || out[rest] == '\t')) rest++;
+                    if (me > mb && (rest >= le || out[rest] == '\r')) {
+                        long tail = mb;
+                        for (long k = mb; k < me; k++) if (out[k] == '.') tail = k + 1;
+                        long plen = me - tail;
+                        if (plen > 0) {
+                            int used = 0;
+                            long q = 0;
+                            while (q < olen && !used) {
+                                long qlb = q;
+                                while (q < olen && out[q] != '\n') q++;
+                                long qle = q;
+                                if (q < olen && out[q] == '\n') q++;
+                                if (qle - qlb >= 7 && tx_same(out + qlb, 7, "#pragma", 7)) continue;
+                                for (long s = qlb; s + plen + 1 < qle; s++) {
+                                    unsigned char pc = (s > qlb) ? (unsigned char)out[s - 1] : 0;
+                                    int prev_id = (pc >= 'a' && pc <= 'z') || (pc >= 'A' && pc <= 'Z') || (pc >= '0' && pc <= '9') || pc == '_';
+                                    if (out[s] == out[tail] && !prev_id &&
+                                        tx_same(out + s, plen, out + tail, plen) && out[s + plen] == '_') {
+                                        used = 1;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!used) drop = 1;
+                        }
+                    }
+                }
+                if (!drop) {
+                    for (long k = lb; k < p; k++) out2[olen2++] = out[k];
+                }
+            }
+            mm_free(out);
+            out = out2;
+            olen = olen2;
+        }
     }
 
     int total = mapped_call + mapped_addr_fnptr + mapped_other + unmap_macro + unmap_str + missing_pfx;
