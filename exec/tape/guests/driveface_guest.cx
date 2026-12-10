@@ -2011,6 +2011,13 @@ static us_i64 *at_aoff; static int *at_atype; static int *at_asect; static int *
 static int at_cursec;                                  /* 1 text 2 data 3 bss 4 tape */
 static int at_lineno;
 int at_aerr(char *m) { at_err = m; return 1; }
+/* Section bytes that reach the guest's AT_MAXT buffer cannot fit an object
+   whose output cap is not larger than AT_MAXT: report the output-cap refusal
+   (hdr[12]=2) like the native path instead of a guest-internal size error. */
+static int at_secbig(char *m) {
+    if (df_out_cap <= (long)AT_MAXT) df_out_ovf = 1;
+    return at_aerr(m);
+}
 /* define a label in the current section at the current offset */
 int at_deflabel(char *s, int n, us_i64 val) {
     int j; j = at_sym(s, n); if (j < 0) return 1;
@@ -2046,7 +2053,7 @@ int at_datadir(char *s, int n, char *buf, us_i64 *len, int nobits) {
             if (!at_num(s+a,b-a,&v)) return at_aerr("as: word requires a numeric constant");
             if ((width == 2 && (v < -32768 || v > 65535)) ||
                 (width == 4 && (v < -2147483648LL || v > 4294967295LL))) return at_aerr("as: word constant out of range");
-            if (*len > AT_MAXT-width) return at_aerr("as: section too large");
+            if (*len > AT_MAXT-width) return at_secbig("as: section too large");
             for (j = 0; j < width; j++) buf[(*len)++] = ((us_u64)v >> (j*8)) & 255;
             a = b+1; if (a == n) return at_aerr("as: trailing word comma");
         }
@@ -2060,14 +2067,15 @@ int at_datadir(char *s, int n, char *buf, us_i64 *len, int nobits) {
             us_i64 v; b = a; while (b < pl && p[b] != 44) b = b + 1;
             { int x; int y; x = a; y = b; while (x < y && at_sp(p[x])) x = x + 1; while (y > x && at_sp(p[y - 1])) y = y - 1;
               if (!at_num(p + x, y - x, &v) || v < -128 || v > 255) return at_aerr("as: bad .byte value"); }
-            if (*len >= AT_MAXT) return at_aerr("as: section too large");
+            if (*len >= AT_MAXT) return at_secbig("as: section too large");
             buf[*len] = v & 255; *len = *len + 1; a = b + 1;
         }
         return 0;
     }
     if (at_is(s, k, ".zero") || at_is(s, k, ".skip") || at_is(s, k, ".space")) {
         us_i64 v; int x; x = k; while (x < n && at_sp(s[x])) x = x + 1;
-        if (!at_num(s + x, n - x, &v) || v < 0 || v >= AT_MAXT - *len) return at_aerr("as: bad .zero size");
+        if (!at_num(s + x, n - x, &v) || v < 0) return at_aerr("as: bad .zero size");
+        if (v >= AT_MAXT - *len) return nobits ? at_aerr("as: bad .zero size") : at_secbig("as: bad .zero size");
         if (!nobits) { us_i64 q; q = 0; while (q < v) { buf[*len + q] = 0; q = q + 1; } }
         *len = *len + v; return 0;
     }
@@ -2084,18 +2092,18 @@ int at_datadir(char *s, int n, char *buf, us_i64 *len, int nobits) {
                 if (c >= 48 && c <= 55) { int v; int d; v = 0; d = 0; while (d < 3 && x < n && s[x] >= 48 && s[x] <= 55) { v = v * 8 + (s[x] - 48); x = x + 1; d = d + 1; } c = v & 255; x = x - 1; }
                 else { if (c == 110) c = 10; else { if (c == 116) c = 9; else { if (c == 114) c = 13; else { if (c == 48) c = 0; } } } }
             }
-            if (*len >= AT_MAXT) return at_aerr("as: section too large");
+            if (*len >= AT_MAXT) return at_secbig("as: section too large");
             buf[*len] = c; *len = *len + 1; x = x + 1;
         }
         if (x >= n) return at_aerr("as: unterminated string");
         x++; while (x < n && at_sp(s[x])) x++;
         if (x != n) return at_aerr("as: trailing string tokens");
-        if (z) { if (*len >= AT_MAXT) return at_aerr("as: section too large"); buf[*len] = 0; *len = *len + 1; }
+        if (z) { if (*len >= AT_MAXT) return at_secbig("as: section too large"); buf[*len] = 0; *len = *len + 1; }
         return 0;
     }
     if (at_is(s,k,".p2align") || at_is(s,k,".balign") || at_is(s,k,".align")) {
         us_i64 a; if (!at_alignment(s,n,&a)) return at_aerr("as: bad alignment");
-        while (*len % a) { if (*len >= AT_MAXT) return at_aerr("as: section too large"); if (!nobits) buf[*len]=0; (*len)++; }
+        while (*len % a) { if (*len >= AT_MAXT) return nobits ? at_aerr("as: section too large") : at_secbig("as: section too large"); if (!nobits) buf[*len]=0; (*len)++; }
         return 0;
     }
     return at_aerr("as: directive not in the subset");
