@@ -134,9 +134,19 @@ static unsigned char *renumber(const unsigned char *b, long n, long *nn) {
     if (!o) die("alloc");
     while (i < n) {
         if (i + 12 <= n && !memcmp(b + i, "__unisacc_", 10) &&
-            (b[i + 10] == 'L' || b[i + 10] == 'R') && b[i + 11] >= '0' && b[i + 11] <= '9') {
-            if(mm_copy(o+w,n*2+1-w,b+i,11))die("label-copy-bounds");w+=11;i+=11;o[w++]='9';
-        } else o[w++] = b[i++];
+            (b[i + 10] == 'L' || b[i + 10] == 'R')) {
+            long num_at = i + 11;
+            while (num_at < n && b[num_at] != '\n' && b[num_at] != ' ' && b[num_at] != ':' && b[num_at] != '.') num_at++;
+            if (num_at < n && b[num_at] == '.') num_at++;
+            else num_at = i + 11;
+            if (num_at < n && b[num_at] >= '0' && b[num_at] <= '9') {
+                long plen = num_at - i;
+                if (mm_copy(o + w, n * 2 + 1 - w, b + i, plen)) die("label-copy-bounds");
+                w += plen; i += plen; o[w++] = '9';
+                continue;
+            }
+        }
+        o[w++] = b[i++];
     }
     o[w] = 0; *nn = w; return o;
 }
@@ -201,6 +211,33 @@ static void contracts(void) {
     fallback(&a, "lnx/arm64", 0, 0, 0, "contract7.nondefault-target-original-oracle-exact");
     ck(!uc_lower_allowed("lnx/x86_64", "lower", 0, 0, 0), "route.non-prune-denied");
     ck(!uc_lower_allowed("lnx/x86_64", "prune", 0, 0, 1), "route.extras-denied");
+    /* Drift guard & format coverage: unknown prefix, malformed label, and legacy numeric label. */
+    {
+        unsigned char *dr = mm_alloc(a.rn + 1);
+        if (!dr) die("alloc");
+        if (mm_copy(dr, a.rn + 1, a.raw, a.rn)) die("drift-copy-bounds");
+        for (long di = 0; di + 10 <= a.rn; di++) {
+            if (!memcmp(dr + di, "__unisacc_", 10)) mm_copy(dr + di, 10, "__unknlbl_", 10);
+        }
+        unsigned char *dt = 0; long dtn = 0;
+        ck(uc_lower_prepare(dr, a.rn, &dt, &dtn) == 0, "contract4.label-format-drift-rejected");
+        mm_free(dt); mm_free(dr);
+        /* Malformed label (__unisacc_Lbad:) must be rejected by uc_lower_parse. */
+        const char *bad_t = "_start:\n.bss __argvv 8\n__unisacc_Lbad:\nmain:\n__init:\n__main_ret:\n.end\n";
+        dt = 0; dtn = 0;
+        ck(uc_lower_prepare((const unsigned char *)bad_t, (long)strlen(bad_t), &dt, &dtn) == 0, "contract4.malformed-label-rejected");
+        mm_free(dt);
+        /* Legacy numeric label (__unisacc_L7:) must parse and renumber without touching __unisacc_X7:. */
+        const char *leg_t = "_start:\n.bss __argvv 8\n__unisacc_L7:\nmain:\n__init:\n__main_ret:\n.end\n";
+        dt = 0; dtn = 0;
+        ck(uc_lower_prepare((const unsigned char *)leg_t, (long)strlen(leg_t), &dt, &dtn) == 1, "contract4.legacy-numeric-label-accepted");
+        mm_free(dt);
+        const char *mix_t = "__unisacc_L7:\n__unisacc_X7:\n";
+        long mn = 0; unsigned char *mr = renumber((const unsigned char *)mix_t, (long)strlen(mix_t), &mn);
+        const char *want_mix = "__unisacc_L97:\n__unisacc_X7:\n";
+        ck(eq(mr, mn, (const unsigned char *)want_mix, (long)strlen(want_mix)), "contract4.renumber-legacy-and-non-lr");
+        mm_free(mr);
+    }
     release(&a); release(&b); release(&c); release(&small);
 }
 static void baseline(int k) {
