@@ -50,8 +50,9 @@
  *                 score_adj=K/(N-A)(=G) min=M verdict=PASS|FAIL
  * (cov mutants are reported apart as MUTATION_COVERAGE funcs=N covered=K uncovered=U allowed=W, followed by
  * one MG_UNCOVERED file func allowed|blocking line per uncovered function).  rc 0 when the adjudicated score
- * >= min-score (default 0.6) and every uncovered function is listed in --allow-uncovered, rc 1 otherwise,
- * rc 2 on refusal
+ * >= min-score (default 0.6) and every uncovered function is listed in --allow-uncovered, rc 1 otherwise.
+ * An unfinished plan reports INCOMPLETE with its selected count and identities, but publishes neither
+ * coverage counts nor mutation-receipt.tsv. rc 2 on refusal
  * (bad arguments, patch does not apply, baseline check not green, no mutant).  N = 0 is a refusal.
  *
 
@@ -1468,7 +1469,7 @@ static void dyn_app(DynBuf *d, const char *s, size_t n) {
 }
 
 static int report(void) {
-    char p[1024], sv[1 << 16], unc[8192]; size_t n; char *tsv, *s, *e; int N = 0, K = 0, S = 0, C = 0, CN = 0, CK = 0, CS = 0, GN = 0, GS = 0, sk = 0, missing = 0, verdict;
+    char p[1024], sv[1 << 16], unc[8192]; size_t n; char *tsv, *s, *e; int N = 0, K = 0, S = 0, C = 0, CN = 0, CK = 0, CS = 0, GN = 0, GS = 0, sk = 0, missing = 0, selected = 0, verdict;
     int A = 0, CW = 0, uk = 0, md_N = 0, md_K = 0, md_S = 0, md_L = 0, md_A = 0, md_F = 0, md_C = 0, md_D = 0; char **AU, **AJ; int nau, naj;
     DynBuf sum_buf = {0}, md_buf = {0};
     FILE *quality_file = 0;
@@ -1503,8 +1504,10 @@ static int report(void) {
         e = s; while (e < tsv + n && *e != '\n') e++;
         L = (int)(e - s); if (L <= 0 || L >= (int)sizeof row) continue;
         cp(row, (long)sizeof row, s, L); row[L] = 0; id = atoi(row); slot = id % g_par;
+        if (id != selected++) die2("noncontiguous selected mutant IDs", p);
         { char *t = row; int k; for (k = 0; k < 3 && t; k++) t = strchr(t + 1, '\t'); kind = t ? t + 1 : ""; }
         int iscov = !strncmp(kind, "cov", 3);
+        int isguard = !strncmp(kind, "guard", 5);
         cx_fmt(key, sizeof key, "%d\t", id);
         /* Prefer per-mutant result m/<id>.res and verify its prep identity */
         { char mres[1024], hdr[64]; size_t mrn = 0;
@@ -1587,12 +1590,16 @@ static int report(void) {
             if (!iscov) { qualities[q]++; qa += q_adj; }
             fprintf(quality_file, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n", id, fl, ln, kd, quality_labels[q], qr, qi, q_adj);
         }
-        if (!r) { missing++; continue; }
+        if (!r || qrc == 124 || qrc == 137 || qrc == 142 || qrc == 143) { missing++; continue; }
         if (q == Q_INVALID) {
-            if (iscov) missing++;
+            if (iscov || isguard) missing++;
             continue;
         }
-        if (!strncmp(r, "compile_fail", 12) || !strncmp(r, "build_fail", 10)) { C++; continue; }
+        if (!strncmp(r, "compile_fail", 12) || !strncmp(r, "build_fail", 10)) {
+            C++;
+            if (iscov || isguard) missing++;
+            continue;
+        }
         if (iscov) {
             CN++;
             if (g_scope_product ? cov_live_kill : !strncmp(r, "killed", 6)) CK++;
@@ -1607,7 +1614,6 @@ static int report(void) {
         }
         else {
             N++;
-            int isguard = !strncmp(kind, "guard", 5);
             if (isguard) GN++;
             if (!strncmp(r, "killed", 6)) K++;
             else { S++; A += is_adj; if (isguard) GS++; }
@@ -1635,21 +1641,19 @@ static int report(void) {
     double sc = N ? (double)K / N : 0.0;
     int NA = N - A; double sa = NA > 0 ? (double)K / NA : (N > 0 ? 1.0 : 0.0);
     /* uncovered > 0 fails unless every uncovered function is allowed by the reviewer list */
-    verdict = (N > 0 && sa + 1e-9 >= eff_min && CS == CW && missing == 0) ? 0 : 1;
-    {   char rp[1024], rbuf[2048], psha[65], csha[65], asha[65], cfile[1024];
+    int incomplete = missing || (g_cov && !CN);
+    verdict = (N > 0 && sa + 1e-9 >= eff_min && CS == CW && !incomplete) ? 0 : 1;
+    if (strlen(g_conf_patch_sha) != 64) die2("missing patch_sha in conf.tsv", g_out);
+    if (g_patch && g_patch[0]) {
+        char cmd[1400], hash[128];
+        cx_fmt(cmd, sizeof cmd, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_patch);
+        if (sh(cmd, hash, sizeof hash, 5) || strlen(hash) < 64) die2("cannot hash --patch", g_patch);
+        if (memcmp(hash, g_conf_patch_sha, 64))
+            die2("patch-sha-mismatch against prep conf", g_patch);
+    }
+    if (!incomplete) {   char rp[1024], rbuf[2048], psha[65], csha[65], asha[65], cfile[1024];
         psha[0] = csha[0] = asha[0] = 0;
-        { char cmd2[1400], hb[128], caller_psha[65];
-          caller_psha[0] = 0;
-          if (!g_conf_patch_sha[0] || strlen(g_conf_patch_sha) != 64)
-              die2("missing patch_sha in conf.tsv", g_out);
-          if (g_patch && g_patch[0]) {
-              cx_fmt(cmd2, sizeof cmd2, "sha256sum '%s' 2>/dev/null | cut -c1-64", g_patch);
-              if (sh(cmd2, hb, sizeof hb, 5) != 0 || strlen(hb) < 64)
-                  die2("cannot hash --patch", g_patch);
-              cp(caller_psha, sizeof caller_psha, hb, 64); caller_psha[64] = 0;
-              if (strcmp(caller_psha, g_conf_patch_sha) != 0)
-                  die2("patch-sha-mismatch against prep conf", g_patch);
-          }
+        { char cmd2[1400], hb[128];
           cp(psha, sizeof psha, g_conf_patch_sha, 64); psha[64] = 0;
           cx_fmt(cfile, sizeof cfile, "%s/checks.lf", g_out);
           { FILE *cf = fopen(cfile, "w");
@@ -1679,13 +1683,21 @@ static int report(void) {
     }
     if (g_scope_product && (md_K + md_S + md_L != md_N || md_C + md_D != md_F))
         die2("MUTATION_DIFF accounting mismatch", "");
-    { char head[16384];
+    if (incomplete) {
+        char head[512];
+        const char *reason = missing ? "selected-results-missing" : "no-coverage-evidence";
+        if (cx_fmt(head, sizeof head,
+                   "MUTATION_GATE prep_id=%s patch_sha=%s selected=%d missing=%d verdict=INCOMPLETE reason=%s\n",
+                   cur_prep[0] ? cur_prep : "-", g_conf_patch_sha[0] ? g_conf_patch_sha : "-",
+                   selected, missing, reason)) die2("incomplete-summary", g_out);
+        dyn_app(&sum_buf, head, strlen(head));
+    } else { char head[16384];
       int hk = snprintf(head, sizeof head, "MUTATION_GATE mutants=%d killed=%d survived=%d compile_fail=%d missing=%d score=%d/%d(=%.2f) adjudicated=%d score_adj=%d/%d(=%.2f) min=%.2f verdict=%s\n", N, K, S, C, missing, K, N, sc, A, K, NA, sa, eff_min, verdict ? "FAIL" : "PASS");
       if (hk > 0) dyn_app(&sum_buf, head, (size_t)hk < sizeof head ? (size_t)hk : sizeof head - 1);
       if (g_cov && !cx_fmt(head, sizeof head, "MUTATION_COVERAGE funcs=%d covered=%d uncovered=%d allowed=%d\n%s", CN, CK, CS, CW, unc))
           dyn_app(&sum_buf, head, strlen(head));
     }
-    int md_verdict = (md_N > 0 && (md_S - md_A) == 0 && md_L == 0 && md_D == 0) ? 0 : 1;
+    int md_verdict = (!incomplete && md_N > 0 && (md_S - md_A) == 0 && md_L == 0 && md_D == 0) ? 0 : 1;
     if (g_scope_product) {
         char mdline[512];
         if (!cx_fmt(mdline, sizeof mdline, "MUTATION_DIFF scope=product hunks=%d mutants=%d killed=%d survived=%d not_live=%d cov_funcs=%d cov_live=%d cov_not_live=%d adjudicated=%d verdict=%s\n",
@@ -1698,6 +1710,7 @@ static int report(void) {
     if (md_buf.b) mm_free(md_buf.b);
     if (sum_buf.b) mm_free(sum_buf.b);
     printf("MG_SURVIVORS %s/survivors.tsv\n", g_out);
+    if (incomplete) { write_session("incomplete"); return 1; }
     write_session((g_scope_product ? md_N : N) ? "done" : "done-empty");
     if (g_scope_product) return md_N == 0 ? 2 : md_verdict;
     if (N == 0) return 2;

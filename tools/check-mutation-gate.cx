@@ -37,6 +37,7 @@
 #pragma unisa use cxlib.ckrun
 #pragma unisa use text.text
 #pragma unisa use mem.heap
+#pragma cx use sys.fs
 
 static int ok, failed;
 static void ck(int c, const char *n) { if (c) ok++; else { failed++; printf("FAIL %s\n", n); } }
@@ -96,11 +97,13 @@ static int quality_fixture(const char *native) {
         fclose(receipt);
     }
     cx_fmt(script, sizeof script, "%s --report --out '%s' 2>&1", entry, T);
-    ckk_sh_t("check-mutation-gate", script, out, sizeof out, 10);
+    rc = ckk_sh_t("check-mutation-gate", script, out, sizeof out, 10);
     puts(out);
     ck(ckk_has(out, sizeof out, "named=2 weak=1 unknown=5 invalid=2 survived=1"), "quality-counts");
     ck(ckk_has(out, sizeof out, "lower=2/9 upper=8/9 min=0.60 status=INCONCLUSIVE"), "quality-interval-keeps-unknown");
-    ck(ckk_has(out, sizeof out, "missing=1") && ckk_has(out, sizeof out, "verdict=FAIL"), "quality-invalid-coverage-blocks");
+    cx_fmt(path, sizeof path, "%s/mutation-receipt.tsv", T);
+    ck(rc == 1 && ckk_has(out, sizeof out, "selected=12 missing=2 verdict=INCOMPLETE") &&
+       !ckk_has(out, sizeof out, "uncovered=0") && sy_exists(path) == 0, "quality-invalid-coverage-blocks");
     cx_fmt(path, sizeof path, "%s/mutation-quality.tsv", T);
     size_t n = 0;
     char *rows = cx_read(path, &n);
@@ -115,6 +118,11 @@ static int quality_fixture(const char *native) {
     ck(rows && strstr(rows, "8\tprobe.c\t1\tint\tUNKNOWN\t139\t"), "quality-signal");
     ck(rows && strstr(rows, "10\tprobe.c\t1\tint\tUNKNOWN\t"), "quality-compile-refused");
     if (rows) free(rows);
+    quality_file("mutants.tsv", "0\tprobe.c\t1\tint\tnoop\n");
+    rc = ckk_sh_t("check-mutation-gate", script, out, sizeof out, 10);
+    cx_fmt(path, sizeof path, "%s/mutation-receipt.tsv", T);
+    ck(rc == 1 && ckk_has(out, sizeof out, "selected=1 missing=0 verdict=INCOMPLETE reason=no-coverage-evidence") &&
+       !ckk_has(out, sizeof out, "MUTATION_COVERAGE") && sy_exists(path) == 0, "quality-zero-coverage-is-not-evidence");
     return 0;
 }
 
@@ -745,7 +753,10 @@ int main(int argc, char **argv) {
            "sh ./unisacc.com tools/mutation-gate.cx -- worker --out %s/stg --slot 0 --prep \"$PID\" --mutants 0..0 2>&1 && "
            "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/stg --prep \"$PID\" 2>&1", T, T, T);
     rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 40);
-    ck(rc != 0 && ckk_has(out, sizeof out, "missing=") && !ckk_has(out, sizeof out, "missing=0"), "staged-partial-counts-missing");
+    ck(rc == 1 && ckk_has(out, sizeof out, "MUTATION_GATE prep_id=") &&
+       ckk_has(out, sizeof out, "patch_sha=") && ckk_has(out, sizeof out, "verdict=INCOMPLETE") &&
+       ckk_has(out, sizeof out, "missing=") && !ckk_has(out, sizeof out, "missing=0") &&
+       !ckk_has(out, sizeof out, "MUTATION_COVERAGE"), "staged-partial-counts-missing");
     cx_fmt(sc, sizeof sc,
            "PID=$(cat %s/stg/prep.id) && "
            "sh ./unisacc.com tools/mutation-gate.cx -- worker --out %s/stg --slot 0 --prep \"$PID\" --mutants 0..0 2>&1", T, T);
@@ -814,13 +825,14 @@ int main(int argc, char **argv) {
            "mkdir -p %s/rcp/m && printf '0000000000000000' > %s/rcp/prep.id && "
            "printf 'repo\\t%s/repo2\\nbase\\tbase\\npatch_sha\\t%%s\\npar\\t1\\nmin\\t0.60\\ncov\\t1\\ncheck\\techo OK\\n' \"$PSHA\" > %s/rcp/conf.tsv && "
            "printf 'echo OK\\n' > %s/rcp/exp-ok.lf && printf 'echo OTHER\\n' > %s/rcp/exp-bad.lf && "
-           "printf '0\\tf.c\\t1\\top\\td0\\n1\\tf.c\\t2\\top\\td1\\n2\\tf.c\\t3\\top\\td2\\n3\\tf.c\\t4\\top\\td3\\n4\\tf.c\\t5\\top\\td4\\n' > %s/rcp/mutants.tsv && "
-           "printf '0\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n1\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n2\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n3\\tsurvived\\t0\\t1\\t-\\t0\\t-1\\n4\\tsurvived\\t0\\t1\\t-\\t0\\t-1\\n' > %s/rcp/res-0.tsv && "
+           "printf '0\\tf.c\\t1\\top\\td0\\n1\\tf.c\\t2\\top\\td1\\n2\\tf.c\\t3\\top\\td2\\n3\\tf.c\\t4\\top\\td3\\n4\\tf.c\\t5\\top\\td4\\n5\\tf.c\\t6\\tcov\\tabort at entry of int f(void)\\n' > %s/rcp/mutants.tsv && "
+           "printf '0\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n1\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n2\\tkilled\\t1\\t1\\t-\\t0\\t-1\\n3\\tsurvived\\t0\\t1\\t-\\t0\\t-1\\n4\\tsurvived\\t0\\t1\\t-\\t0\\t-1\\n5\\tkilled\\t1\\t1\\t-\\t139\\t0\\n' > %s/rcp/res-0.tsv && "
            "sh ./unisacc.com tools/mutation-gate.cx -- report --out %s/rcp --patch %s/rcp.patch 2>&1 && "
            "sh ./unisacc.com tools/mutation-gate.cx -- verify-receipt --out %s/rcp --patch %s/rcp.patch --expected-checks %s/rcp/exp-ok.lf 2>&1",
            T, T, T, T, T, T, T, T, T, T, T, T, T, T, T, T);
     rc = ckk_sh_t("check-mutation-gate", sc, out, sizeof out, 20);
-    ck(rc == 0 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tFRESH\t"), "receipt-verify-fresh-with-checks");
+    ck(rc == 0 && ckk_has(out, sizeof out, "MUTATION_RECEIPT\tFRESH\t") &&
+       ckk_has(out, sizeof out, "MUTATION_COVERAGE funcs=1 covered=1 uncovered=0"), "receipt-verify-fresh-with-checks");
     /* unit (a) reds: patch swap against prep conf refused; missing/empty patch_sha in conf refused */
     cx_fmt(sc, sizeof sc,
            "cp %s/rcp.patch %s/rcp-other.patch && printf 'Z' >> %s/rcp-other.patch && "
