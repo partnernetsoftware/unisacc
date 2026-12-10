@@ -1,0 +1,307 @@
+/* tools/slice-migrate.cx -- Migration gate Unit A (R0/R1/R3/R7 + recursive R8).
+ * R0: unknown unit not in exec/facts/tape-units.tsv (does not skip R7/R8 or NOT_CHECKED; never resets g_refused)
+ * R1: real slice-migrate-gen --check --root (via tools/cxbin)
+ * R3: build/chain-facts.tsv 6-target check
+ * R7: fact-table join (slice-golden.tsv vs tape-units.tsv); unreadable table = REFUSE
+ * R8: recursive scan of cx/runtime/ (unreadable dir/file = REFUSE; symlinks checked against exact readlink target
+ *     in exec/facts/slice-migrate-r8-allow.tsv; cx0_plan module graph + #include "..." realpath resolution)
+ * R2/R4/R5/R6/R9: NOT_CHECKED (counted in not_checked=N; summary prints PASS_PARTIAL, never bare PASS)
+ */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use mem.heap
+#pragma cx use cx0.plan
+#pragma cx use cxlib.limits
+#pragma cx use cxlib.procrun
+
+static int g_refused = 0;
+static int g_not_checked = 0;
+static char g_r8_file[64][128];
+static char g_r8_mod[64][128];
+static char g_r8_tgt[64][128];
+static int g_nr8 = 0;
+
+static void ref(const char *code, const char *name, const char *detail) {
+    sy_printf("REFUSE\t%s\t%s\t%s\n", code, name, detail);
+    g_refused++;
+}
+
+static void mark_nc(const char *code, const char *name, const char *reason) {
+    sy_printf("NOT_CHECKED\t%s\t%s\t%s\n", code, name, reason);
+    g_not_checked++;
+}
+
+static void load_r8_allow(void) {
+    g_nr8 = 0;
+    size_t n = 0; char *b = cx_read("exec/facts/slice-migrate-r8-allow.tsv", &n);
+    if (!b || n == 0) { mm_free(b); return; }
+    long p = 0;
+    while (p < (long)n && g_nr8 < 64) {
+        long ls = p; while (p < (long)n && b[p] != '\n') p++;
+        long le = p; if (p < (long)n && b[p] == '\n') p++;
+        if (le <= ls || b[ls] == '#') continue;
+        long t1 = ls; while (t1 < le && b[t1] != '\t') t1++;
+        if (t1 >= le) continue;
+        long t2 = t1 + 1; while (t2 < le && b[t2] != '\t' && b[t2] != '\r') t2++;
+        long t3 = (t2 < le && b[t2] == '\t') ? t2 + 1 : le;
+        long t3e = t3; while (t3e < le && b[t3e] != '\t' && b[t3e] != '\r') t3e++;
+        long fl = t1 - ls, ml = t2 - (t1 + 1), tl = t3e - t3;
+        if (fl > 0 && fl < 127 && ml > 0 && ml < 127) {
+            tx_copy(g_r8_file[g_nr8], 128, b + ls, fl);
+            tx_copy(g_r8_mod[g_nr8], 128, b + t1 + 1, ml);
+            if (tl > 0 && tl < 127) tx_copy(g_r8_tgt[g_nr8], 128, b + t3, tl);
+            else g_r8_tgt[g_nr8][0] = 0;
+            g_nr8++;
+        }
+    }
+    mm_free(b);
+}
+
+static int r8_is_allowed(const char *file, const char *mod) {
+    for (int i = 0; i < g_nr8; i++) {
+        if (tx_eqz(g_r8_file[i], file) && tx_eqz(g_r8_mod[i], mod)) return 1;
+    }
+    return 0;
+}
+
+static int r8_symlink_allowed(const char *file, const char *target) {
+    for (int i = 0; i < g_nr8; i++) {
+        if (tx_eqz(g_r8_file[i], file) && tx_eqz(g_r8_mod[i], "SYMLINK") && tx_eqz(g_r8_tgt[i], target)) return 1;
+    }
+    return 0;
+}
+
+static int lookup_unit(const char *unit, char *rk, long rkcap) {
+    size_t n = 0; char *b = cx_read("exec/facts/tape-units.tsv", &n);
+    if (!b || n == 0) { mm_free(b); return 0; }
+    long p = 0; int found = 0;
+    while (p < (long)n && !found) {
+        long ls = p; while (p < (long)n && b[p] != '\n') p++;
+        long le = p; if (p < (long)n && b[p] == '\n') p++;
+        if (le <= ls || b[ls] == '#') continue;
+        const char *f[4]; long w[4]; int nf = 0; long q = ls;
+        while (nf < 4) {
+            long s0 = q; while (q < le && b[q] != '\t' && b[q] != '\r') q++;
+            f[nf] = b + s0; w[nf] = q - s0; nf++;
+            if (q >= le || b[q] != '\t') break;
+            q++;
+        }
+        if (nf >= 2 && tx_same(f[0], w[0], unit, tx_len(unit, 64))) {
+            tx_copy(rk, rkcap, f[1], w[1]);
+            found = 1;
+        }
+    }
+    mm_free(b);
+    return found;
+}
+
+static void check_r1_facts(const char *root_dir, int timeout_s) {
+    char *av[8]; int n = 0;
+    av[n++] = (char *)"sh"; av[n++] = (char *)"tools/cxbin";
+    av[n++] = (char *)"tools/slice-migrate-gen.cx";
+    av[n++] = (char *)"--check";
+    if (root_dir) { av[n++] = (char *)"--root"; av[n++] = (char *)root_dir; }
+    av[n] = 0;
+    char *o = 0; size_t on = 0;
+    int rc = cx_runv_timeout(av, timeout_s, &o, &on);
+    mm_free(o);
+    if (rc != 0) ref("R1", "facts-hand-edited", "slice-migrate-gen --check failed");
+}
+
+static void check_r3_chainfacts(const char *root_key) {
+    static const char *triples[6] = { "lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64" };
+    size_t n = 0; char *b = cx_read("build/chain-facts.tsv", &n);
+    if (!b || n == 0) { mm_free(b); ref("R3", "original-linked", "chain-facts unreadable"); return; }
+    for (int i = 0; i < 6; i++) {
+        char k1[128], k2[128];
+        cx_fmt(k1, sizeof k1, "root_target\t%s:%s\t", triples[i], root_key);
+        cx_fmt(k2, sizeof k2, "tape_unit\t%s:%s\t", triples[i], root_key);
+        if (tx_find(b, (long)n, k1, tx_len(k1, sizeof k1)) < 0 ||
+            tx_find(b, (long)n, k2, tx_len(k2, sizeof k2)) < 0) {
+            mm_free(b);
+            ref("R3", "original-linked", triples[i]);
+            return;
+        }
+    }
+    mm_free(b);
+}
+
+static void check_r7_golden(void) {
+    size_t gn = 0, tn = 0;
+    char *gb = cx_read("exec/facts/slice-golden.tsv", &gn);
+    char *tb = cx_read("exec/facts/tape-units.tsv", &tn);
+    if (!gb || !tb) {
+        mm_free(gb); mm_free(tb);
+        ref("R7", "golden-without-route", "table-unreadable");
+        return;
+    }
+    long p = 0; int rows = 0;
+    while (p < (long)gn) {
+        long ls = p; while (p < (long)gn && gb[p] != '\n') p++;
+        long le = p; if (p < (long)gn && gb[p] == '\n') p++;
+        if (le <= ls || gb[ls] == '#') continue;
+        rows++;
+        long t1 = ls; while (t1 < le && gb[t1] != '\t') t1++;
+        char rk[64]; tx_copy(rk, sizeof rk, gb + ls, t1 - ls);
+        char pat[80]; cx_fmt(pat, sizeof pat, "\t%s\t", rk);
+        if (tx_find(tb, (long)tn, pat, tx_len(pat, sizeof pat)) < 0) ref("R7", "golden-without-route", rk);
+    }
+    if (rows == 0) ref("R7", "golden-without-route", "empty-golden-table");
+    mm_free(gb); mm_free(tb);
+}
+
+/* Any #include / #include_next directive whose operand is not a resolvable quoted literal = REFUSE R8.
+ * Resolved targets under /cx/driver/ = REFUSE R8. Called on EVERY regular file under cx/runtime/. */
+static void check_r8_includes(const char *fp) {
+    size_t n = 0; char *b = cx_read(fp, &n);
+    if (!b) { ref("R8", "layer-inversion", fp); return; }
+    char dir[512]; long fl = tx_len(fp, 512), slash = -1;
+    for (long i = 0; i < fl; i++) if (fp[i] == '/') slash = i;
+    if (slash > 0) tx_copy(dir, sizeof dir, fp, slash); else tx_copy(dir, sizeof dir, ".", 1);
+    long p = 0;
+    while (p < (long)n) {
+        long ls = p; while (p < (long)n && b[p] != '\n') p++;
+        long le = p; if (p < (long)n && b[p] == '\n') p++;
+        long i = ls;
+        while (i < le && (b[i] == ' ' || b[i] == '\t')) i++;
+        if (i >= le || b[i] != '#') continue;
+        i++; while (i < le && (b[i] == ' ' || b[i] == '\t')) i++;
+        if (le - i < 7 || !tx_prefix(b + i, le - i, "include", 7)) continue;
+        char det[512];
+        /* #include_next or anything not followed by whitespace/quote -> REFUSE */
+        if (le - i >= 12 && tx_prefix(b + i, le - i, "include_next", 12)) {
+            cx_fmt(det, sizeof det, "%s -> #include_next", fp);
+            ref("R8", "layer-inversion", det);
+            continue;
+        }
+        i += 7;
+        while (i < le && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r')) i++;
+        if (i >= le || b[i] != '"') {
+            cx_fmt(det, sizeof det, "%s -> non-literal-include", fp);
+            ref("R8", "layer-inversion", det);
+            continue;
+        }
+        i++; long is = i; while (i < le && b[i] != '"') i++;
+        if (i >= le || i <= is) {
+            cx_fmt(det, sizeof det, "%s -> unterminated-include", fp);
+            ref("R8", "layer-inversion", det);
+            continue;
+        }
+        char inc[256], joined[512], resolved[512];
+        tx_copy(inc, sizeof inc, b + is, i - is < 255 ? i - is : 255);
+        cx_fmt(joined, sizeof joined, "%s/%s", dir, inc);
+        cx_fmt(det, sizeof det, "%s -> %s", fp, inc);
+        if (sy_realpath(joined, resolved, sizeof resolved) <= 0 ||
+            tx_find(resolved, tx_len(resolved, 512), "/cx/driver/", 11) >= 0) {
+            ref("R8", "layer-inversion", det);
+        }
+    }
+    mm_free(b);
+}
+
+/* Recursive R8 scan of cx/runtime/ and all subdirectories */
+static void scan_r8_dir(const char *dir, const char *ifdir, int depth) {
+    if (depth > 8) { ref("R8", "layer-inversion", dir); return; }
+    int fd = sy_open(dir, O_RDONLY, 0);
+    if (fd < 0) { ref("R8", "layer-inversion", dir); return; }
+    char *names = (char *)mm_alloc(65536);
+    if (!names) { sy_close(fd); ref("R8", "layer-inversion", dir); return; }
+    int n = sy_dir_names(fd, names, 65536);
+    sy_close(fd);
+    if (n < 0) { mm_free(names); ref("R8", "layer-inversion", dir); return; }
+    int off = 0;
+    for (int i = 0; i < n; i++) {
+        const char *nm = names + off;
+        long sl = tx_len(nm, 256);
+        off += (int)sl + 1;
+        if (sl == 0 || nm[0] == '.') continue;
+        char fp[512]; cx_fmt(fp, sizeof fp, "%s/%s", dir, nm);
+        sy_stat_t st;
+        if (sy_lstat(fp, &st) != 0) { ref("R8", "layer-inversion", fp); continue; }
+        if (st.kind == 'l') {
+            char lbuf[256], det[512];
+            long ln = sy_readlink(fp, lbuf, sizeof lbuf - 1);
+            if (ln < 0) { ref("R8", "layer-inversion", fp); continue; }
+            lbuf[ln] = 0;
+            if (!r8_symlink_allowed(fp, lbuf)) {
+                cx_fmt(det, sizeof det, "%s -> %s", fp, lbuf);
+                ref("R8", "layer-inversion", det);
+            }
+            continue;
+        }
+        if (st.kind == 'd') { scan_r8_dir(fp, ifdir, depth + 1); continue; }
+        if (st.kind != 'f') continue;
+        check_r8_includes(fp);
+        if (sl < 4 || !tx_same(nm + sl - 3, 3, ".cx", 3)) continue;
+        char *srcs[1]; srcs[0] = fp;
+        cx0_result r = cx0_plan(0, srcs, 1, 0, 0, ifdir);
+        if (r.status != 0 || !r.text) {
+            ref("R8", "layer-inversion", fp);
+            cx0_release(&r);
+            continue;
+        }
+        long q = 0, plen = tx_len(r.text, 65536);
+        if (plen >= 65535) { ref("R8", "layer-inversion", "plan-truncated"); cx0_release(&r); continue; }
+        while (q < plen) {
+            long ls = q; while (q < plen && r.text[q] != '\n') q++;
+            long le = q; if (q < plen && r.text[q] == '\n') q++;
+            long t1 = ls; while (t1 < le && r.text[t1] != '\t') t1++;
+            if (t1 >= le || (t1 - ls == 1 && r.text[ls] == '0')) continue;
+            long t2 = t1 + 1; while (t2 < le && r.text[t2] != '\t' && r.text[t2] != '\r') t2++;
+            long ml = t2 - (t1 + 1);
+            if (ml > 10 && tx_prefix(r.text + t1 + 1, ml, "cx/driver/", 10)) {
+                char dep[128], det[512]; tx_copy(dep, sizeof dep, r.text + t1 + 1, ml);
+                if (!r8_is_allowed(fp, dep)) {
+                    cx_fmt(det, sizeof det, "%s -> %s", fp, dep);
+                    ref("R8", "layer-inversion", det);
+                }
+            }
+        }
+        cx0_release(&r);
+    }
+    mm_free(names);
+}
+
+int main(int argc, char **argv) {
+    const char *unit = 0, *root_dir = 0;
+    for (int i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--check") && i + 1 < argc) unit = argv[++i];
+        else if (tx_eqz(argv[i], "--root") && i + 1 < argc) root_dir = argv[++i];
+        else { sy_eprintf("slice-migrate: usage --check UNIT [--root DIR]\n"); return 2; }
+    }
+    if (!unit) { sy_eprintf("slice-migrate: missing --check UNIT\n"); return 2; }
+    int timeout_s = (int)lm_get("cmd.inner", 0);
+    if (timeout_s <= 0) { sy_eprintf("slice-migrate: REFUSE missing cmd.inner limit\n"); return 2; }
+
+    /* Run R1 from repo root with --root so slice-migrate-gen.cx always has its std/cxlib */
+    check_r1_facts(root_dir, timeout_s);
+    if (root_dir && sy_chdir(root_dir) != 0) { sy_eprintf("slice-migrate: REFUSE bad root\n"); return 2; }
+
+    char rk[64]; rk[0] = 0;
+    int known = lookup_unit(unit, rk, sizeof rk);
+    if (!known) ref("R0", "unknown-unit", unit);
+
+    char ifdir[256];
+    if (sy_mkdtemp(sy_tmpdir(), "sm-cx0-", ifdir, sizeof ifdir) != 0) {
+        sy_eprintf("slice-migrate: REFUSE mkdtemp\n");
+        return 2;
+    }
+    mark_nc("R2", "consumer-not-routed", "Unit C (planner fail-closed)");
+    if (known) check_r3_chainfacts(rk);
+    mark_nc("R4", "shell-not-total", "awaits -cx-facts / shell harness");
+    mark_nc("R5", "rc-discarded", "awaits -cx-facts call/arg rows");
+    mark_nc("R6", "guest-not-via-vm", "Unit B (awaits -M -MF compiler fix)");
+    check_r7_golden();
+    load_r8_allow();
+    scan_r8_dir("cx/runtime", ifdir, 0);
+    mark_nc("R9", "self-host-recursion", "Unit C (planner fail-closed)");
+    (void)sy_remove_all(ifdir);
+
+    const char *verdict = g_refused ? "REFUSE" : (g_not_checked ? "PASS_PARTIAL" : "PASS");
+    sy_printf("SLICE_MIGRATE\tunit=%s\trefusals=%d\tnot_checked=%d\tverdict=%s\n", unit, g_refused, g_not_checked, verdict);
+    return g_refused ? 1 : 0;
+}

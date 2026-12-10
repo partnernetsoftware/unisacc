@@ -1,0 +1,167 @@
+/* tools/check-slice-migrate.cx -- Unit A check for tools/slice-migrate.cx (R0/R1/R3/R7 + recursive R8).
+ */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use text.text
+#pragma cx use mem.heap
+#pragma cx use cxlib.limits
+#pragma cx use cxlib.procrun
+
+static int run_sm(const char *unit, const char *root_dir, char *out, long cap, int *rc_out) {
+    int timeout_s = (int)lm_get("cmd.inner", 0);
+    if (timeout_s <= 0) { *rc_out = 2; return 2; }
+    char *av[10]; int n = 0;
+    av[n++] = (char *)"sh"; av[n++] = (char *)"tools/cxbin";
+    av[n++] = (char *)"tools/slice-migrate.cx";
+    av[n++] = (char *)"--check"; av[n++] = (char *)unit;
+    if (root_dir) { av[n++] = (char *)"--root"; av[n++] = (char *)root_dir; }
+    av[n] = 0;
+    char *o = 0; size_t on = 0;
+    *rc_out = cx_runv_timeout(av, timeout_s, &o, &on);
+    long cp = (long)on < cap - 1 ? (long)on : cap - 1;
+    if (o && cp > 0) for (long i = 0; i < cp; i++) out[i] = o[i];
+    out[cp] = 0;
+    mm_free(o);
+    return 0;
+}
+
+static int out_has(const char *buf, const char *sub) {
+    long bl = tx_len(buf, 8192), sl = tx_len(sub, 256);
+    if (sl <= 0 || sl > bl) return 0;
+    for (long i = 0; i <= bl - sl; i++) {
+        if (tx_same(buf + i, sl, sub, sl)) return 1;
+    }
+    return 0;
+}
+
+int main(void) {
+    int pass = 0, fail = 0, rc = 0;
+    char out[8192];
+
+    /* c1: memlayout passes partially (not_checked=5, verdict=PASS_PARTIAL, never bare PASS) */
+    {
+        run_sm("memlayout", 0, out, sizeof out, &rc);
+        if (rc == 0 && out_has(out, "NOT_CHECKED\tR2\tconsumer-not-routed\tUnit C") &&
+            out_has(out, "not_checked=5\tverdict=PASS_PARTIAL")) {
+            sy_printf("PASS\tc1_memlayout_pass_partial\n"); pass++;
+        } else {
+            sy_printf("FAIL\tc1_memlayout_pass_partial\trc=%d\t%s\n", rc, out); fail++;
+        }
+    }
+
+    /* c2: unknown unit refuses with R0 AND still prints not_checked=5 */
+    {
+        run_sm("no_such_unit_xyz", 0, out, sizeof out, &rc);
+        if (rc == 1 && out_has(out, "REFUSE\tR0\tunknown-unit") && out_has(out, "not_checked=5\tverdict=REFUSE")) {
+            sy_printf("PASS\tc2_unknown_unit_refuse_r0\n"); pass++;
+        } else {
+            sy_printf("FAIL\tc2_unknown_unit_refuse_r0\trc=%d\t%s\n", rc, out); fail++;
+        }
+    }
+
+    /* c3: R1 + R3 + R7 + all 7 distinct R8 cases asserted individually */
+    {
+        char td[256], p[512], cwd[256], noacc[512];
+        if (sy_mkdtemp(sy_tmpdir(), "sm-c3-", td, sizeof td) != 0 || sy_realpath(".", cwd, sizeof cwd) <= 0) {
+            sy_printf("FAIL\tc3_unit_a_refusals_and_recursive_r8\tmkdtemp\n"); fail++;
+        } else {
+            cx_fmt(p, sizeof p, "%s/exec/facts", td); sy_mkdir_all(p, 0700);
+            cx_fmt(p, sizeof p, "%s/build", td); sy_mkdir_all(p, 0700);
+            cx_fmt(p, sizeof p, "%s/cx/driver", td); sy_mkdir_all(p, 0700);
+            cx_fmt(p, sizeof p, "%s/cx/runtime/sub", td); sy_mkdir_all(p, 0700);
+            cx_fmt(noacc, sizeof noacc, "%s/cx/runtime/noaccess", td); sy_mkdir_all(noacc, 0700);
+            char srcp[512];
+            cx_fmt(srcp, sizeof srcp, "%s/cxroot.tsv", cwd);
+            cx_fmt(p, sizeof p, "%s/cxroot.tsv", td); sy_symlink(srcp, p);
+            /* R1 real drift */
+            const char *sm_src = "# h\nm13\tsha.o\tsrc/m13.cx\texec/tape/guests/m13_guest.cx\tM13\tmain\t1\t2000000\tM13_REF\t0\t-\t-\t-\tS3\tS3\tS3\tS3\tS3\tS3\n";
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-migrate.tsv", td); cx_write(p, sm_src, (size_t)tx_len(sm_src, 512));
+            const char *tu_src = "unit\troot_key\tm1_source\tguest_source\nm13\tsha.o\tsrc/m13.cx\texec/tape/guests/m13_guest.cx\n";
+            cx_fmt(p, sizeof p, "%s/exec/facts/tape-units.tsv", td); cx_write(p, tu_src, (size_t)tx_len(tu_src, 256));
+            cx_fmt(p, sizeof p, "%s/build/chain-facts.tsv", td); cx_write(p, "# empty\n", 8);
+            const char *gl_src = "# unit\tkind\tspec\toracle\nm13.o\tpairdiff\tx\tsys.sha\n";
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-golden.tsv", td); cx_write(p, gl_src, (size_t)tx_len(gl_src, 256));
+            cx_fmt(p, sizeof p, "%s/cx/driver/extra.cx", td); cx_write(p, "int drv_extra(void){return 0;}\n", 31);
+            /* R8-1: symlinked file */
+            cx_fmt(srcp, sizeof srcp, "%s/cx/driver/extra.cx", td);
+            cx_fmt(p, sizeof p, "%s/cx/runtime/sym.cx", td); sy_symlink(srcp, p);
+            /* R8-2: symlinked directory alias */
+            cx_fmt(srcp, sizeof srcp, "%s/cx/driver", td);
+            cx_fmt(p, sizeof p, "%s/cx/runtime/sublink", td); sy_symlink(srcp, p);
+            /* R8-3: subdirectory .cx using driver.extra */
+            cx_fmt(p, sizeof p, "%s/cx/runtime/sub/deep.cx", td); cx_write(p, "#pragma cx use driver.extra\nint d(void){return 0;}\n", 51);
+            /* R8-4 + F2: whitelisted file adding a new driver.extra use; cx/runtime/other.cx allowed for driver.extra must NOT allow sub/deep.cx */
+            const char *alw = "cx/runtime/memlayout_m1_impl.cx\tcx/driver/stream_s1_m1.cx\texisting\ncx/runtime/other.cx\tcx/driver/extra.cx\tother\ncx/runtime/sys\tSYMLINK\t../sys\n";
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-migrate-r8-allow.tsv", td); cx_write(p, alw, (size_t)tx_len(alw, 256));
+            cx_fmt(p, sizeof p, "%s/cx/runtime/memlayout_m1_impl.cx", td); cx_write(p, "#pragma cx use driver.extra\nint g(void){return 0;}\n", 51);
+            /* R8-5 + F1: quoted include, macro include, #include_next, backslash continuation, and .h file include */
+            cx_fmt(p, sizeof p, "%s/cx/runtime/inc.cx", td); cx_write(p, "#include \"../driver/extra.cx\"\nint h(void){return 0;}\n", 53);
+            cx_fmt(p, sizeof p, "%s/cx/runtime/inc_mac.cx", td); cx_write(p, "#define H \"../driver/extra.cx\"\n#include H\nint m(void){return 0;}\n", 65);
+            cx_fmt(p, sizeof p, "%s/cx/runtime/inc_next.cx", td); cx_write(p, "#include_next \"../driver/extra.cx\"\nint n(void){return 0;}\n", 58);
+            cx_fmt(p, sizeof p, "%s/cx/runtime/inc_cont.cx", td); cx_write(p, "#include \\\n\"../driver/extra.cx\"\nint k(void){return 0;}\n", 55);
+            cx_fmt(p, sizeof p, "%s/cx/runtime/local.h", td); cx_write(p, "#include \"../driver/extra.cx\"\n", 30);
+            /* R8-6: unreadable subdirectory */
+            sy_chmod(noacc, 0000);
+            /* R8-7: allowlisted symlink cx/runtime/sys retargeted to ../driver */
+            cx_fmt(p, sizeof p, "%s/cx/runtime/sys", td); sy_symlink("../driver", p);
+
+            run_sm("m13", td, out, sizeof out, &rc);
+            sy_chmod(noacc, 0700);
+            int ok = (rc == 1) &&
+                out_has(out, "REFUSE\tR1\t") && out_has(out, "REFUSE\tR3\t") && out_has(out, "REFUSE\tR7\t") &&
+                out_has(out, "REFUSE\tR8\tlayer-inversion\tcx/runtime/sym.cx -> ") &&
+                out_has(out, "REFUSE\tR8\tlayer-inversion\tcx/runtime/sublink -> ") &&
+                out_has(out, "REFUSE\tR8\tlayer-inversion\tcx/runtime/sub/deep.cx -> cx/driver/extra.cx") &&
+                out_has(out, "REFUSE\tR8\tlayer-inversion\tcx/runtime/memlayout_m1_impl.cx -> cx/driver/extra.cx") &&
+                out_has(out, "REFUSE\tR8\tlayer-inversion\tcx/runtime/inc.cx -> ../driver/extra.cx") &&
+                out_has(out, "REFUSE\tR8\tlayer-inversion\tcx/runtime/inc_mac.cx -> non-literal-include") &&
+                out_has(out, "REFUSE\tR8\tlayer-inversion\tcx/runtime/inc_next.cx -> #include_next") &&
+                out_has(out, "REFUSE\tR8\tlayer-inversion\tcx/runtime/inc_cont.cx -> non-literal-include") &&
+                out_has(out, "REFUSE\tR8\tlayer-inversion\tcx/runtime/local.h -> ../driver/extra.cx") &&
+                out_has(out, "REFUSE\tR8\tlayer-inversion\tcx/runtime/noaccess") &&
+                out_has(out, "REFUSE\tR8\tlayer-inversion\tcx/runtime/sys -> ../driver") &&
+                out_has(out, "not_checked=5\tverdict=REFUSE");
+            if (ok) { sy_printf("PASS\tc3_unit_a_refusals_and_recursive_r8\n"); pass++; }
+            else { sy_printf("FAIL\tc3_unit_a_refusals_and_recursive_r8\trc=%d\t%s\n", rc, out); fail++; }
+            (void)sy_remove_all(td);
+        }
+    }
+
+    /* c4: 0-byte .cx file in cx/runtime/ -> rc 0, refusals=0, verdict=PASS_PARTIAL */
+    {
+        char td[256], p[512], cwd[256];
+        if (sy_mkdtemp(sy_tmpdir(), "sm-c4-", td, sizeof td) != 0 || sy_realpath(".", cwd, sizeof cwd) <= 0) {
+            sy_printf("FAIL\tc4_empty_file_no_false_positive\tmkdtemp\n"); fail++;
+        } else {
+            cx_fmt(p, sizeof p, "%s/exec/facts", td); sy_mkdir_all(p, 0700);
+            cx_fmt(p, sizeof p, "%s/build", td); sy_mkdir_all(p, 0700);
+            cx_fmt(p, sizeof p, "%s/cx/runtime", td); sy_mkdir_all(p, 0700);
+            char srcp[512];
+            cx_fmt(srcp, sizeof srcp, "%s/cxroot.tsv", cwd);
+            cx_fmt(p, sizeof p, "%s/cxroot.tsv", td); sy_symlink(srcp, p);
+            size_t n1 = 0, n2 = 0, n3 = 0, n4 = 0;
+            char *b1 = cx_read("exec/facts/slice-migrate.tsv", &n1);
+            char *b2 = cx_read("exec/facts/tape-units.tsv", &n2);
+            char *b3 = cx_read("exec/facts/slice-golden.tsv", &n3);
+            char *b4 = cx_read("build/chain-facts.tsv", &n4);
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-migrate.tsv", td); if (b1) cx_write(p, b1, n1);
+            cx_fmt(p, sizeof p, "%s/exec/facts/tape-units.tsv", td); if (b2) cx_write(p, b2, n2);
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-golden.tsv", td); if (b3) cx_write(p, b3, n3);
+            cx_fmt(p, sizeof p, "%s/build/chain-facts.tsv", td); if (b4) cx_write(p, b4, n4);
+            mm_free(b1); mm_free(b2); mm_free(b3); mm_free(b4);
+            cx_fmt(p, sizeof p, "%s/cx/runtime/empty.cx", td); cx_write(p, "", 0);
+            run_sm("memlayout", td, out, sizeof out, &rc);
+            if (rc == 0 && out_has(out, "refusals=0\tnot_checked=5\tverdict=PASS_PARTIAL")) {
+                sy_printf("PASS\tc4_empty_file_no_false_positive\n"); pass++;
+            } else {
+                sy_printf("FAIL\tc4_empty_file_no_false_positive\trc=%d\t%s\n", rc, out); fail++;
+            }
+            (void)sy_remove_all(td);
+        }
+    }
+
+    sy_printf("CHECK_SLICE_MIGRATE\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}
