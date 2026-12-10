@@ -1,0 +1,192 @@
+/* tools/check-slice-migrate-gen.cx -- Check + fact-mutant DIFF + --write proof for tools/slice-migrate-gen.cx.
+ * Uses sy_mkdtemp (no fixed /tmp paths), sy_remove_all (no rm child), and cxlib.limits for timeout.
+ */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use cxlib.limits
+#pragma cx use cxlib.procrun
+
+static int run_gen(const char *mode, const char *root_dir, char *out, long cap) {
+    int timeout_s = (int)lm_get("cmd.inner", 0);
+    if (timeout_s <= 0) return 2;
+    char *av[8]; int n = 0;
+    av[n++] = (char *)"sh"; av[n++] = (char *)"./unisacc.com";
+    av[n++] = (char *)"tools/slice-migrate-gen.cx"; av[n++] = (char *)"--";
+    av[n++] = (char *)mode;
+    if (root_dir) { av[n++] = (char *)"--root"; av[n++] = (char *)root_dir; }
+    av[n] = 0;
+    char *o = 0; size_t on = 0;
+    int rc = cx_runv_timeout(av, timeout_s, &o, &on);
+    long cp = (long)on < cap - 1 ? (long)on : cap - 1;
+    if (o && cp > 0) for (long i = 0; i < cp; i++) out[i] = o[i];
+    out[cp] = 0;
+    if (o) mm_free(o);
+    return rc;
+}
+
+int main(void) {
+    int pass = 0, fail = 0;
+    char out[4096];
+
+    /* c1: clean --check passes (byte-identical tape-units.tsv and slice-golden.tsv) */
+    if (run_gen("--check", 0, out, sizeof out) == 0 && tx_find(out, tx_len(out, 4096), "status=CHECK", 12) >= 0) {
+        sy_printf("PASS\tc1_gen_check_clean\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc1_gen_check_clean\t%s\n", out); fail++;
+    }
+
+    size_t sn = 0, tn = 0, gn = 0;
+    char *sb0 = cx_read("exec/facts/slice-migrate.tsv", &sn);
+    char *tb0 = cx_read("exec/facts/tape-units.tsv", &tn);
+    char *gb0 = cx_read("exec/facts/slice-golden.tsv", &gn);
+    if (!sb0 || !tb0 || !gb0) {
+        sy_printf("FAIL\tread_facts\n");
+        mm_free(sb0); mm_free(tb0); mm_free(gb0);
+        return 1;
+    }
+
+    /* c2: mutating a tape-units column in exec/facts/slice-migrate.tsv causes DIFF (rc == 1) */
+    {
+        char td[256], dir[512], p[512];
+        if (sy_mkdtemp(sy_tmpdir(), "smgen-c2-", td, sizeof td) != 0) {
+            sy_printf("FAIL\tc2_fact_mutant_causes_diff\tmkdtemp\n"); fail++;
+        } else {
+            cx_fmt(dir, sizeof dir, "%s/exec/facts", td);
+            sy_mkdir_all(dir, 0700);
+            char *sb = (char *)mm_alloc(sn);
+            mm_copy(sb, sn, sb0, sn);
+            long hit = tx_find(sb, (long)sn, "M53S1BIN2", 9);
+            if (hit >= 0) sb[hit + 8] = 'X';
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-migrate.tsv", td); cx_write(p, sb, sn);
+            cx_fmt(p, sizeof p, "%s/exec/facts/tape-units.tsv", td); cx_write(p, tb0, tn);
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-golden.tsv", td); cx_write(p, gb0, gn);
+            int rc = run_gen("--check", td, out, sizeof out);
+            if (rc == 1 && tx_find(out, tx_len(out, 4096), "DIFF exec/facts/tape-units.tsv", 30) >= 0) {
+                sy_printf("PASS\tc2_fact_mutant_causes_diff\n"); pass++;
+            } else {
+                sy_printf("FAIL\tc2_fact_mutant_causes_diff\trc=%d\t%s\n", rc, out); fail++;
+            }
+            mm_free(sb);
+            sy_remove_all(td);
+        }
+    }
+
+    /* c3: dirty both tables in a mkdtemp root, --write restores exact bytes, --check rc 0 */
+    {
+        char td[256], dir[512], p[512];
+        if (sy_mkdtemp(sy_tmpdir(), "smgen-c3-", td, sizeof td) != 0) {
+            sy_printf("FAIL\tc3_write_restores_both_tables\tmkdtemp\n"); fail++;
+        } else {
+            cx_fmt(dir, sizeof dir, "%s/exec/facts", td);
+            sy_mkdir_all(dir, 0700);
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-migrate.tsv", td); cx_write(p, sb0, sn);
+            cx_fmt(p, sizeof p, "%s/exec/facts/tape-units.tsv", td); cx_write(p, "dirty\n", 6);
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-golden.tsv", td); cx_write(p, "dirty\n", 6);
+            int rcw = run_gen("--write", td, out, sizeof out);
+            size_t tn2 = 0, gn2 = 0;
+            cx_fmt(p, sizeof p, "%s/exec/facts/tape-units.tsv", td); char *tb2 = cx_read(p, &tn2);
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-golden.tsv", td); char *gb2 = cx_read(p, &gn2);
+            int same_tu = (tb2 && tn2 == tn && mm_cmp(tb2, tb0, tn) == 0);
+            int same_gl = (gb2 && gn2 == gn && mm_cmp(gb2, gb0, gn) == 0);
+            int rcc = run_gen("--check", td, out, sizeof out);
+            if (rcw == 0 && same_tu && same_gl && rcc == 0) {
+                sy_printf("PASS\tc3_write_restores_both_tables\n"); pass++;
+            } else {
+                sy_printf("FAIL\tc3_write_restores_both_tables\trcw=%d\tsame_tu=%d\tsame_gl=%d\trcc=%d\n", rcw, same_tu, same_gl, rcc); fail++;
+            }
+            mm_free(tb2); mm_free(gb2);
+            sy_remove_all(td);
+        }
+    }
+
+    /* c4: mutate only domain_spec in slice-migrate.tsv -> rc 1 and DIFF exec/facts/slice-golden.tsv */
+    {
+        char td[256], dir[512], p[512];
+        if (sy_mkdtemp(sy_tmpdir(), "smgen-c4-", td, sizeof td) != 0) {
+            sy_printf("FAIL\tc4_golden_only_mutant_causes_diff\tmkdtemp\n"); fail++;
+        } else {
+            cx_fmt(dir, sizeof dir, "%s/exec/facts", td);
+            sy_mkdir_all(dir, 0700);
+            char *sb = (char *)mm_alloc(sn);
+            mm_copy(sb, sn, sb0, sn);
+            /* Mutate domain_spec 'slice-golden-m53.hex' -> 'slice-golden-m53.heX' (affects slice-golden.tsv only) */
+            long hit = tx_find(sb, (long)sn, "slice-golden-m53.hex", 20);
+            if (hit >= 0) sb[hit + 19] = 'X';
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-migrate.tsv", td); cx_write(p, sb, sn);
+            cx_fmt(p, sizeof p, "%s/exec/facts/tape-units.tsv", td); cx_write(p, tb0, tn);
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-golden.tsv", td); cx_write(p, gb0, gn);
+            int rc = run_gen("--check", td, out, sizeof out);
+            if (rc == 1 && tx_find(out, tx_len(out, 4096), "DIFF exec/facts/slice-golden.tsv", 32) >= 0) {
+                sy_printf("PASS\tc4_golden_only_mutant_causes_diff\n"); pass++;
+            } else {
+                sy_printf("FAIL\tc4_golden_only_mutant_causes_diff\trc=%d\t%s\n", rc, out); fail++;
+            }
+            mm_free(sb);
+            sy_remove_all(td);
+        }
+    }
+
+    /* c5: golden line of exact length 512 (SM_MAX_LINE) triggers named REFUSE line-too-long (rc 2) */
+    {
+        char td[256], dir[512], p[512];
+        if (sy_mkdtemp(sy_tmpdir(), "smgen-c5-", td, sizeof td) != 0) {
+            sy_printf("FAIL\tc5_refuse_line_too_long_exact_boundary\tmkdtemp\n"); fail++;
+        } else {
+            cx_fmt(dir, sizeof dir, "%s/exec/facts", td);
+            sy_mkdir_all(dir, 0700);
+            char pad[463];
+            for (int i = 0; i < 462; i++) pad[i] = 'x';
+            pad[462] = 0;
+            char row[1024];
+            cx_fmt(row, sizeof row,
+                "# h\nm53\tdrivestream.o\tsrc/drivestream_m1.cx\texec/tape/guests/m53_guest.cx\tM53S1BIN2\tcxsa_valid\t1\t2000000\tM53_M1_REFUSE\t3\tpairdiff\t%s\truntime.stream_attributes\tS3\tS3\tS3\tS3\tS3\tS3\n",
+                pad);
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-migrate.tsv", td); cx_write(p, row, tx_len(row, sizeof row));
+            cx_fmt(p, sizeof p, "%s/exec/facts/tape-units.tsv", td); cx_write(p, tb0, tn);
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-golden.tsv", td); cx_write(p, gb0, gn);
+            int rc = run_gen("--check", td, out, sizeof out);
+            if (rc == 2 && tx_find(out, tx_len(out, 4096), "REFUSE line-too-long", 20) >= 0) {
+                sy_printf("PASS\tc5_refuse_line_too_long_exact_boundary\n"); pass++;
+            } else {
+                sy_printf("FAIL\tc5_refuse_line_too_long_exact_boundary\trc=%d\t%s\n", rc, out); fail++;
+            }
+            sy_remove_all(td);
+        }
+    }
+
+    /* c6: 18-column and 20-column rows trigger named REFUSE row-cols (rc 2) */
+    {
+        char td[256], dir[512], p[512];
+        if (sy_mkdtemp(sy_tmpdir(), "smgen-c6-", td, sizeof td) != 0) {
+            sy_printf("FAIL\tc6_refuse_bad_col_count\tmkdtemp\n"); fail++;
+        } else {
+            cx_fmt(dir, sizeof dir, "%s/exec/facts", td);
+            sy_mkdir_all(dir, 0700);
+            cx_fmt(p, sizeof p, "%s/exec/facts/tape-units.tsv", td); cx_write(p, tb0, tn);
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-golden.tsv", td); cx_write(p, gb0, gn);
+            const char *row18 = "# h\na\tb\tc\td\te\tf\tg\th\ti\t0\t-\t-\t-\tS3\tS3\tS3\tS3\tS3\n";
+            const char *row20 = "# h\na\tb\tc\td\te\tf\tg\th\ti\t0\t-\t-\t-\tS3\tS3\tS3\tS3\tS3\tS3\textra\n";
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-migrate.tsv", td); cx_write(p, row18, tx_len(row18, 256));
+            int rc18 = run_gen("--check", td, out, sizeof out);
+            int ok18 = (rc18 == 2 && tx_find(out, tx_len(out, 4096), "row-cols", 8) >= 0);
+            cx_fmt(p, sizeof p, "%s/exec/facts/slice-migrate.tsv", td); cx_write(p, row20, tx_len(row20, 256));
+            int rc20 = run_gen("--check", td, out, sizeof out);
+            int ok20 = (rc20 == 2 && tx_find(out, tx_len(out, 4096), "row-cols", 8) >= 0);
+            if (ok18 && ok20) {
+                sy_printf("PASS\tc6_refuse_bad_col_count\n"); pass++;
+            } else {
+                sy_printf("FAIL\tc6_refuse_bad_col_count\trc18=%d\tok18=%d\trc20=%d\tok20=%d\t%s\n", rc18, ok18, rc20, ok20, out); fail++;
+            }
+            sy_remove_all(td);
+        }
+    }
+
+    mm_free(sb0); mm_free(tb0); mm_free(gb0);
+    sy_printf("CHECK_SLICE_MIGRATE_GEN\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}

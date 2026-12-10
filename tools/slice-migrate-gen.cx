@@ -1,0 +1,151 @@
+/* tools/slice-migrate-gen.cx -- Single-source generator from exec/facts/slice-migrate.tsv
+ * to exec/facts/tape-units.tsv and exec/facts/slice-golden.tsv (byte-identical order via golden_order).
+ * Usage: sh ./unisacc.com tools/slice-migrate-gen.cx -- --check|--write [--root DIR]
+ */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use text.text
+#pragma cx use text.num
+#pragma cx use mem.heap
+#pragma cx use cxlib.genkit
+
+#define SM_SRC "exec/facts/slice-migrate.tsv"
+#define SM_TU  "exec/facts/tape-units.tsv"
+#define SM_GLD "exec/facts/slice-golden.tsv"
+#define SM_MAX 131072
+#define SM_MAX_GROWS 128
+#define SM_MAX_LINE 512
+
+static int split_tab(const char *s, long n, const char **f, long *w, int maxf) {
+    int nf = 0; long p = 0;
+    while (nf < maxf) {
+        long s0 = p;
+        while (p < n && s[p] != '\t' && s[p] != '\n' && s[p] != '\r') p++;
+        f[nf] = s + s0; w[nf] = p - s0; nf++;
+        if (p >= n || s[p] != '\t') break;
+        p++;
+    }
+    return nf;
+}
+
+static int app(char *dst, long *len, long cap, const char *s, long n) {
+    if (*len + n + 1 > cap) return -1;
+    for (long i = 0; i < n; i++) dst[(*len)++] = s[i];
+    dst[*len] = 0;
+    return 0;
+}
+
+static int appz(char *dst, long *len, long cap, const char *s) {
+    return app(dst, len, cap, s, tx_len(s, 4096));
+}
+
+typedef struct { int order; char line[SM_MAX_LINE]; } GRow;
+
+int main(int argc, char **argv) {
+    int check = 0, write = 0;
+    const char *root_dir = 0;
+    for (int i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--check")) check = 1;
+        else if (tx_eqz(argv[i], "--write")) write = 1;
+        else if (tx_eqz(argv[i], "--root") && i + 1 < argc) root_dir = argv[++i];
+        else { sy_eprintf("slice-migrate-gen: usage --check|--write [--root DIR]\n"); return 2; }
+    }
+    if (check == write) {
+        sy_eprintf("slice-migrate-gen: usage --check|--write [--root DIR]\n");
+        return 2;
+    }
+    if (root_dir && sy_chdir(root_dir) != 0) { sy_eprintf("slice-migrate-gen: REFUSE bad root %s\n", root_dir); return 2; }
+    size_t n = 0;
+    char *src = cx_read(SM_SRC, &n);
+    if (!src || n == 0) { sy_eprintf("slice-migrate-gen: REFUSE missing %s\n", SM_SRC); return 2; }
+    char *tu = (char *)mm_alloc(SM_MAX), *gld = (char *)mm_alloc(SM_MAX);
+    GRow *gr = (GRow *)mm_alloc(sizeof(GRow) * SM_MAX_GROWS);
+    if (!tu || !gld || !gr) { mm_free(gr); mm_free(gld); mm_free(tu); mm_free(src); return 2; }
+    long tul = 0, gldl = 0;
+    if (appz(tu, &tul, SM_MAX, "unit\troot_key\tm1_source\tguest_source\tabi_tag\tguest_sym\tmax_ret\tbudget\trefuse_tag\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64\n") != 0 ||
+        appz(gld, &gldl, SM_MAX, "# unit\tdomain_kind\tdomain_spec\toracle_entry\n") != 0) {
+        sy_eprintf("slice-migrate-gen: REFUSE app-overflow\n");
+        mm_free(gr); mm_free(tu); mm_free(gld); mm_free(src);
+        return 2;
+    }
+    long p = 0; int rows = 0, grows = 0;
+    while (p < (long)n) {
+        long ls = p; while (p < (long)n && src[p] != '\n') p++;
+        long le = p; if (p < (long)n && src[p] == '\n') p++;
+        if (le <= ls || src[ls] == '#') continue;
+        const char *f[22]; long w[22];
+        int nf = split_tab(src + ls, le - ls, f, w, 22);
+        if (nf != 19) {
+            sy_eprintf("slice-migrate-gen: REFUSE row-cols=%d expected=19\n", nf);
+            sy_printf("slice-migrate-gen: REFUSE row-cols=%d expected=19\n", nf);
+            mm_free(gr); mm_free(tu); mm_free(gld); mm_free(src);
+            return 2;
+        }
+        /* Cols 0..8 + 13..18 -> tape-units.tsv */
+        for (int k = 0; k < 9; k++) {
+            if ((k && appz(tu, &tul, SM_MAX, "\t") != 0) || app(tu, &tul, SM_MAX, f[k], w[k]) != 0) {
+                sy_eprintf("slice-migrate-gen: REFUSE app-overflow\n");
+                mm_free(gr); mm_free(tu); mm_free(gld); mm_free(src);
+                return 2;
+            }
+        }
+        for (int k = 13; k < 19; k++) {
+            if (appz(tu, &tul, SM_MAX, "\t") != 0 || app(tu, &tul, SM_MAX, f[k], w[k]) != 0) {
+                sy_eprintf("slice-migrate-gen: REFUSE app-overflow\n");
+                mm_free(gr); mm_free(tu); mm_free(gld); mm_free(src);
+                return 2;
+            }
+        }
+        if (appz(tu, &tul, SM_MAX, "\n") != 0) {
+            sy_eprintf("slice-migrate-gen: REFUSE app-overflow\n");
+            mm_free(gr); mm_free(tu); mm_free(gld); mm_free(src);
+            return 2;
+        }
+        rows++;
+        /* Col 9=golden_order, 10..12=domain_kind,domain_spec,oracle_entry */
+        if (!(w[10] == 1 && f[10][0] == '-')) {
+            if (grows >= SM_MAX_GROWS) {
+                sy_eprintf("slice-migrate-gen: REFUSE golden-rows-overflow limit=%d\n", SM_MAX_GROWS);
+                mm_free(gr); mm_free(tu); mm_free(gld); mm_free(src);
+                return 2;
+            }
+            char ob[16]; tx_copy(ob, sizeof ob, f[9], w[9] < 15 ? w[9] : 15);
+            gr[grows].order = (int)tx_atol(ob);
+            long gl = 0;
+            if (app(gr[grows].line, &gl, SM_MAX_LINE, f[1], w[1]) != 0 ||
+                appz(gr[grows].line, &gl, SM_MAX_LINE, "\t") != 0 ||
+                app(gr[grows].line, &gl, SM_MAX_LINE, f[10], w[10]) != 0 ||
+                appz(gr[grows].line, &gl, SM_MAX_LINE, "\t") != 0 ||
+                app(gr[grows].line, &gl, SM_MAX_LINE, f[11], w[11]) != 0 ||
+                appz(gr[grows].line, &gl, SM_MAX_LINE, "\t") != 0 ||
+                app(gr[grows].line, &gl, SM_MAX_LINE, f[12], w[12]) != 0 ||
+                appz(gr[grows].line, &gl, SM_MAX_LINE, "\n") != 0) {
+                sy_eprintf("slice-migrate-gen: REFUSE line-too-long limit=%d\n", SM_MAX_LINE);
+                sy_printf("slice-migrate-gen: REFUSE line-too-long limit=%d\n", SM_MAX_LINE);
+                mm_free(gr); mm_free(tu); mm_free(gld); mm_free(src);
+                return 2;
+            }
+            grows++;
+        }
+    }
+    /* Sort golden rows by golden_order ascending */
+    for (int i = 0; i < grows; i++) {
+        for (int j = i + 1; j < grows; j++) {
+            if (gr[j].order < gr[i].order) { GRow tmp = gr[i]; gr[i] = gr[j]; gr[j] = tmp; }
+        }
+    }
+    for (int i = 0; i < grows; i++) {
+        if (appz(gld, &gldl, SM_MAX, gr[i].line) != 0) {
+            sy_eprintf("slice-migrate-gen: REFUSE app-overflow\n");
+            mm_free(gr); mm_free(tu); mm_free(gld); mm_free(src);
+            return 2;
+        }
+    }
+    int r1 = gk_emit("slice-migrate-gen", check, SM_TU, tu, tul, SM_TU);
+    int r2 = gk_emit("slice-migrate-gen", check, SM_GLD, gld, gldl, SM_GLD);
+    if (r1) sy_printf("DIFF %s\n", SM_TU);
+    if (r2) sy_printf("DIFF %s\n", SM_GLD);
+    sy_printf("SLICE_MIGRATE_GEN\tstatus=%s\tunits=%d\tgolden=%d\n", check ? "CHECK" : "WRITE", rows, grows);
+    mm_free(gr); mm_free(tu); mm_free(gld); mm_free(src);
+    return (r1 || r2) ? 1 : 0;
+}
