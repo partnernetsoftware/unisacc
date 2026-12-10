@@ -3,6 +3,11 @@
  *   sh ./unisacc.com tools/release-exec.cx -- --execute CANDIDATE_TSV --layout DIR
  *        [--from-step N] [--dry] [--out DIR] [--strict FILE] [--baseline APE]
  *   sh ./unisacc.com tools/release-exec.cx -- --preflight CANDIDATE_TSV --layout DIR [--strict FILE] [--integrator OWNER]
+ *   release-exec prior-pair --old VERSION --source COMMIT --strict FILE
+ *        --candidate-sha SHA --ids ID[,ID] --out NEW_ABS_DIR [--cache ABS_DIR] [--mirror ABS_DIR]
+ * Requires UNISACC_PRIOR_PAIR_DEADLINE_EPOCH, an absolute Unix deadline in seconds.
+ * The fact-table limit still caps each shard and its children.
+ * Produces comparison evidence, never grants a waiver or changes release state.
  * --preflight collects independent G1 failures. Gates needing a write, remote state,
  * or evidence produced by a failed prerequisite are PENDING. No release state is written.
  *   (also reached as: tools/release-run.cx -- --execute ...)
@@ -60,6 +65,7 @@
 #pragma unisa use sys.proc
 #pragma unisa use text.text
 #pragma unisa use text.fmt
+#pragma cx use text.conv
 #pragma unisa use cxlib.netpack
 #pragma unisa use cxlib.releasecandidate
 #pragma unisa use cxlib.commitpaths
@@ -72,6 +78,7 @@
 #pragma cx use cxlib.limits
 #pragma cx use cxlib.commandlimits
 #pragma cx use cxlib.revinput
+#pragma cx use cxlib.gitenv
 
 #define REPO cand.repo
 static char checkout_product[260];
@@ -1130,6 +1137,338 @@ static const char *prior_match(const char *id,const char *sha,const char *publis
     result->rc=old.row.rc;
     if(cx_fmt(result->assertions,sizeof result->assertions,"%s",old.raw.assertions))die("prior assertion count");
     return 0;
+}
+
+/* Qualification is still done by prior_match. This command only prepares its prior arm. */
+static long pp_deadline;
+static int pp_child_seconds(long deadline,long now,int requested) {
+    long left=(deadline-now)/1000;
+    if(left<=0)return -1;
+    return left<requested?(int)left:requested;
+}
+static int pp_child(char **argv,const char *cwd,int secs,np_result *r) {
+    secs=pp_child_seconds(pp_deadline,sy_now_ms(),secs);
+    if(secs<0)return 124;
+    char *clean[GE_ARG_PREFIX+24],why[256];
+    if(ge_argv(clean,sizeof clean/sizeof clean[0],argv))return -1;
+    if(np_run(clean,cwd,0,secs,r,why,sizeof why))return r->timed_out&&!r->residue ? 124 : -1;
+    return r->residue ? -1 : r->rc;
+}
+
+static int pp_limit(const char *id) {
+    double secs=lm_get(id,0);
+    if(secs<=0||secs>lm_get("op.rule",0)||secs!=(int)secs)die("prior-pair-unknown-limit");
+    return (int)secs;
+}
+
+static void pp_step(char **argv,const char *cwd,int secs,const char *reason) {
+    np_result r={0};
+    int rc=pp_child(argv,cwd,secs,&r);
+    if(rc && r.errn)sy_write_all(2,r.err,r.errn);
+    np_free(&r);
+    if(rc)die(reason);
+}
+
+static void pp_git_value(char **argv,const char *cwd,char *value,long cap) {
+    np_result r={0};
+    if(pp_child(argv,cwd,pp_limit("release.prior-pair.git"),&r)||!r.outn||r.out[r.outn-1]!='\n'||
+       memchr(r.out,'\n',r.outn-1)||tx_copy(value,cap,r.out,r.outn-1))
+        die("prior-pair-git-identity");
+    np_free(&r);
+}
+
+static void pp_path(char *path,long cap,const char *dir,const char *leaf) {
+    if(cx_fmt(path,cap,"%s/%s",dir,leaf))die("prior-pair-path");
+}
+
+static const char *pp_raw(const char *bytes,long n,const char *id,const char *sha,
+                          int rc,prior_attempt *old,const char **raw,long *raw_n) {
+    const char *line;
+    long at=0,len;
+    int found=0,material=0;
+    if(rc==124||rc==142)return "timeout";
+    while(line_next(bytes,n,&at,&line,&len)){
+        OfDeferred deferred;
+        if(of_parse_deferred(line,len,&deferred,0,0)==1&&
+           (!deferred.id[0]||tx_eqz(deferred.id,id)))material=1;
+        int parsed=of_parse_batch_run(line,len,&old->raw,0,0);
+        if(!parsed)continue;
+        if(parsed<0||++found!=1||!tx_eqz(old->raw.id,id))return "runner-disagree";
+        *raw=line;*raw_n=len;
+    }
+    if(!found){
+        if(material)return "material";
+        if(has(bytes,n,"unknown module")||has(bytes,n,"unknown pragma")||
+           has(bytes,n,"unsupported pragma"))return "needs-newer";
+        return rc<0||!n ? "no-output" : "no-batch-receipt";
+    }
+    if(!tx_eqz(old->raw.candidate,sha)||old->raw.transport||
+       !tx_eqz(old->raw.scope,"actual-one-batch-no-cached-result"))return "runner-disagree";
+    if(old->raw.rc==124||old->raw.rc==142)return "timeout";
+    if((rc==0&&old->raw.rc==0&&tx_eqz(old->raw.status,"PASS"))||
+       (rc==1&&tx_eqz(old->raw.status,"FAIL")))return 0;
+    return "runner-disagree";
+}
+
+static int pp_replay_check(void) {
+    const char *sha="1173ad640ca9c6038ae1993bcc061b2c492efd9122702ada7289ca973dd7ae76";
+    OfBatchRun rows[]={
+        {"check-ffislot","PASS",0,0,"CHECK_FFISLOT","","product","actual-one-batch-no-cached-result","3"},
+        {"nets","FAIL",2,0,"NETS","","product","actual-one-batch-no-cached-result","12"}
+    };
+    char pass[512],fail[512];
+    char *lines[]={pass,fail};
+    for(int i=0;i<2;i++)
+        if(tx_copy(rows[i].candidate,sizeof rows[i].candidate,sha,64)||
+           of_fmt_batch_run(lines[i],sizeof pass,&rows[i],0,0)<0)return 1;
+    OfDeferred deferred={"nets","prepare-failed=kit",0,0,""};
+    char missing[512];
+    if(of_fmt_deferred(missing,sizeof missing,&deferred,0,0)<0)return 1;
+    const char *inputs[]={pass,fail,"",missing,"cx: unknown module\n",pass,fail};
+    const char *ids[]={"check-ffislot","nets","nets","nets","nets","check-ffislot","nets"};
+    const char *want[]={"PASS","FAIL","no-output","material","needs-newer","runner-disagree","timeout"};
+    int codes[]={0,1,0,3,1,1,124};
+    int bad=0;
+    for(int i=0;i<(int)(sizeof codes/sizeof codes[0]);i++){
+        prior_attempt old={0};
+        const char *raw=0;
+        long n=0;
+        const char *why=pp_raw(inputs[i],tlen(inputs[i]),ids[i],sha,codes[i],&old,&raw,&n);
+        int ok=tx_eqz(why?why:old.raw.status,want[i]);
+        if(!why&&!n)ok=0;
+        sy_printf("%s\tprior-pair.replay-%d %s\n",ok?"PASS":"FAIL",i,want[i]);
+        bad+=!ok;
+    }
+    const int budget_ok=pp_child_seconds(10000,10000,5)<0 &&
+                        pp_child_seconds(10000,9001,5)<0 &&
+                        pp_child_seconds(10000,9000,5)==1;
+    sy_printf("%s\tprior-pair.zero-seconds-remaining-refused\n",budget_ok?"PASS":"FAIL");
+    bad+=!budget_ok;
+    return bad!=0;
+}
+
+static void pp_diagnostic(const char *bytes,long n,const char *tmp,const char *id,prior_attempt *old) {
+    const char *line;
+    long at=0,len;
+    while(line_next(bytes,n,&at,&line,&len)){
+        if(!tx_prefix(line,len,"RUN_DIR\t",8))continue;
+        char dir[4400],leaf[160],path[4600];
+        long k=tlen(tmp);
+        if(!tab_field(line,len,1,dir,sizeof dir)||strncmp(dir,tmp,k)||dir[k]!='/'||
+           !tx_prefix(dir+k+1,tlen(dir+k+1),"unisacc-affected-",17)||strchr(dir+k+1,'/')||
+           cx_fmt(leaf,sizeof leaf,"%s.log",id))return;
+        pp_path(path,sizeof path,dir,leaf);
+        unsigned char *log=0;
+        int64_t size=0;
+        if(sy_read_file(path,&log,&size,16L<<20))return;
+        long pos=0;
+        while(line_next((char *)log,size,&pos,&line,&len)){
+            if(!old->diagnostic[0]&&
+               (tx_prefix(line,len,"FAIL\t",5)||tx_prefix(line,len,"FAIL ",5)||
+                tx_prefix(line,len,"REFUSE ",7))&&len<(long)sizeof old->diagnostic)
+                tx_copy(old->diagnostic,sizeof old->diagnostic,line,len);
+            char pass[24],fail[24];
+            if(kv(line,len,"pass=",pass,sizeof pass)&&kv(line,len,"fail=",fail,sizeof fail)&&
+               is_digits(pass)&&is_digits(fail))
+                cx_fmt(old->row.note,sizeof old->row.note,"count=%s/%s",pass,fail);
+        }
+        free(log);
+        return;
+    }
+}
+
+static int prior_pair(int argc,char **argv) {
+    const char *declared=sy_env("UNISACC_PRIOR_PAIR_DEADLINE_EPOCH");
+    int64_t until=0;
+    long wall=sy_wall_s(), started=sy_now_ms();
+    if(!declared||tx_to_i64(declared,tlen(declared),10,&until)||wall<0||started<0||until<=wall)
+        die("prior-pair-deadline: require a future UNISACC_PRIOR_PAIR_DEADLINE_EPOCH");
+    long total=pp_limit("release.prior-pair.total");
+    if(until-wall<total)total=(long)(until-wall);
+    pp_deadline=started+1000L*total;
+    char *old_version=0,*source=0,*strict_path=0,*ids=0,*output=0,*cache=0,*mirror=0,*candidate=0;
+    for(int i=2;i<argc;i+=2){
+        char **slot=0;
+        if(tx_eqz(argv[i],"--old"))slot=&old_version;
+        else if(tx_eqz(argv[i],"--source"))slot=&source;
+        else if(tx_eqz(argv[i],"--strict"))slot=&strict_path;
+        else if(tx_eqz(argv[i],"--ids"))slot=&ids;
+        else if(tx_eqz(argv[i],"--out"))slot=&output;
+        else if(tx_eqz(argv[i],"--cache"))slot=&cache;
+        else if(tx_eqz(argv[i],"--mirror"))slot=&mirror;
+        else if(tx_eqz(argv[i],"--candidate-sha"))slot=&candidate;
+        if(!slot||*slot||i+1>=argc)die("prior-pair-option");
+        *slot=argv[i+1];
+    }
+    int va,vb,vc;
+    if(!old_version||!rx_ver3(old_version,&va,&vb,&vc)||!source||!is_hex(source,40)||
+       !candidate||!is_hex(candidate,64)||!strict_path||!ids||!output||output[0]!='/'||
+       (cache&&cache[0]!='/')||(mirror&&mirror[0]!='/')||sy_cwd(here,sizeof here))
+        die("prior-pair-input: require full source commit and candidate SHA, strict TSV, ids and new absolute out");
+    char id[2][128];
+    int count=0;
+    for(const char *p=ids;;){
+        long n=strcspn(p,",");
+        if(count==2||!n||n>=128||tx_copy(id[count],sizeof id[count],p,n)||
+           strspn(id[count],"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")!=(size_t)n||
+           id[count][0]=='.'||id[count][0]=='-'||(count&&tx_eqz(id[0],id[count])))
+            die("prior-pair-ids: one or two distinct batch IDs per shard");
+        count++;
+        if(!p[n])break;
+        p+=n+1;
+    }
+    unsigned char *strict=0;
+    int64_t strict_n=0;
+    if(sy_read_file(strict_path,&strict,&strict_n,64L<<20))die("prior-pair-strict-read");
+    tx_copy(cand.sha[0],sizeof cand.sha[0],candidate,64);
+    for(int i=0;i<count;i++){
+        prior_reader reader={(char *)strict,(long)strict_n,0,0,0,{0}};
+        prior_attempt cur={0};
+        while(prior_next(&reader,id[i],candidate,&cur)){}
+        if(!cur.found||!cur.witness||!cur.bound||!tx_eqz(cur.source,source)||
+           !tx_eqz(cur.row.candidate,candidate)||!tx_eqz(cur.raw.candidate,candidate)||
+           !tx_eqz(cur.row.status,"FAIL")||!tx_eqz(cur.raw.status,"FAIL")||
+           cur.row.rc!=cur.raw.rc||cur.raw.transport||cur.raw.rc==124||cur.raw.rc==142)
+            die("prior-pair-candidate-not-observed-fail-on-source");
+    }
+    if(sy_mkdir(output,0700))die("prior-pair-out-must-be-new");
+    char root[4096],tar[4096],ape[4096],tmp[4096],path[4400],cache_path[4096],sha[65],actual[65];
+    pp_path(root,sizeof root,output,"source");
+    pp_path(tmp,sizeof tmp,output,"tmp");
+    pp_path(tar,sizeof tar,output,"source.tar");
+    if(sy_mkdir(root,0700)||sy_mkdir(tmp,0700))die("prior-pair-scratch");
+    if(!cache){pp_path(cache_path,sizeof cache_path,output,"old-cache");cache=cache_path;}
+    char *oldv[]={"nice","-n","19","sh","./unisacc.com","tools/old-product.cx","--",old_version,cache,0,0,0};
+    if(mirror){oldv[9]="--mirror";oldv[10]=mirror;}
+    np_result r={0};
+    if(pp_child(oldv,here,pp_limit("release.prior-pair.asset"),&r)||!r.out||
+       !tx_prefix(r.out,r.outn,"OLD_PRODUCT\tPREPARED\t",21)||
+       !kv(r.out,r.outn,"sha256=",sha,sizeof sha)||!is_hex(sha,64)||
+       !kv(r.out,r.outn,"path=",ape,sizeof ape)||ape[0]!='/'){
+        if(r.errn)sy_write_all(2,r.err,r.errn);
+        die("prior-pair-old-product");
+    }
+    if(tx_eqz(sha,candidate))die("prior-pair-old-product-is-candidate");
+    pp_path(path,sizeof path,output,"old-product.tsv");
+    if(cx_write(path,r.out,r.outn))die("prior-pair-old-product-receipt");
+    np_free(&r);
+    char object_dir[4096],project[4096],rev[80],commit[54];
+    if(cx_fmt(commit,sizeof commit,"%s^{commit}",source))die("prior-pair-source");
+    char *rp[]={"git","--no-replace-objects","rev-parse","--verify",commit,0};
+    char *prefix[]={"git","rev-parse","--show-prefix",0};
+    char *obj[]={"git","rev-parse","--path-format=absolute","--git-path","objects",0};
+    pp_git_value(rp,here,rev,sizeof rev);
+    pp_git_value(prefix,here,project,sizeof project);
+    pp_git_value(obj,here,object_dir,sizeof object_dir);
+    if(project[0]||object_dir[0]!='/'||!tx_eqz(rev,source))die("prior-pair-require-project-at-git-root");
+    char *ar[]={"git","--no-replace-objects","archive","--format=tar","-o",tar,source,0};
+    char *unpack[]={"tar","-xf",tar,"-C",root,0};
+    char *std[]={"nice","-n","19","sh","./unisacc.com","tools/std-materialize.cx","--","materialize","--root",root,"--copy",0};
+    pp_step(ar,here,pp_limit("release.prior-pair.archive"),"prior-pair-source-archive");
+    pp_step(unpack,here,pp_limit("release.prior-pair.unpack"),"prior-pair-source-unpack");
+    if(sy_unlink(tar))die("prior-pair-source-archive-cleanup");
+    pp_step(std,here,pp_limit("release.prior-pair.std"),"prior-pair-std-materialize");
+    char *init[]={"git","init","-q",0};
+    char *head[]={"git","update-ref","--no-deref","HEAD",source,0};
+    char *index[]={"git","read-tree",source,0};
+    int git_secs=pp_limit("release.prior-pair.git");
+    pp_step(init,root,git_secs,"prior-pair-source-init");
+    pp_path(path,sizeof path,root,".git/objects/info/alternates");
+    if(cx_fmt(project,sizeof project,"%s\n",object_dir)||cx_write(path,project,tlen(project)))
+        die("prior-pair-source-objects");
+    pp_step(head,root,git_secs,"prior-pair-source-head");
+    pp_step(index,root,git_secs,"prior-pair-source-index");
+    char launcher[4096];
+    pp_path(launcher,sizeof launcher,root,"unisacc.com");
+    sy_stat_t st;
+    if(sy_lstat(launcher,&st)!=-ENOENT||sy_copy(ape,launcher,0500))die("prior-pair-install-old-product");
+    sha_file(launcher,actual);
+    if(!tx_eqz(sha,actual))die("prior-pair-old-product-copy-mismatch");
+    char tmpenv[4400];
+    if(cx_fmt(tmpenv,sizeof tmpenv,"TMPDIR=%s",tmp))die("prior-pair-tmp-env");
+    np_buf evidence={0},diagnostics={0};
+    char header[320];
+    np_puts(&diagnostics,"batch\tclassification\trc\treason\n");
+    if(cx_fmt(header,sizeof header,"%s\n# source=%s ape_sha256=%s candidate_sha256=%s jobs=1\n",
+              of_strict_header(),source,sha,candidate))
+        die("prior-pair-header");
+    np_puts(&evidence,header);
+    char *clean[]={"git","diff","--quiet","HEAD","--",0};
+    int source_changed=0;
+    int unresolved=0,seconds=(int)(cl_cmd_window_ms()/1000);
+    int clean_secs=pp_limit("release.prior-pair.clean");
+    if(seconds<1||seconds>pp_limit("cmd.window"))die("prior-pair-window-limit");
+    for(int i=0;i<count;i++){
+        prior_attempt old={0};
+        const char *raw=0,*reason=0,*state="UNOBSERVED";
+        long raw_n=0,started=sy_now_ms();
+        int rc=0;
+        np_result rr={0};
+        if(source_changed)reason="source-changed";
+        else if(started+(long)(seconds+clean_secs)*1000>=pp_deadline)reason="shard-budget";
+        else {
+            char *av[]={"env","-u","UNISACC_CTOR","-u","UNISACC_IDENT_HELPER","-u","UNISACC_BOOTER_CHAIN_OUT",
+                        tmpenv,"nice","-n","19","sh","./unisacc.com","tools/affected.cx","--",
+                        "--ids",id[i],"--prepare-materials","--run","-j","1",0};
+            rc=pp_child(av,root,seconds,&rr);
+            reason=pp_raw(rr.out?rr.out:"",rr.outn,id[i],sha,rc,&old,&raw,&raw_n);
+            if(reason&&tx_eqz(reason,"no-batch-receipt")&&rr.err&&
+               (has(rr.err,rr.errn,"unknown module")||has(rr.err,rr.errn,"unsupported pragma")||
+                has(rr.err,rr.errn,"unknown pragma")))reason="needs-newer";
+            np_result check={0};
+            source_changed=pp_child(clean,root,clean_secs,&check)!=0;
+            np_free(&check);
+            if(source_changed)reason="source-changed";
+        }
+        char logleaf[160];
+        if(cx_fmt(logleaf,sizeof logleaf,"%s.stdout",id[i]))die("prior-pair-log-path");
+        pp_path(path,sizeof path,output,logleaf);
+        if(cx_write(path,rr.out?rr.out:"",rr.outn))die("prior-pair-log-write");
+        if(cx_fmt(logleaf,sizeof logleaf,"%s.stderr",id[i]))die("prior-pair-log-path");
+        pp_path(path,sizeof path,output,logleaf);
+        if(cx_write(path,rr.err?rr.err:"",rr.errn))die("prior-pair-log-write");
+        if(!reason){
+            tx_copy(old.source,sizeof old.source,source,40);
+            old.row.rc=old.raw.rc;
+            pp_diagnostic(rr.out,rr.outn,tmp,id[i],&old);
+            if(tx_eqz(old.raw.status,"PASS"))state="OLD_PASS";
+            else {
+                int weak=prior_weak(&old.raw);
+                reason=weak&&!old.diagnostic[0] ? "prior-diagnostic-missing" :
+                      prior_candidate_match(id[i],&old,weak,(char *)strict,(long)strict_n);
+                state=reason ? "OLD_FAIL_DIFF" : "OLD_FAIL_SAME";
+            }
+        }
+        if(tx_eqz(state,"OLD_FAIL_SAME")){
+            char row[850];
+            if(cx_fmt(row,sizeof row,"%s\tprior-pair\t%s\t%d\t%s\t%ld\t-\t0\t%s\nRAW\t%.*s\n",
+                      id[i],old.raw.status,old.raw.rc,sha,sy_now_ms()-started,
+                      old.row.note[0]?old.row.note:"-",(int)raw_n,raw))
+                die("prior-pair-evidence-row");
+            np_puts(&evidence,row);
+            if(old.diagnostic[0]){
+                if(cx_fmt(row,sizeof row,"# first-diagnostic\t%s\t%s\n",id[i],old.diagnostic))
+                    die("prior-pair-evidence-diagnostic");
+                np_puts(&evidence,row);
+            }
+        }
+        if(!tx_eqz(state,"OLD_FAIL_SAME"))unresolved++;
+        char diagnosis[320];
+        if(cx_fmt(diagnosis,sizeof diagnosis,"%s\t%s\trc=%d\treason=%s\n",
+                  id[i],state,raw?old.raw.rc:rc,reason?reason:"-"))die("prior-pair-diagnostics-row");
+        np_puts(&diagnostics,diagnosis);
+        sy_printf("PRIOR_PAIR\t%s",diagnosis);
+        np_free(&rr);
+    }
+    pp_path(path,sizeof path,output,"prior-pair.tsv");
+    if(cx_write(path,evidence.p,evidence.n))die("prior-pair-evidence-write");
+    char diagnostic_path[4400];
+    pp_path(diagnostic_path,sizeof diagnostic_path,output,"prior-pair-diagnostics.tsv");
+    if(cx_write(diagnostic_path,diagnostics.p,diagnostics.n))die("prior-pair-diagnostics-write");
+    cx_sha256_hex(evidence.p,evidence.n,actual);
+    sy_printf("PRIOR_PAIR_EVIDENCE\tfile=%s\tsha256=%s\tsource=%s\told=%s\tcandidate=%s\n",path,actual,source,sha,candidate);
+    free(strict);
+    return unresolved?1:0;
 }
 
 static void prior_record(const char *id,const char *sha,const prior_result *result) {
@@ -2917,6 +3256,8 @@ static void warm_note(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && tx_eqz(argv[1], "--self-test-prior-pair")) return pp_replay_check();
+    if (argc > 1 && tx_eqz(argv[1], "prior-pair")) return prior_pair(argc,argv);
     if (argc == 2 && tx_eqz(argv[1], "--self-test-window-threshold")) {
         if (strict_window_elapsed("1")) return 1;
         strict_window_min_ms = -1;

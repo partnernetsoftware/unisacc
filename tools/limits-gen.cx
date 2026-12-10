@@ -1,14 +1,14 @@
 /* limits-gen: build/limits.tsv (唯一事实表) -> tools/cxlib/limits.cx.
- *   cx tools/limits-gen.cx -- --write|--check [ROOT]
- * ROOT 默认 "."; --check 在字节漂移、覆盖行缺 ledger_id/expires、覆盖行过期、
- * segment+segment.margin>op.rule、phase.bound 的 max>segment-3 时非零(漂移 1, 事实拒绝 2)。 */
+ *   cx tools/limits-gen.cx -- --write|--check|--audit [ROOT]
+ * --write 与 --check 只验证事实及派生字节，不读时钟；--audit 检查覆盖到期日，
+ * 默认使用 UTC 当天，也可用 --as-of YYYY-MM-DD 重放。 */
 #pragma unisa use sys.fs
 #pragma unisa use sys.time
 #pragma unisa use mem.bytes
 #pragma unisa use cxlib.netpack
 #pragma unisa use argx.args
-#define MAXR 64
-static char *ids[MAXR],*scopes[MAXR],*defs[MAXR],*maxs[MAXR];
+#pragma cx use mem.heap
+static char **ids,**scopes,**defs,**maxs;
 static int nr;
 static void die(const char *s){fprintf(stderr,"limits-gen: REFUSE %s\n",s);exit(2);}
 static int safe(const char *s){if(!*s)return 0;for(;*s;s++)if(!strchr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./*-",*s))return 0;return 1;}
@@ -18,31 +18,54 @@ static double base(const char *id,int which){for(int i=0;i<nr;i++)if(!strcmp(ids
 static const ax_opt lg_opts[] = {
  { "--write", 0, AX_FLAG, 0, 0, "write tools/cxlib/limits.cx", 0, -1, 0 },
  { "--check", 0, AX_FLAG, 0, 0, "non-zero on drift (1) or refused facts (2)", 0, -1, 0 },
+ { "--audit", 0, AX_FLAG, 0, 0, "audit override expiry without reading or writing the generated files", 0, -1, 0 },
+ { "--as-of", 0, AX_STR, 0, 0, "UTC date for replaying an expiry audit (default today)", 0, -1, 0 },
  { "ROOT", 0, AX_STR, 0, 0, "repository root (default .)", 0, -1, 0 },
  { 0, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
+enum { LIMITS_ROW_CEILING = 128 }; /* Capacity only; allocate for the actual fact rows. */
 int main(int argc,char **argv){
  int ah=ax_main("limits-gen",lg_opts,argc,argv);
- if(ax_flag(ah,"--write")==ax_flag(ah,"--check"))ax_die("limits-gen",2,"exactly one of --write --check required");
+ int audit=ax_flag(ah,"--audit");
+ const char *as_of=ax_str(ah,"--as-of");
+ if(ax_flag(ah,"--write")+ax_flag(ah,"--check")+audit!=1)ax_die("limits-gen",2,"exactly one of --write --check --audit required");
+ if(as_of&&(!audit||!date_ok(as_of)))die("--as-of requires --audit and a YYYY-MM-DD date");
  const char *root=ax_str(ah,"ROOT")?ax_str(ah,"ROOT"):".";char src[2600],dst[2600];
  if(cx_fmt(src,sizeof src,"%s/build/limits.tsv",root)||cx_fmt(dst,sizeof dst,"%s/tools/cxlib/limits.cx",root))die("path bound");
  size_t n;char *s=cx_read(src,&n);if(!s||!n||n>65536||s[n-1]!='\n'||memchr(s,0,n)||memchr(s,'\r',n))die("table text");
- char today[16];{long z=sy_wall_s()/86400+719468,era=z/146097,doe=z-era*146097,yoe=(doe-doe/1460+doe/36524-doe/146096)/365,y=yoe+era*400,doy=doe-(365*yoe+yoe/4-yoe/100),mp=(5*doy+2)/153,d=doy-(153*mp+2)/5+1,m=mp<10?mp+3:mp-9;if(m<=2)y++;if(cx_fmt(today,sizeof today,"%04ld-%02ld-%02ld",y,m,d))die("date");}
+ int cap=0;
+ for(const char *p=s;*p;p=strchr(p,'\n')+1)if(*p!='\n'&&*p!='#')cap++;
+ if(!cap)die("empty table");
+ if(cap>LIMITS_ROW_CEILING)die("table exceeds 128 fact rows");
+ char **rows=mm_alloc(4L*cap*sizeof *rows);
+ if(!rows)die("row allocation");
+ ids=rows;scopes=rows+cap;defs=rows+2*cap;maxs=rows+3*cap;
+ char today[16];
+ if(audit&&!as_of){
+  long wall=sy_wall_s();
+  if(wall<0)die("UTC clock unavailable");
+  long z=wall/86400+719468,era=z/146097,doe=z-era*146097,yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
+  long y=yoe+era*400,doy=doe-(365*yoe+yoe/4-yoe/100),mp=(5*doy+2)/153,d=doy-(153*mp+2)/5+1,m=mp<10?mp+3:mp-9;
+  if(m<=2)y++;
+  if(cx_fmt(today,sizeof today,"%04ld-%02ld-%02ld",y,m,d))die("date");
+  as_of=today;
+ }
  for(char *p=s;*p;){char *e=strchr(p,'\n');*e=0;
   if(*p&&*p!='#'){char *f[7];int k=0;f[k++]=p;for(char *q=p;*q&&k<8;q++)if(*q=='\t'){*q=0;if(k==7)die("columns");f[k++]=q+1;}
    if(k!=7)die("columns");
    if(!safe(f[0])||!safe(f[1])||!safe(f[4])||!safe(f[5])||(strcmp(f[6],"-")&&!date_ok(f[6])))die("token");
    if(!num(f[2])||!num(f[3]))die("number");
    if(atof(f[2])>atof(f[3]))die("default exceeds max");
-   if(nr==MAXR)die("row bound");
    for(int i=0;i<nr;i++)if(!strcmp(ids[i],f[0])&&!strcmp(scopes[i],f[4]))die("duplicate row");
    if(strcmp(f[4],"*")){
     if(!strcmp(f[5],"-")||!strcmp(f[6],"-"))die("override without ledger_id/expires");
-    if(strcmp(f[6],today)<0)die("override expired");
+    if(audit&&strcmp(f[6],as_of)<0){
+     fprintf(stderr,"limits-gen: REFUSE override expired id=%s scope=%s expires=%s as_of=%s\n",f[0],f[4],f[6],as_of);
+     return 2;
+    }
    }
    ids[nr]=f[0];scopes[nr]=f[4];defs[nr]=f[2];maxs[nr]=f[3];nr++;}
   p=e+1;}
- if(!nr)die("empty table");
  for(int i=0;i<nr;i++)base(ids[i],0);
  if(base("segment",0)+base("segment.margin",0)>base("op.rule",0))die("segment+margin exceeds op.rule");
  for(int i=0;i<nr;i++)if(!strcmp(ids[i],"phase.bound")&&atof(maxs[i])>base("segment",0)-3)die("phase.bound max exceeds segment-3");
@@ -50,6 +73,7 @@ int main(int argc,char **argv){
     rewrites the digits of its #define RSPL_POOL_DEADLINE_S line, --check reports drift. Absent row: no consumer. */
  int has_pool=0;for(int i=0;i<nr;i++)if(!strcmp(ids[i],"runsplit.pool")&&!strcmp(scopes[i],"*"))has_pool=1;
  if(has_pool){if(base("runsplit.pool",0)>base("cmd.inner",0))die("runsplit.pool exceeds cmd.inner");}
+ if(audit){printf("LIMITS_GEN\tstatus=AUDIT\trows=%d\tas_of=%s\n",nr,as_of);return 0;}
  np_buf b={0};
  np_puts(&b,"/* Generated by tools/limits-gen.cx --write; edit build/limits.tsv. */\n#pragma cx module limits\n");
  np_puts(&b,"static const char *lm_ids[] = {\n");for(int i=0;i<nr;i++){np_puts(&b," \"");np_puts(&b,ids[i]);np_puts(&b,"\",\n");}np_puts(&b,"};\n");
@@ -82,5 +106,6 @@ int main(int argc,char **argv){
  if(check){size_t z;char *old=cx_read(dst,&z);int same=old&&z==b.n&&!memcmp(old,b.p,z);free(old);if(!same){fprintf(stderr,"limits-gen: DIFF\n");return 1;}}
  else if(cx_write(dst,b.p,b.n))die("write library");
  printf("LIMITS_GEN\tstatus=%s\trows=%d\n",check?"CHECK":"WRITE",nr);
+ mm_free(rows);
  return 0;
 }
