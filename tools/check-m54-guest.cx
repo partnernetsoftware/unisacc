@@ -1,0 +1,143 @@
+/* tools/check-m54-guest.cx -- Real VM execution diff-test for m54.o (cellname.o).
+ * Packs exec/tape/guests/m54_guest.cx into a private P4 container via tapepack + p4-embed,
+ * compiles a standalone probe linked against src/cellname_m1.cx (original_linked=0),
+ * and diff-tests cel_count/cel_at through the real VM against compiler.cellname.
+ * Zero #include of guest source.
+ */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use text.text
+#pragma cx use mem.heap
+#pragma cx use cxlib.limits
+#pragma cx use cxlib.procrun
+#pragma cx use cxlib.chainfacts
+
+static int run_v(char **av, int timeout_s, char *out, long cap) {
+    char *o = 0; size_t on = 0;
+    int rc = cx_runv_timeout(av, timeout_s, &o, &on);
+    if (out && cap > 0) {
+        long cp = (long)on < cap - 1 ? (long)on : cap - 1;
+        if (o && cp > 0) for (long i = 0; i < cp; i++) out[i] = o[i];
+        out[cp] = 0;
+    }
+    mm_free(o);
+    return rc;
+}
+
+int main(void) {
+    int pass = 0, fail = 0;
+    int timeout_s = (int)lm_get("cmd.inner", 0);
+    if (timeout_s <= 0) { sy_eprintf("check-m54-guest: REFUSE missing cmd.inner\n"); return 2; }
+
+    char root[256];
+    if (sy_mkdtemp(sy_tmpdir(), "m54-vm-", root, sizeof root) != 0) {
+        sy_printf("FAIL\tm54_mkdtemp\n");
+        return 1;
+    }
+    char tdir[320], so_p[384], base_p4[320], good_p4[320];
+    char m54_s[320], m54_sl[320], m53_cx[320], m53_s[320], m53_sl[320];
+    char probe_cx[320], probe_bin[320];
+    cx_fmt(tdir, sizeof tdir, "%s/sidecar", root);
+    cx_fmt(so_p, sizeof so_p, "%s/tapemode.so", tdir);
+    cx_fmt(base_p4, sizeof base_p4, "%s/base.p4", root);
+    cx_fmt(good_p4, sizeof good_p4, "%s/good.p4", root);
+    cx_fmt(m54_s, sizeof m54_s, "%s/m54.s", root);
+    cx_fmt(m54_sl, sizeof m54_sl, "%s/m54.tapeslice", root);
+    cx_fmt(m53_cx, sizeof m53_cx, "%s/m53.cx", root);
+    cx_fmt(m53_s, sizeof m53_s, "%s/m53.s", root);
+    cx_fmt(m53_sl, sizeof m53_sl, "%s/m53.tapeslice", root);
+    cx_fmt(probe_cx, sizeof probe_cx, "%s/probe.cx", root);
+    cx_fmt(probe_bin, sizeof probe_bin, "%s/probe", root);
+    sy_mkdir_all(tdir, 0700);
+    const char *clean_p4 = "P 4 1 1 1\nD r s in out 0\nM 1 1 1 0\nAF 4 4 4 0 3615426196\nkeepgood";
+    cx_write(base_p4, clean_p4, (size_t)tx_len(clean_p4, 128));
+
+    char *a1[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/tape-sidecar-build.cx", (char *)"--target", (char *)"lnx/x86_64", (char *)".", tdir, 0 };
+    char *a2[] = { (char *)"sh", (char *)"./unisacc.com", (char *)"-S", (char *)"exec/tape/guests/m54_guest.cx", (char *)"-o", m54_s, 0 };
+    char *a3[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/candidate-chain.cx", (char *)"--emit-m53-guest", (char *)".", m53_cx, 0 };
+    char *a4[] = { (char *)"sh", (char *)"./unisacc.com", (char *)"-S", m53_cx, (char *)"-o", m53_s, 0 };
+    char *a5[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/tapepack.cx", m54_s, (char *)"-o", m54_sl, 0 };
+    char *a6[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/tapepack.cx", m53_s, (char *)"-o", m53_sl, 0 };
+    char *a7[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/p4-embed.cx", base_p4, so_p, m53_sl, good_p4,
+                   (char *)"--extra", (char *)"m54.tapeslice", m54_sl, 0 };
+    int pok = (run_v(a1, timeout_s, 0, 0) == 0 && run_v(a2, timeout_s, 0, 0) == 0 &&
+               run_v(a3, timeout_s, 0, 0) == 0 && run_v(a4, timeout_s, 0, 0) == 0 &&
+               run_v(a5, timeout_s, 0, 0) == 0 && run_v(a6, timeout_s, 0, 0) == 0 &&
+               run_v(a7, timeout_s, 0, 0) == 0);
+    if (pok) { sy_printf("PASS\tm54_pack_p4\n"); pass++; }
+    else { sy_printf("FAIL\tm54_pack_p4\n"); fail++; }
+
+    if (pok) {
+        const char *psrc =
+            "int cel_count(void);\n"
+            "int cel_at(int, const char **);\n"
+            "static int eq(const char *a, const char *b){ int i=0; while(a[i]&&b[i]&&a[i]==b[i])i++; return a[i]==b[i]; }\n"
+            "int main(void) {\n"
+            "  if (cel_count() != 6) return 11;\n"
+            "  if (cel_at(0, 0) != 4) return 12;\n"
+            "  const char *want[6] = {\"lnx/x86_64\",\"lnx/arm64\",\"osx/x86_64\",\"osx/arm64\",\"win/x86_64\",\"win/arm64\"};\n"
+            "  for (int i = 0; i < 6; i++) {\n"
+            "    const char *c = 0;\n"
+            "    if (cel_at(i, &c) != 0 || !c || !eq(c, want[i])) return 20 + i;\n"
+            "  }\n"
+            "  const char *c = 0;\n"
+            "  if (cel_at(-1, &c) != 2 || cel_at(6, &c) != 2 || cel_at(100, &c) != 2) return 30;\n"
+            "  return 0;\n"
+            "}\n";
+        cx_write(probe_cx, psrc, (size_t)tx_len(psrc, 2048));
+        char *bav[] = { (char *)"sh", (char *)"./unisacc.com", probe_cx, (char *)"src/cellname_m1.cx", (char *)"-o", probe_bin, 0 };
+        if (run_v(bav, timeout_s, 0, 0) == 0) {
+            sy_printf("PASS\tm54_build_vm_probe\n"); pass++;
+            sy_setenv("UNISACC_CONTAINER", good_p4, 1);
+            char *rav[] = { probe_bin, 0 };
+            int rrc = run_v(rav, timeout_s, 0, 0);
+            sy_unsetenv("UNISACC_CONTAINER");
+            if (rrc == 0) { sy_printf("PASS\tm54_vm_exhaustive_diff\n"); pass++; }
+            else { sy_printf("FAIL\tm54_vm_exhaustive_diff\trc=%d\n", rrc); fail++; }
+        } else {
+            sy_printf("FAIL\tm54_build_vm_probe\n"); fail++;
+        }
+        /* (C) Missing-slice container refusal: cel_count()==-1, cel_at(0,&c)==16, stderr has M54_M1_REFUSE */
+        char ref_cx[320], ref_bin[320], no_m54_p4[320];
+        cx_fmt(ref_cx, sizeof ref_cx, "%s/ref_probe.cx", root);
+        cx_fmt(ref_bin, sizeof ref_bin, "%s/ref_probe", root);
+        cx_fmt(no_m54_p4, sizeof no_m54_p4, "%s/no_m54.p4", root);
+        char *a8[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/p4-embed.cx", base_p4, so_p, m53_sl, no_m54_p4, 0 };
+        const char *rsrc =
+            "int cel_count(void);\n"
+            "int cel_at(int, const char **);\n"
+            "int main(void) {\n"
+            "  const char *c = 0;\n"
+            "  if (cel_count() != -1) return 41;\n"
+            "  if (cel_at(0, &c) != 16) return 42;\n"
+            "  return 0;\n"
+            "}\n";
+        cx_write(ref_cx, rsrc, (size_t)tx_len(rsrc, 512));
+        char *rbav[] = { (char *)"sh", (char *)"./unisacc.com", ref_cx, (char *)"src/cellname_m1.cx", (char *)"-o", ref_bin, 0 };
+        if (run_v(a8, timeout_s, 0, 0) == 0 && run_v(rbav, timeout_s, 0, 0) == 0) {
+            sy_setenv("UNISACC_CONTAINER", no_m54_p4, 1);
+            char *rrav[] = { ref_bin, 0 };
+            int ref_rc = run_v(rrav, timeout_s, 0, 0);
+            sy_unsetenv("UNISACC_CONTAINER");
+            if (ref_rc == 0) { sy_printf("PASS\tm54_vm_missing_slice_refusal\n"); pass++; }
+            else { sy_printf("FAIL\tm54_vm_missing_slice_refusal\trc=%d\n", ref_rc); fail++; }
+        } else {
+            sy_printf("FAIL\tm54_vm_missing_slice_refusal\tbuild\n"); fail++;
+        }
+        /* Also run slice-native-verify --check-cases --unit cellname.o against good_p4 */
+        char *snv_av[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/slice-native-verify.cx",
+                           (char *)"--check-cases", (char *)"--target", (char *)"lnx/x86_64",
+                           (char *)"--candidate", good_p4, (char *)"--unit", (char *)"cellname.o", 0 };
+        if (run_v(snv_av, timeout_s, 0, 0) == 0 && cf_p3_phase(0) != 0) {
+            sy_printf("PASS\tm54_slice_native_verify_check_cases\n"); pass++;
+        } else {
+            sy_printf("FAIL\tm54_slice_native_verify_check_cases\n"); fail++;
+        }
+    }
+
+    (void)sy_remove_all(root);
+    sy_printf("CHECK_M54_GUEST\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}
