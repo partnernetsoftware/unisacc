@@ -1,13 +1,40 @@
-/* tools/check-sixtarget-roots.cx -- verify the 46 product roots are identical across all six targets.
-   Authoritative source: build/chain-facts.tsv -> tools/cxlib/chainfacts.cx:49-94 (cf_root_count/key/source).
-   All six targets (lnx/osx/win x x86_64/arm64) iterate the same 0..cf_root_count()-1 table with zero delta.
-   Identity-soundness premise (v0.0.90 source-packages-v3): together with tools/check-cx-cond-use.cx,
-   this check justifies that one compiled closure equals the six-target closure. Relaxing, raising the
-   threshold, or retiring either check revokes that premise and requires updating the identity design. */
+/* Check the base root table, then compare each real target against the
+ * root_target overrides in build/chain-facts.tsv. */
 #pragma unisa use sys.fs
 #pragma unisa use cxlib.chainfacts
+#pragma cx use cxlib.netpack
 
 static int sr_pass, sr_fail;
+static const char *target[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+static const char *expected[384];
+static unsigned char overridden[6][64];
+
+static int root_override(char *s, int nr) {
+    char *key = strchr(s, ':');
+    if (!key) return 0;
+    *key++ = 0;
+    char *file = strchr(key, '\t');
+    if (!file) return 0;
+    *file++ = 0;
+    for (int t = 0; t < 6; t++) if (!strcmp(s, target[t])) {
+        for (int i = 0; i < nr; i++) if (!strcmp(key, cf_root_key(i))) {
+            if (overridden[t][i] || !*file) return 0;
+            expected[t * 64 + i] = file;
+            overridden[t][i] = 1;
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static int route_match(const char **got, const char **want, int nr) {
+    for (int i = 0; i < nr; i++) {
+        if (!got[i] || strcmp(got[i], want[i]) || sy_access(got[i], 0)) return 0;
+        for (int j = 0; j < i; j++) if (!strcmp(got[i], got[j])) return 0;
+    }
+    return 1;
+}
 static void sr_ck(int ok, const char *name) {
     printf("%s\tsixtarget-roots.%s\n", ok ? "PASS" : "FAIL", name);
     if (ok) sr_pass++; else sr_fail++;
@@ -28,11 +55,44 @@ static int sr_set_diff(const char **a, int na, const char **b, int nb) {
     return diff;
 }
 
+/* Deliberate users of the base table; each maximum is file-specific. */
+static int base_root_callers(void) {
+    struct {const char *path; int left;} allowed[] = {
+        {"tools/chain-facts-gen.cx", 3}, /* Generated declaration, definition and fallback. */
+        {"tools/cxlib/chainfacts.cx", 2}, /* Base accessor and routing fallback. */
+        {"tools/chain-phases-gen.cx", 1}, /* Compare the generator's base rows to the facts. */
+        {"tools/entry-build.cx", 1}, /* Exclude the original root from the routed link closure. */
+        {"tools/check-chain-facts-gen.cx", 2}, /* Check base projection order and bounds. */
+        {"tools/check-chainfacts.cx", 2}, /* Check base projection order and bounds. */
+        {"tools/check-sixtarget-roots.cx", 1}, /* Independent base identity and mutation oracle. */
+        {"tools/check-whole-front.cx", 1}, /* Fixture writes only synthetic base roots. */
+        {"tests/check-limits.cx", 1}, /* Base projection facts oracle. */
+        {"tests/check-whole-o-deadline.cx", 1}, /* Base projection facts oracle. */
+    };
+    char *argv[] = {"grep", "-rHoE", "--include=*.cx", "cf_root_source[[:space:]]*[(]", "tools", "tests", 0};
+    np_result r = {0};
+    char why[256];
+    int ok = !np_run(argv, 0, 0, 5, &r, why, sizeof why) && !r.rc && !r.residue;
+    if (ok) for (char *p = r.out; *p;) {
+        char *nl = strchr(p, '\n'), *colon = strchr(p, ':');
+        if (!nl || !colon || colon >= nl) { ok = 0; break; }
+        *colon = 0;
+        int known = 0;
+        for (int i = 0; i < (int)(sizeof allowed / sizeof *allowed); i++)
+            if (!strcmp(p, allowed[i].path) && allowed[i].left-- > 0) known = 1;
+        if (!known) { fprintf(stderr, "SIXTARGET_ROOTS REFUSE default-root-caller path=%s\n", p); ok = 0; }
+        p = nl + 1;
+    }
+    np_free(&r);
+    return ok;
+}
+
 int main(void) {
     int nr = cf_root_count(), i, j, exist_ok = 1, uniq_ok = 1;
     const char *roots[64];
     int tsv_roots = 0, tsv_match = 1, routespan_roots = 0;
     sr_ck(nr == 46, "root-count-is-46");
+    if (nr != 46) return 1;
     for (i = 0; i < nr && i < 64; i++) {
         roots[i] = cf_root_source(i);
         if (!roots[i] || sy_access(roots[i], 0) != 0) exist_ok = 0;
@@ -43,8 +103,11 @@ int main(void) {
     sr_ck(exist_ok && uniq_ok, "all-46-roots-exist-and-unique");
     sr_ck(routespan_roots == 1, "routespan-root-exact");
     /* Cross-check against build/chain-facts.tsv */
+    unsigned char *buf = 0;
+    for (int t = 0; t < 6; t++)
+        for (i = 0; i < nr; i++) expected[t * 64 + i] = roots[i];
     {
-        unsigned char *buf = 0;
+        const char override[] = "root_target\t";
         int64_t n = 0;
         long pos = 0;
         if (sy_read_file("build/chain-facts.tsv", &buf, &n, 1 << 20) == 0 && buf) {
@@ -62,6 +125,9 @@ int main(void) {
                             tsv_match = 0;
                         tsv_roots++;
                     }
+                } else if (ll > (long)sizeof override - 1 && !memcmp(buf + ls, override, sizeof override - 1)) {
+                    buf[ls + ll] = 0;
+                    if (!root_override((char *)buf + ls + sizeof override - 1, nr)) tsv_match = 0;
                 }
             }
         } else {
@@ -69,12 +135,28 @@ int main(void) {
         }
     }
     sr_ck(tsv_match && tsv_roots == nr, "chain-facts-tsv-matches-chainfacts-cx");
-    /* Six targets share the identical 46-root set. */
-    {
-        int t, total_diff = 0;
-        for (t = 0; t < 6; t++) total_diff += sr_set_diff(roots, nr, roots, nr);
-        sr_ck(total_diff == 0, "six-targets-zero-delta");
+    int routes_ok = tsv_match, rejects_default = 0;
+    for (int t = 0; t < 6; t++) {
+        const char *got[64];
+        int delta = 0, mutated = 0;
+        for (i = 0; i < nr; i++) {
+            got[i] = cf_root_source_for(i, target[t]);
+            delta += got[i] && strcmp(roots[i], got[i]) != 0;
+        }
+        const char **want = expected + t * 64;
+        routes_ok &= route_match(got, want, nr);
+        for (i = 0; i < nr; i++) if (strcmp(roots[i], want[i])) {
+            got[i] = roots[i];
+            mutated = 1;
+            break;
+        }
+        if (mutated) rejects_default += !route_match(got, want, nr);
+        printf("SIXTARGET_ROOTS target=%s overrides=%d\n", target[t], delta);
     }
+    sr_ck(routes_ok, "six-targets-match-routed-facts");
+    sr_ck(rejects_default > 0, "mutation-drop-target-override-detected");
+    sr_ck(base_root_callers(), "default-root-callers-shrink-only");
+    free(buf);
     /* Negative mutation: dropping or adding a root on one target must produce non-zero delta */
     {
         const char *mut_extra[65];

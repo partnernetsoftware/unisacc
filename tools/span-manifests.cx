@@ -1,0 +1,174 @@
+#pragma cx use cxlib.netpack
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use text.text
+
+#define TARGETS 6
+#define MAX_UNITS 128
+#define SHARD_MS 30000
+
+static const char *ids[] = {"lnx-x8664", "lnx-arm64", "osx-x8664", "osx-arm64", "win-x8664", "win-arm64"};
+static const char *targets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+static char *units[MAX_UNITS];
+static int weight[TARGETS * MAX_UNITS], defaults[TARGETS], closure[TARGETS];
+static int units_count, total_parts, write_mode;
+
+static int target_index(const char *s) {
+    for (int i = 0; i < TARGETS; i++) if (tx_eqz(s, targets[i])) return i;
+    return -1;
+}
+
+static int unit_index(const char *s) {
+    for (int i = 0; i < units_count; i++) if (tx_eqz(s, units[i])) return i;
+    return -1;
+}
+
+/* The lnx/x86_64 census supplies the ordered unit names. Other rows carry
+ * exact observations when present and an explicit estimate for sampling gaps. */
+static int load_weights(char *data, int64_t len) {
+    for (char *row = data, *end = data + len; row < end;) {
+        char *nl = memchr(row, '\n', (size_t)(end - row));
+        if (!nl) return -1;
+        *nl = 0;
+        if (*row != '#') {
+            char *unit = strchr(row, '\t'), *num = unit ? strchr(unit + 1, '\t') : 0, *stop;
+            if (!num) return -1;
+            *unit++ = 0; *num++ = 0;
+            int t = target_index(row);
+            long value = strtol(num, &stop, 10);
+            if (t < 0 || stop == num || *stop || value <= 0 || value > 15000) return -1;
+            if (tx_eqz(unit, "@closure-units")) {
+                if (closure[t] || value > MAX_UNITS) return -1;
+                closure[t] = (int)value;
+            } else if (tx_eqz(unit, "@default")) {
+                if (defaults[t]) return -1;
+                defaults[t] = (int)value;
+            } else {
+                int u = unit_index(unit);
+                if (t == 0) {
+                    if (u >= 0 || units_count == MAX_UNITS) return -1;
+                    u = units_count++;
+                    units[u] = unit;
+                }
+                if (u < 0 || weight[t * MAX_UNITS + u]) return -1;
+                weight[t * MAX_UNITS + u] = (int)value;
+            }
+        }
+        row = nl + 1;
+    }
+    return units_count ? 0 : -1;
+}
+
+static int output(const char *path, const char *want, size_t n) {
+    unsigned char *have = 0;
+    int64_t len = 0;
+    int rc = sy_read_file(path, &have, &len, 2 << 20);
+    int equal = !rc && len == (int64_t)n && !memcmp(have, want, n);
+    free(have);
+    if (equal || (write_mode && !sy_write_atomic(path, want, (long)n, 0644))) return 0;
+    fprintf(stderr, "SPAN_MANIFESTS DRIFT path=%s\n", path);
+    return 1;
+}
+
+static int manifest(int t, int part, np_buf *inputs) {
+    char path[128], id[64], want[1600], row[480];
+    const char *suffix = ids[t], *target = targets[t];
+    if (cx_fmt(id, sizeof id, "span-compile-%s-%d", suffix, part) ||
+        cx_fmt(path, sizeof path, "tests/manifests/%s.tsv", id) ||
+        cx_fmt(want, sizeof want,
+            "batch\t%s\tIMPLEMENTED\tinterfaces\ttools/check-span-compile.cx\tSOURCE\tlnx/x86_64\t85\tspan-plan-%s:path\ttools/check-span-compile.cx\t{root};{candidate};{out};%s;%d;{span-plan-%s}\tinterfaces.%s\trc0:CHECK_SPAN_COMPILE\tproduct\tcommit\n"
+            "coverage\tinterfaces.%s\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tCompile independently from the prepared routed closure, %s shard %d\ttools/check-span-compile.cx + build/chain-facts.tsv + tools/cxlib/chainfacts.cx + tests/span-shards.tsv\n"
+            "packages\tbatch\t%s\tall\t-\t-\t-\t-\t-\t-\n",
+            id, suffix, target, part, suffix, id, id, target, part, id) ||
+        cx_fmt(row, sizeof row, "id\t%s\texec/,src/,cx/,ext/,include/,seed/,weights/,cxroot.tsv,build/chain-facts.tsv,tools/cxlib/chainfacts.cx,tests/span-unit-times.tsv,tests/span-shards.tsv\t候选按目标闭包编译第 %d 片。\n", id, part)) return -1;
+    np_puts(inputs, row);
+    return output(path, want, strlen(want));
+}
+
+static int layout(int t, np_buf *ranges, np_buf *inputs) {
+    if (closure[t] != units_count || !defaults[t]) return -1;
+    int part = 0, start = 0, failed = 0;
+    while (start < units_count) {
+        if (part == MAX_UNITS) return -1;
+        int stop = start, ms = 0;
+        do {
+            int next = weight[t * MAX_UNITS + stop];
+            if (!next || (!t && next < defaults[t])) next = defaults[t];
+            if (!next) return -1;
+            if (ms + next > SHARD_MS) break;
+            ms += next;
+            stop++;
+        } while (stop < units_count);
+        char row[160];
+        if (stop <= start || cx_fmt(row, sizeof row, "%s\t%d\t%d\t%d\t%d\n", targets[t], part, start, stop, ms)) return -1;
+        np_puts(ranges, row);
+        failed += manifest(t, part, inputs) != 0;
+        part++;
+        start = stop;
+    }
+    total_parts += part;
+    for (int i = part; i < MAX_UNITS; i++) {
+        char extra[128];
+        if (cx_fmt(extra, sizeof extra, "tests/manifests/span-compile-%s-%d.tsv", ids[t], i) || sy_exists(extra) != 0) {
+            fprintf(stderr, "SPAN_MANIFESTS unexpected part target=%s part=%d\n", targets[t], i);
+            failed++;
+        }
+    }
+    printf("SPAN_LAYOUT\ttarget=%s\tparts=%d\tunits=%d\n", targets[t], part, units_count);
+    return failed;
+}
+
+/* Preserve the other owners' declarations byte for byte. */
+static int product_inputs(const char *path, np_buf *rows) {
+    unsigned char *bytes = 0;
+    int64_t len = 0;
+    if (sy_read_file(path, &bytes, &len, 2 << 20)) return 1;
+    np_buf want = {0};
+    const char *prefix = "id\tspan-compile-";
+    size_t pn = strlen(prefix);
+    int inserted = 0;
+    for (char *p = (char *)bytes, *end = p + len; p < end;) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t n = nl ? (size_t)(nl + 1 - p) : (size_t)(end - p);
+        if (n >= pn && !memcmp(p, prefix, pn)) {
+            if (!inserted) np_put(&want, rows->p, rows->n);
+            inserted = 1;
+        } else np_put(&want, p, n);
+        p += n;
+    }
+    if (!inserted) np_put(&want, rows->p, rows->n);
+    int rc = output(path, want.p, want.n);
+    free(want.p);
+    free(bytes);
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2 || (!tx_eqz(argv[1], "--write") && !tx_eqz(argv[1], "--check"))) {
+        fprintf(stderr, "usage: span-manifests --write|--check\n");
+        return 2;
+    }
+    unsigned char *data = 0;
+    int64_t len = 0;
+    if (sy_read_file("tests/span-unit-times.tsv", &data, &len, 1 << 20) || load_weights((char *)data, len)) {
+        fprintf(stderr, "SPAN_MANIFESTS REFUSE invalid unit weights\n");
+        free(data);
+        return 2;
+    }
+    free(data);
+    write_mode = tx_eqz(argv[1], "--write");
+    np_buf ranges = {0}, inputs = {0};
+    np_puts(&ranges, "# target\tpart\tfirst\tstop_exclusive\tbudget_ms\n");
+    int failed = 0;
+    for (int t = 0; t < TARGETS; t++) {
+        int rc = layout(t, &ranges, &inputs);
+        if (rc < 0) { fprintf(stderr, "SPAN_MANIFESTS REFUSE incomplete census target=%s\n", targets[t]); failed++; }
+        else failed += rc;
+    }
+    failed += output("tests/span-shards.tsv", ranges.p, ranges.n);
+    failed += product_inputs("tests/batch-product-inputs.tsv", &inputs);
+    free(ranges.p);
+    free(inputs.p);
+    printf("SPAN_MANIFESTS\ttargets=%d\tmanifests=%d\tfailed=%d\n", TARGETS, total_parts, failed);
+    return failed != 0;
+}

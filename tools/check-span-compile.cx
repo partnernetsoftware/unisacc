@@ -1,5 +1,6 @@
 /* Candidate object preflight for the same root closure used by whole-front.
- * ROOT APE NEW_OUT TARGET PART(0..3). Each part compiles disjoint whole units.
+ * --prepare ROOT APE NEW_OUT TARGET writes an input, not a verdict.
+ * ROOT APE NEW_OUT TARGET PART PLAN_DIR checks one disjoint shard.
  */
 #pragma unisa use cxlib.chainfacts
 #pragma unisa use cxlib.netpack
@@ -7,12 +8,16 @@
 #pragma unisa use sys.posix
 #pragma unisa use sys.time
 #pragma unisa use text.text
+#pragma cx use sys.sha
+#pragma cx use mem.bytes
 
 #define SPAN_MAX 128
-#define SPAN_PARTS 4
+#define PLAN_BYTES (512 << 10)
+#define VERIFY_SECONDS 7
+#define PREPARE_SECONDS 20
 
 static char root[4400], ape[4400], output[4400], temp_env[4450];
-static char *child_env[] = {temp_env, 0};
+static char *child_env[3];
 static char roots[SPAN_MAX][4400];
 static char *units[SPAN_MAX];
 
@@ -21,23 +26,32 @@ static int refuse(const char *why) {
     return 2;
 }
 
-static int plan(const char *target, np_result *r) {
+static int produce_plan(const char *target, np_result *r) {
+    long started = sy_now_ms();
     char *args[SPAN_MAX + 7] = {"sh", ape, "-b", (char *)target, "-cx-plan"};
     int nr = cf_root_count();
     if (nr <= 0 || nr > SPAN_MAX) return -1;
     for (int i = 0; i < nr; i++) {
-        if (cx_fmt(roots[i], sizeof roots[i], "%s/%s", root, cf_root_source(i))) return -1;
+        if (cx_fmt(roots[i], sizeof roots[i], "%s/%s", root, cf_root_source_for(i, target))) return -1;
         args[5 + i] = roots[i];
     }
     char why[256] = {0};
-    if (np_run(args, root, child_env, 7, r, why, sizeof why) || r->rc || r->residue || !r->outn) {
+    int transport = np_run(args, root, child_env, PREPARE_SECONDS, r, why, sizeof why);
+    printf("SPAN_PLAN_TIME\ttarget=%s\tms=%ld\tbound_s=%d\trc=%d\ttransport=%d\n",
+           target, sy_now_ms() - started, PREPARE_SECONDS, r->rc, transport);
+    if (transport || r->rc || r->residue || !r->outn || r->outn >= PLAN_BYTES - 256) {
         if (*why) fprintf(stderr, "%s\n", why);
         if (r->errn) fwrite(r->err, 1, r->errn, stderr);
         return -1;
     }
-    int n = 0;
-    char *end = r->out + r->outn;
-    for (char *row = r->out; row < end;) {
+    return 0;
+}
+
+static int parse_plan(char *body, size_t len) {
+    if (!len || memchr(body, 0, len)) return -1;
+    int n = 0, nr = cf_root_count();
+    char *end = body + len;
+    for (char *row = body; row < end;) {
         char *line = memchr(row, '\n', (size_t)(end - row));
         if (!line || n == SPAN_MAX) return -1;
         *line = 0;
@@ -57,19 +71,203 @@ static int plan(const char *target, np_result *r) {
     return n >= nr ? n : -1;
 }
 
+static int expected_units(const char *target) {
+    char file[4400], key[100];
+    unsigned char *data = 0;
+    int64_t len = 0;
+    if (cx_fmt(file, sizeof file, "%s/tests/span-unit-times.tsv", root) ||
+        cx_fmt(key, sizeof key, "%s\t@closure-units\t", target) ||
+        sy_read_file(file, &data, &len, 1 << 20)) return -1;
+    int count = -1;
+    size_t prefix = strlen(key);
+    for (char *row = (char *)data, *end = row + len; row < end;) {
+        char *nl = memchr(row, '\n', (size_t)(end - row));
+        if (!nl) { count = -1; break; }
+        if ((size_t)(nl - row) > prefix && !memcmp(row, key, prefix)) {
+            char *stop;
+            long n = strtol(row + prefix, &stop, 10);
+            if (count >= 0 || stop != nl || n < 1 || n > SPAN_MAX) { count = -1; break; }
+            count = (int)n;
+        }
+        row = nl + 1;
+    }
+    free(data);
+    return count;
+}
+
+static int file_sha(const char *path, char sha[65]) {
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    if (sy_read_file(path, &bytes, &n, 64 << 20)) return -1;
+    int rc = sy_sha256_hex(bytes, (long)n, sha);
+    free(bytes);
+    return rc;
+}
+
+static int compare_paths(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Cover discovery inputs, not just already discovered units.  Resolve pinned
+ * package symlinks, and bind the physical root because the plan is absolute. */
+static int identity(char tree[65], char compiler[65]) {
+    char *find[] = {"find", "-L", "src", "cx", "ext", "include", "tools/cxlib",
+                   "cxroot.tsv", "build/chain-facts.tsv", "tests/span-unit-times.tsv",
+                   "-type", "f", "-print0", 0};
+    np_result files = {0};
+    char why[256];
+    long deadline = sy_now_ms() + VERIFY_SECONDS * 1000;
+    if (np_run(find, root, child_env, VERIFY_SECONDS, &files, why, sizeof why) ||
+        files.rc || files.residue || !files.outn || files.out[files.outn - 1]) {
+        np_free(&files);
+        return -1;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < files.outn; i++) n += files.out[i] == 0;
+    char **paths = malloc(n * sizeof *paths);
+    if (!paths) { np_free(&files); return -1; }
+    for (size_t i = 0, k = 0; i < n; i++, k += strlen(files.out + k) + 1) paths[i] = files.out + k;
+    qsort(paths, n, sizeof *paths, compare_paths);
+    np_buf wire = {0};
+    np_put(&wire, root, strlen(root) + 1);
+    int rc = file_sha(ape, compiler);
+    for (size_t i = 0; !rc && i < n; i++) {
+        char path[4400], digest[65];
+        if (sy_now_ms() >= deadline || cx_fmt(path, sizeof path, "%s/%s", root, paths[i]) ||
+            file_sha(path, digest)) { rc = -1; break; }
+        np_put(&wire, paths[i], strlen(paths[i]) + 1);
+        np_put(&wire, digest, sizeof digest);
+    }
+    if (!rc) rc = sy_sha256_hex(wire.p, (long)wire.n, tree);
+    free(wire.p);
+    free(paths);
+    np_free(&files);
+    return rc;
+}
+
+static int header(char out[256], const char *target, const char *body, size_t len,
+                  const char *tree, const char *compiler, int units_count) {
+    char digest[65];
+    return sy_sha256_hex(body, (long)len, digest) ||
+           cx_fmt(out, 256, "SPAN_PLAN2\t%s\t%s\t%s\tunits=%d\t%s\n",
+                  tree, compiler, target, units_count, digest);
+}
+
+static int prepare(const char *target, const char *publish) {
+    char tree[65], compiler[65];
+    int expected = expected_units(target);
+    if (expected < 0) return refuse("missing independent closure count");
+    if (identity(tree, compiler)) return refuse("plan source identity unavailable");
+    np_result r = {0};
+    if (produce_plan(target, &r)) { np_free(&r); return refuse("candidate plan producer"); }
+    char *probe = malloc(r.outn);
+    if (!probe) { np_free(&r); return refuse("plan allocation"); }
+    if (mm_copy(probe, (long)r.outn, r.out, (long)r.outn)) {
+        free(probe);
+        np_free(&r);
+        return refuse("plan validation copy");
+    }
+    int n = parse_plan(probe, r.outn);
+    free(probe);
+    if (n != expected) { np_free(&r); return refuse("candidate closure count mismatch"); }
+    char after[65], again[65], file[4400], head[256];
+    if (identity(after, again) || !tx_eqz(tree, after) || !tx_eqz(compiler, again) ||
+        header(head, target, r.out, r.outn, tree, compiler, expected) ||
+        cx_fmt(file, sizeof file, "%s/plan.tsv", output)) {
+        np_free(&r);
+        return refuse("plan source identity changed");
+    }
+    np_buf wire = {0};
+    np_puts(&wire, head);
+    np_put(&wire, r.out, r.outn);
+    int rc = sy_write_atomic(file, wire.p, (long)wire.n, 0600);
+    free(wire.p);
+    np_free(&r);
+    if (rc || sy_remove_all(temp_env + 7)) return refuse("plan publish");
+    if (publish && (sy_rename(output, publish) || cx_fmt(file, sizeof file, "%s/plan.tsv", publish)))
+        return refuse("plan cache publish");
+    printf("SPAN_PLAN\tPREPARED\ttarget=%s\troots=%d\tunits=%d\ttree=%s\tape=%s\tpath=%s\n",
+           target, cf_root_count(), n, tree, compiler, file);
+    return 0;
+}
+
+static unsigned char *read_plan(const char *dir, const char *target, char **body, size_t *len) {
+    unsigned char *bytes = 0;
+    char file[4400], want[256], tree[65], compiler[65];
+    int64_t n = 0;
+    int expected = expected_units(target);
+    if (expected < 0 || dir[0] != '/' || cx_fmt(file, sizeof file, "%s/plan.tsv", dir) ||
+        sy_read_file(file, &bytes, &n, PLAN_BYTES)) return 0;
+    char *end = memchr(bytes, '\n', (size_t)n);
+    if (end) {
+        *body = end + 1;
+        *len = (size_t)((char *)bytes + n - *body);
+        int rows = 0;
+        for (size_t i = 0; i < *len; i++) rows += (*body)[i] == '\n';
+        if (rows == expected && !identity(tree, compiler) &&
+            !header(want, target, *body, *len, tree, compiler, expected) &&
+            strlen(want) == (size_t)(*body - (char *)bytes) && !memcmp(bytes, want, strlen(want)))
+            return bytes;
+    }
+    free(bytes);
+    return 0;
+}
+
+/* Layout is generated from measured inputs. Verify contiguous ranges for the
+ * selected target before any compile, including the last planned unit. */
+static int shard(const char *target, int part, int n, int *first, int *last) {
+    char file[4400];
+    unsigned char *data = 0;
+    int64_t len = 0;
+    if (cx_fmt(file, sizeof file, "%s/tests/span-shards.tsv", root) ||
+        sy_read_file(file, &data, &len, 1 << 20)) return -1;
+    int next = 0, index = 0, found = 0, valid = 1;
+    size_t tn = strlen(target);
+    for (char *row = (char *)data, *end = row + len; row < end;) {
+        char *nl = memchr(row, '\n', (size_t)(end - row));
+        if (!nl) { valid = 0; break; }
+        if ((size_t)(nl - row) > tn && row[tn] == '\t' && !memcmp(row, target, tn)) {
+            long fields[4];
+            char *val = row + tn + 1;
+            for (int k = 0; k < 4; k++) {
+                char *stop;
+                fields[k] = strtol(val, &stop, 10);
+                if (stop == val || stop > nl || *stop != (k == 3 ? '\n' : '\t')) { valid = 0; break; }
+                val = stop + 1;
+            }
+            if (!valid || fields[0] != index || fields[1] != next ||
+                fields[2] <= next || fields[2] > n || fields[3] < 1 || fields[3] > 30000) {
+                valid = 0;
+                break;
+            }
+            if (index == part) { *first = next; *last = (int)fields[2]; found = 1; }
+            index++;
+            next = (int)fields[2];
+        }
+        row = nl + 1;
+    }
+    free(data);
+    return valid && found && next == n ? 0 : -1;
+}
+
 static int compile_unit(char *target, char *unit, long deadline) {
     char object[4400], why[256] = {0};
     np_result r = {0};
     sy_stat_t st;
     long left = (deadline - sy_now_ms()) / 1000;
-    if (left < 1 || cx_fmt(object, sizeof object, "%s/unit.o", output)) return 0;
+    long began = sy_now_ms();
+    if (left < 1) {
+        printf("SPAN_UNIT\tFAIL\t%s\t%s\treason=shard-deadline-not-run\n", target, unit + strlen(root) + 1);
+        return 0;
+    }
+    if (cx_fmt(object, sizeof object, "%s/unit.o", output)) return 0;
     char *args[] = {"sh", ape, "-b", target, "-c", "-funit", "-DRT_UNIT", unit, "-o", object, 0};
     int transport = np_run(args, root, child_env, left < 15 ? (int)left : 15, &r, why, sizeof why);
     int made = !sy_lstat(object, &st);
     int ok = !transport && !r.rc && !r.residue && (!r.err || !strstr(r.err, "error:")) &&
         made && st.kind == 'f' && st.size > 0;
-    printf("SPAN_UNIT\t%s\t%s\t%s\trc=%d\ttransport=%d\n", ok ? "PASS" : "FAIL", target,
-           unit + strlen(root) + 1, r.rc, transport);
+    printf("SPAN_UNIT\t%s\t%s\t%s\trc=%d\ttransport=%d\tms=%ld\n", ok ? "PASS" : "FAIL", target,
+           unit + strlen(root) + 1, r.rc, transport, sy_now_ms() - began);
     if (!ok && *why) fprintf(stderr, "%s\n", why);
     if (!ok && r.errn) fwrite(r.err, 1, r.errn, stderr);
     if (made && sy_unlink(object)) ok = 0;
@@ -77,30 +275,82 @@ static int compile_unit(char *target, char *unit, long deadline) {
     return ok;
 }
 
+static int fingerprint(const char *source, const char *product) {
+    char tree[65], compiler[65];
+    child_env[0] = 0;
+    if (!realpath(source, root) || !realpath(product, ape) || identity(tree, compiler))
+        return refuse("plan source identity unavailable");
+    printf("%s\n", tree);
+    return 0;
+}
+
+static int new_output(const char *path) {
+    if (cx_fmt(output, sizeof output, "%s", path) || sy_mkdir(output, 0700))
+        return refuse("new output required");
+    if (cx_fmt(temp_env, sizeof temp_env, "TMPDIR=%s/tmp", output) || sy_mkdir(temp_env + 7, 0700)) {
+        sy_rmdir(output);
+        return refuse("private temp");
+    }
+    child_env[0] = temp_env;
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && tx_eqz(argv[1], "--fingerprint")) return fingerprint(argv[2], argv[3]);
     const char *targets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
-    if (argc != 6 || !realpath(argv[1], root) || !realpath(argv[2], ape) || argv[3][0] != '/' ||
-        strlen(argv[5]) != 1 || argv[5][0] < '0' || argv[5][0] >= '0' + SPAN_PARTS)
-        return refuse("usage ROOT APE NEW_OUT TARGET PART");
+    const char *publish = argc == 7 && tx_eqz(argv[1], "--prepare-cache") ? argv[6] : 0;
+    int preparing = publish || (argc == 6 && tx_eqz(argv[1], "--prepare"));
+    if (preparing) argv++;
+    if ((!preparing && argc != 7) || !realpath(argv[1], root) || !realpath(argv[2], ape) ||
+        argv[3][0] != '/')
+        return refuse("usage --prepare ROOT APE NEW_OUT TARGET | ROOT APE NEW_OUT TARGET PART PLAN_DIR");
     int valid = 0;
     for (int i = 0; i < 6; i++) valid |= tx_eqz(argv[4], targets[i]);
     if (!valid) return refuse("target");
-    if (cx_fmt(output, sizeof output, "%s", argv[3]) || sy_mkdir(output, 0700)) return refuse("new output required");
-    if (cx_fmt(temp_env, sizeof temp_env, "TMPDIR=%s/tmp", output) || sy_mkdir(temp_env + 7, 0700))
-        return refuse("private temp");
-    long start = sy_now_ms();
-    np_result r = {0};
-    int n = plan(argv[4], &r);
-    if (n < SPAN_PARTS) {
-        np_free(&r);
-        return refuse("invalid candidate unit plan");
+    if (publish) {
+        int exists = sy_exists(publish);
+        if (publish[0] != '/' || exists < 0) return refuse("plan cache path");
+        if (exists) {
+            char *body = 0;
+            size_t len = 0;
+            unsigned char *cached = read_plan(publish, argv[4], &body, &len);
+            if (!cached) return refuse("plan cache identity mismatch");
+            int count = parse_plan(body, len);
+            free(cached);
+            if (count < 1) return refuse("invalid cached plan");
+            printf("SPAN_PLAN\tPREPARED\ttarget=%s\tunits=%d\tcache=reused\tpath=%s/plan.tsv\n",
+                   argv[4], count, publish);
+            return 0;
+        }
     }
-    int part = argv[5][0] - '0', first = n * part / SPAN_PARTS, last = n * (part + 1) / SPAN_PARTS;
+    if (preparing) {
+        if (new_output(argv[3])) return 2;
+        int rc = prepare(argv[4], publish);
+        if (rc) sy_remove_all(output);
+        return rc;
+    }
+    long start = sy_now_ms();
+    char *body = 0;
+    size_t len = 0;
+    unsigned char *wire = read_plan(argv[6], argv[4], &body, &len);
+    if (!wire) return refuse("prepared plan identity mismatch or unavailable");
+    int n = parse_plan(body, len);
+    if (n < 1) { free(wire); return refuse("invalid candidate unit plan"); }
+    char *end;
+    long part = strtol(argv[5], &end, 10);
+    int first, last;
+    if (end == argv[5] || *end || part < 0 || part >= SPAN_MAX ||
+        shard(argv[4], (int)part, n, &first, &last)) {
+        free(wire);
+        return refuse("invalid shard layout or part");
+    }
+    if (new_output(argv[3])) { free(wire); return 2; }
+    child_env[1] = "UNISACC_RUN_CACHE=0";
     int failed = 0;
     for (int i = first; i < last; i++) failed += !compile_unit(argv[4], units[i], start + 40000);
-    np_free(&r);
+    free(wire);
     if (sy_remove_all(temp_env + 7)) return refuse("temp cleanup");
-    printf("CHECK_SPAN_COMPILE\ttarget=%s\tpart=%d\tplan=%d\tfirst=%d\tchecked=%d\tfailed=%d\tms=%ld\n",
+    printf("CHECK_SPAN_COMPILE\ttarget=%s\tpart=%ld\tplan=%d\tfirst=%d\tchecked=%d\tfailed=%d\tms=%ld\n",
            argv[4], part, n, first, last - first, failed, sy_now_ms() - start);
     return failed != 0;
 }
