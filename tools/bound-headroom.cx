@@ -17,7 +17,9 @@
  *   (设 UNISACC_CHAIN_BOUND_LEDGER=FILE 时 entry-build 等内层 bound 调用追加;chain-run 尚未导出该变量,后续切片),
  *   每步输出 INNER_HEADROOM step bound_ms max_elapsed_ms ratio timeouts ticket verdict 与 INNER_SUMMARY,
  *   判定同上(rc 124 记 TIMEOUT,不依赖链 DONE);不带 --dir 时只报内层。畸形行退出 2。
- *   默认只报告退出 0;--strict 有任一非 OK 退出 1;参数或读表畸形 2。
+ *   非零退出耗时达到实际限时的 85% 时另报 NEAR_BOUND_FAIL;票据不豁免。
+ *   非组尝试的 rc 77 若紧邻同相位同编号的 YIELD 收据,改报 NEAR_BOUND_YIELD,只告警。
+ *   默认只报告退出 0;--strict 遇失败退出 1;参数或读表畸形退出 2。
  *
  * 旧式(兼容 2026-11-13 合同,给出位置参数 DIR 时):
  *   cx tools/bound-headroom.cx -- [--threshold 0.8] [--limits FILE] [--report] DIR...
@@ -29,6 +31,7 @@
 #pragma cx use sys.time
 #pragma cx use text.text
 #pragma cx use mem.bytes
+#pragma cx use cxlib.chaincall
 
 #define MAXP 2048
 #define MAXL 64
@@ -49,6 +52,22 @@ static int num(const char *s, long *v) {
     for (; s[i] >= '0' && s[i] <= '9'; i++) a = a * 10 + (s[i] - '0');
     if (s[i]) return 0;
     *v = a; return 1;
+}
+enum { RC_PARSED = 2, NEAR_RECORDED = 3 };
+static int parse_rc(const char *s, long *v) {
+    int negative = *s == '-';
+    if (!num(s + negative, v)) return 0;
+    if (negative) *v = -*v;
+    return RC_PARSED;
+}
+static int note_near(const char *kind, const char *name, int seconds, long bound, long elapsed_ms, long rc, int yielded) {
+    if (!rc || bound <= 0) return 0;
+    /* ceil(85% of the limit), without overflowing on a millisecond bound. */
+    if (seconds ? elapsed_ms / 850 < bound :
+        elapsed_ms < bound - (bound / 100) * 15 - (bound % 100) * 15 / 100) return 0;
+    sy_printf("NEAR_BOUND_%s\tkind=%s\tname=%s\tbound_%s=%ld\telapsed_ms=%ld\trc=%ld\n",
+              yielded ? "YIELD" : "FAIL", kind, name, seconds ? "s" : "ms", bound, elapsed_ms, rc);
+    return NEAR_RECORDED;
 }
 static int thr_parse(const char *s, long *pm) {
     long w = 0, f = 0; int i = 0, d = 0;
@@ -116,7 +135,19 @@ static void scan(const char *dir) {
     }
 }
 /* ---- 新式 ---- */
-static int scan_chain(const char *dir) {
+/* Only a plain call turns a validated CANDIDATE_YIELD into rc 77. A group can return raw 77. */
+static int verified_yield(const char *next, const char *end, const char *phase, const char *attempt) {
+    if (ccp_group_target(phase) || end - next < 6 || !pre(next, "YIELD\t")) return 0;
+    const char *p = next + 6;
+    while (p < end && *p >= '0' && *p <= '9') p++;
+    if (p == next + 6 || p == end || *p != '\t') return 0;
+    char key[160];
+    if (cx_fmt(key, sizeof key, "\tphase=%s\tattempt=%s", phase, attempt)) return 0;
+    size_t n = strlen(key);
+    return (size_t)(end - p) >= n && !memcmp(p, key, n) &&
+           (p + n == end || p[n] == '\n');
+}
+static int scan_chain(const char *dir, int *near, int *yields) {
     char path[512]; size_t sz;
     cx_fmt(path, sizeof path, "%s/chain-run.tsv", dir);
     char *b = cx_read(path, &sz);
@@ -130,16 +161,25 @@ static int scan_chain(const char *dir) {
         if (n >= 3 && tx_eqz(f[0], "ATTEMPT_TIME") && pre(f[1], "phase=") && pre(f[2], "wall_ms=") && num(f[2] + 8, &v)) {
             cx_fmt(pend, sizeof pend, "%s", f[1] + 6); pwall = v;
         } else if (n >= 4 && tx_eqz(f[0], "ATTEMPT") && pre(f[2], "phase=")) {
-            const char *ph = f[2] + 6; long rc = -1, bd = -1;
+            const char *ph = f[2] + 6; long rc = 0, bd = -1; int have_rc = 0, clean = 0;
             for (int k = 3; k < n; k++) {
-                if (pre(f[k], "rc=")) { if (!num(f[k] + 3, &rc)) rc = -1; }
+                if (pre(f[k], "rc=")) have_rc = parse_rc(f[k] + 3, &rc) == RC_PARSED;
                 else if (pre(f[k], "bound=")) { if (!num(f[k] + 6, &bd)) bd = -1; }
+                else if (pre(f[k], "residue=")) clean = tx_eqz(f[k] + 8, "0");
+            }
+            int paired = pwall >= 0 && tx_eqz(pend, ph);
+            if (have_rc && paired) {
+                int yielded = rc == 77 && clean && e < end && verified_yield(e + 1, end, ph, f[1]);
+                if (note_near("outer", ph, 1, bd, pwall, rc, yielded) == NEAR_RECORDED) {
+                    if (yielded) (*yields)++;
+                    else (*near)++;
+                }
             }
             int i = slot(ph);
             if (i >= 0) {
                 if (bd > 0) pbound[i] = bd;
-                if (rc == 124) pto[i]++;
-                if (rc == 0 && pwall >= 0 && tx_eqz(pend, ph) && pwall > pok[i]) pok[i] = pwall;
+                if (have_rc && rc == 124) pto[i]++;
+                if (have_rc && rc == 0 && paired && pwall > pok[i]) pok[i] = pwall;
             }
             pend[0] = 0; pwall = -1;
         }
@@ -221,7 +261,7 @@ static void today_ymd(char *out, size_t cap) {
 /* ---- 内层限时用量(--bound-use,tools/cxlib/bounduse.cx 写的 BOUND_USE 行) ---- */
 #define MAXI 512
 static char iname[MAXI][96]; static long ibound[MAXI], imax[MAXI]; static int ito[MAXI], ni;
-static int load_bound_use(const char *path) {
+static int load_bound_use(const char *path, int *near) {
     size_t sz; char *b = cx_read(path, &sz);
     if (!b) { sy_eprintf("bound-headroom: cannot read %s\n", path); return 0; }
     char *p = b, *end = b + sz;
@@ -230,9 +270,10 @@ static int load_bound_use(const char *path) {
         *e = 0;
         if (*p && *p != '#') {
             char *f[8]; int n = split(p, f, 8); long bd, el, rc;
-            if (n != 5 || !tx_eqz(f[0], "BOUND_USE") || !num(f[2], &bd) || bd <= 0 || !num(f[3], &el) || !num(f[4], &rc)) {
+            if (n != 5 || !tx_eqz(f[0], "BOUND_USE") || !num(f[2], &bd) || bd <= 0 || !num(f[3], &el) || parse_rc(f[4], &rc) != RC_PARSED) {
                 sy_eprintf("bound-headroom: bad bound-use row in %s\n", path); return 0;
             }
+            if (note_near("inner", f[1], 0, bd, el, rc, 0) == NEAR_RECORDED) (*near)++;
             int i;
             for (i = 0; i < ni; i++) if (tx_eqz(iname[i], f[1])) break;
             if (i == ni) {
@@ -268,12 +309,13 @@ static int report_inner(const char *td) {
     return c_nt + c_to + c_exp;
 }
 static int run_new(const char *dirarg, const char *tick, const char *today, int strict, const char *bu) {
+    int near = 0, yields = 0;
     if (bu && !dirarg) {
         char td0[16];
         if (today) cx_fmt(td0, sizeof td0, "%s", today); else today_ymd(td0, sizeof td0);
-        if (!load_tickets(tick) || !load_bound_use(bu)) return 2;
+        if (!load_tickets(tick) || !load_bound_use(bu, &near)) return 2;
         int bad = report_inner(td0);
-        return (strict && bad) ? 1 : 0;
+        return (strict && (bad || near)) ? 1 : 0;
     }
     char dir[512];
     if (dirarg) cx_fmt(dir, sizeof dir, "%s", dirarg);
@@ -281,8 +323,8 @@ static int run_new(const char *dirarg, const char *tick, const char *today, int 
     char td[16];
     if (today) cx_fmt(td, sizeof td, "%s", today); else today_ymd(td, sizeof td);
     if (!load_tickets(tick)) return 2;
-    if (!scan_chain(dir)) return 2;
-    if (bu && !load_bound_use(bu)) return 2;
+    if (!scan_chain(dir, &near, &yields)) return 2;
+    if (bu && !load_bound_use(bu, &near)) return 2;
     int done = chain_done(dir), c_ok = 0, c_nt = 0, c_tig = 0, c_exp = 0;
     sy_printf("# phase\tbound_s\tmax_ok_s\tratio\ttimeouts\tticket\tverdict\n");
     for (int i = 0; i < np; i++) {
@@ -299,10 +341,10 @@ static int run_new(const char *dirarg, const char *tick, const char *today, int 
         sy_printf("PHASE_HEADROOM\t%s\t%ld\t%ld.%ld\t%ld.%03ld\t%d\t%s\t%s\n", pname[i], B, ms / 1000, (ms % 1000) / 100,
                   r / 1000, r % 1000, pto[i], t >= 0 ? tid[t] : "-", v);
     }
-    sy_printf("HEADROOM_SUMMARY\tdir=%s\tdone=%d\tphases=%d\tok=%d\tneeds_ticket=%d\ttimeout_in_green=%d\texpired_ticket=%d\n",
-              dir, done, np, c_ok, c_nt, c_tig, c_exp);
+    sy_printf("HEADROOM_SUMMARY\tdir=%s\tdone=%d\tphases=%d\tok=%d\tneeds_ticket=%d\ttimeout_in_green=%d\texpired_ticket=%d\tnear_bound_fail=%d\tnear_bound_yield=%d\n",
+              dir, done, np, c_ok, c_nt, c_tig, c_exp, near, yields);
     int ibad = bu ? report_inner(td) : 0;
-    return (strict && (c_nt || c_tig || c_exp || ibad)) ? 1 : 0;
+    return (strict && (c_nt || c_tig || c_exp || ibad || near)) ? 1 : 0;
 }
 int main(int argc, char **argv) {
     const char *lim = "build/limits.tsv", *tick = "build/phase-split-tickets.tsv", *dirarg = 0, *today = 0, *bu = 0;
