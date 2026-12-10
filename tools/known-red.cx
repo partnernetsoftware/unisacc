@@ -14,6 +14,8 @@
 #define TABLE "build/known-red.tsv"
 #define WEEK (7 * 86400)
 #define CAP (8 * 1024 * 1024)
+#define MAX_TOTAL_ROWS 8
+#define MAX_OWNER_ROWS 2
 #define START(s, lit) tx_prefixz((s), (lit), sizeof(lit) - 1)
 
 struct row { char *f[7]; int introduced; };
@@ -406,6 +408,29 @@ static int emit(char **args, struct output *o) {
     return rc;
 }
 
+enum { CAPS_OK = 42, CAPS_ERR_TOTAL = 1, CAPS_ERR_OWNER = 2 };
+
+static int owner_eq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    for (long i = 0; ; i++) {
+        char ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+        if (!ca) return 1;
+    }
+}
+
+static int check_caps(struct row *rows, int n) {
+    if (n > MAX_TOTAL_ROWS) return CAPS_ERR_TOTAL;
+    for (int i = 0; i < n; i++) {
+        int cnt = 1;
+        for (int j = i + 1; j < n; j++) if (owner_eq(rows[j].f[4], rows[i].f[4])) cnt++;
+        if (cnt > MAX_OWNER_ROWS) return CAPS_ERR_OWNER;
+    }
+    return CAPS_OK;
+}
+
 int main(int argc, char **argv) {
     now = sy_wall_s();
     if (argc == 5 && tx_eqz(argv[1], "--fingerprint")) {
@@ -419,7 +444,16 @@ int main(int argc, char **argv) {
         return result;
     }
     int emitting = argc == 8 && tx_eqz(argv[1], "--emit");
-    if (!emitting && (argc < 3 || !tx_eqz(argv[1], "--judge"))) return refuse("usage: --judge LOG... | --emit BASE PRIVTREE CHECK OWNER EXPIRES REASON");
+    int gating = argc >= 3 && tx_eqz(argv[1], "--gate");
+    if (!emitting && !gating && (argc < 3 || !tx_eqz(argv[1], "--judge")))
+        return refuse("usage: --judge LOG... | --gate LOG... | --emit BASE PRIVTREE CHECK OWNER EXPIRES REASON");
+    if (gating) {
+        const char *sw = sy_env("UNISACC_KNOWN_RED_GATE");
+        if (sw && tx_eqz(sw, "off")) {
+            printf("KNOWN_RED_GATE\tstatus=OFF\treason=rollback-switch\tintegrator-must-record=UNISACC_KNOWN_RED_GATE=off\n");
+            return 0;
+        }
+    }
     const char *table = sy_env("UNISACC_KNOWN_RED_TABLE");
     if (table && *table) return refuse("table-override-refused");
     if (sy_env("GIT_DIR") || sy_env("GIT_WORK_TREE") || sy_env("GIT_COMMON_DIR") || sy_env("GIT_INDEX_FILE"))
@@ -429,6 +463,11 @@ int main(int argc, char **argv) {
     struct row rows[256] = {0};
     int n = load_rows(s, rows, 256);
     if (n < 0) { mm_free(s); return refuse("invalid-baseline"); }
+    int cap_rc = check_caps(rows, n);
+    if (cap_rc != CAPS_OK) {
+        mm_free(s);
+        return refuse(cap_rc == CAPS_ERR_TOTAL ? "cap-total-exceeded" : "cap-owner-exceeded");
+    }
     pr_result history = {0};
     if ((n || emitting) && !read_history(head, &history)) {
         pr_free(&history); mm_free(s); return refuse("history-unavailable");
@@ -437,7 +476,7 @@ int main(int argc, char **argv) {
         pr_free(&history); mm_free(s); return refuse("baseline-history-mismatch");
     }
     struct output o = {0}; o.rows = rows; o.n = n; o.history = history.out ? history.out : "";
-    int rc = 0;
+    int rc = 0, checked = 0, blocked = 0;
     if (emitting) { o.mode = 2; rc = emit(argv + 2, &o); }
     else for (int i = 2; i < argc; i++) {
         char *raw = text_file(argv[i]), id[256];
@@ -446,9 +485,12 @@ int main(int argc, char **argv) {
         int v = 1;
         if (parsed == 1) printf("UNKNOWN\t%s\treason=missing-batch-result\n", argv[i]);
         else v = parsed ? refuse("invalid-batch-log") : evaluate(&r, &o);
+        checked++;
+        if (v) blocked++;
         if (v > rc) rc = v;
         mm_free(raw);
     }
+    if (gating) printf("KNOWN_RED_GATE\tstatus=%s\tchecked=%d\tblocked=%d\n", rc ? "REFUSE" : "PASS", checked, blocked);
     pr_free(&history);
     mm_free(s);
     return rc;

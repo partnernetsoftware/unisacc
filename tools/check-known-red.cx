@@ -61,6 +61,26 @@ static int baseline(const char *sha, long expires, const char *owner) {
     char b[512];
     return cx_fmt(b, sizeof b, CHECK_ID "\talpha\t%s\t%s\t%s\t%ld\tfixture\n", base, sha, owner, expires) || save(table, b);
 }
+static int gate_exact(const char *want, int code, char **env) {
+    char *args[] = {"sh", launcher, tool, "--", "--gate", logpath, 0};
+    pr_result r;
+    int ok = !pr_run("known-red gate", args, repo, env, 8, &r) && r.rc == code && r.out && tx_eqz(r.out, want);
+    if (!ok) pr_refuse("check-known-red", "gate-exact", &r);
+    pr_free(&r);
+    return ok;
+}
+
+static int gate_for(const char *want, int code, char **env) {
+    char *args[] = {"sh", launcher, tool, "--", "--gate", logpath, 0};
+    pr_result r;
+    int ok = !pr_run("known-red gate", args, repo, env, 8, &r) && r.rc == code;
+    if (ok && code == 2) ok = !r.outn && r.err && ckk_has(r.err, 8192, want);
+    else if (ok && *want) ok = r.out && ckk_has(r.out, 8192, want);
+    if (!ok) pr_refuse("check-known-red", "gate", &r);
+    pr_free(&r);
+    return ok;
+}
+
 static int judge_for(const char *want, const char *also, int code, char **env) {
     char *args[] = {"sh", launcher, tool, "--", "--judge", logpath, 0};
     pr_result r;
@@ -161,6 +181,68 @@ static int cases(const char *raw, const char *mutation) {
     ck(fingerprint("mutation", "*", mutation, nested) &&
         tx_eqz(nested, "bcbaaa20ab6eb78675ae93c1402b8ce1e2f2ea6352acf8d51bffb6aec3827644"),
         "real-mutation-log-is-one-whole-check-failure");
+
+    /* Cap enforcement: 3 rows for same owner -> REFUSE cap-owner-exceeded; 9 rows -> REFUSE cap-total-exceeded; 8 rows (4x2) -> PASS */
+    {
+        char capbuf[4096];
+        /* Case-variant owners (OwnerA / ownera / OWNERA) count toward the same 2-per-owner cap */
+        cx_fmt(capbuf, sizeof capbuf,
+            "c1\ta\t%s\t%s\tOwnerA\t%ld\tr\n"
+            "c2\ta\t%s\t%s\townera\t%ld\tr\n"
+            "c3\ta\t%s\t%s\tOWNERA\t%ld\tr\n",
+            base, hash, now + 86400, base, hash, now + 86400, base, hash, now + 86400);
+        ck(!save(table, capbuf) && !commit_table("owner cap 3 case variants", now) &&
+            !log_for(GREEN_LOG, "PASS", 0, 0) &&
+            gate_for("REFUSE\tknown-red\tcap-owner-exceeded\n", 2, 0), "cap-owner-3-refused");
+        cx_fmt(capbuf, sizeof capbuf,
+            "c1\ta\t%s\t%s\to1\t%ld\tr\nc2\ta\t%s\t%s\to1\t%ld\tr\n"
+            "c3\ta\t%s\t%s\to2\t%ld\tr\nc4\ta\t%s\t%s\to2\t%ld\tr\n"
+            "c5\ta\t%s\t%s\to3\t%ld\tr\nc6\ta\t%s\t%s\to3\t%ld\tr\n"
+            "c7\ta\t%s\t%s\to4\t%ld\tr\nc8\ta\t%s\t%s\to4\t%ld\tr\n"
+            "c9\ta\t%s\t%s\to5\t%ld\tr\n",
+            base, hash, now + 86400, base, hash, now + 86400,
+            base, hash, now + 86400, base, hash, now + 86400,
+            base, hash, now + 86400, base, hash, now + 86400,
+            base, hash, now + 86400, base, hash, now + 86400,
+            base, hash, now + 86400);
+        ck(!save(table, capbuf) && !commit_table("total cap 9", now) &&
+            gate_for("REFUSE\tknown-red\tcap-total-exceeded\n", 2, 0), "cap-total-9-refused");
+        cx_fmt(capbuf, sizeof capbuf,
+            "k1\ta\t%s\t%s\to1\t%ld\tr\nk2\ta\t%s\t%s\to1\t%ld\tr\n"
+            "k3\ta\t%s\t%s\to2\t%ld\tr\nk4\ta\t%s\t%s\to2\t%ld\tr\n"
+            "k5\ta\t%s\t%s\to3\t%ld\tr\nk6\ta\t%s\t%s\to3\t%ld\tr\n"
+            "k7\ta\t%s\t%s\to4\t%ld\tr\nk8\ta\t%s\t%s\to4\t%ld\tr\n",
+            base, hash, now + 86400, base, hash, now + 86400,
+            base, hash, now + 86400, base, hash, now + 86400,
+            base, hash, now + 86400, base, hash, now + 86400,
+            base, hash, now + 86400, base, hash, now + 86400);
+        ck(!save(table, capbuf) && !commit_table("cap 8 ok", now) &&
+            !log_for(GREEN_LOG, "PASS", 0, 0) &&
+            gate_for("KNOWN_RED_GATE\tstatus=PASS\tchecked=1\tblocked=0\n", 0, 0), "cap-8-total-2-per-owner-allowed");
+    }
+    /* --gate red-first: unlisted red batch is refused; rollback switch UNISACC_KNOWN_RED_GATE=off turns gate off */
+    ck(!save(table, "# empty\n") && !commit_table("empty for gate", now) &&
+        !log_for(original, "FAIL", 1, 0) &&
+        gate_for("KNOWN_RED_GATE\tstatus=REFUSE\tchecked=1\tblocked=1\n", 1, 0), "gate-new-red-refused");
+    {
+        char *off_env[] = {"UNISACC_KNOWN_RED_GATE=off", 0};
+        char *e1[] = {"UNISACC_KNOWN_RED_GATE=1", 0};
+        char *eon[] = {"UNISACC_KNOWN_RED_GATE=on", 0};
+        char *eemp[] = {"UNISACC_KNOWN_RED_GATE=", 0};
+        char *eOFF[] = {"UNISACC_KNOWN_RED_GATE=OFF", 0};
+        /* (2) non-'off' values (1, on, empty, OFF) must still refuse an unregistered red */
+        ck(!log_for(original, "FAIL", 1, 0) &&
+            gate_for("KNOWN_RED_GATE\tstatus=REFUSE\tchecked=1\tblocked=1\n", 1, e1) &&
+            gate_for("KNOWN_RED_GATE\tstatus=REFUSE\tchecked=1\tblocked=1\n", 1, eon) &&
+            gate_for("KNOWN_RED_GATE\tstatus=REFUSE\tchecked=1\tblocked=1\n", 1, eemp) &&
+            gate_for("KNOWN_RED_GATE\tstatus=REFUSE\tchecked=1\tblocked=1\n", 1, eOFF),
+            "gate-non-off-env-still-refuses");
+        /* (3) with UNISACC_KNOWN_RED_GATE=off, --judge still reports REGRESSION_NEW rc 1 */
+        ck(judge_for("REGRESSION_NEW\t", 0, 1, off_env), "judge-ignores-gate-off-switch");
+        /* Exact stdout match on a failing log: kills fall-through mutant and proves rollback auditability */
+        ck(gate_exact("KNOWN_RED_GATE\tstatus=OFF\treason=rollback-switch\tintegrator-must-record=UNISACC_KNOWN_RED_GATE=off\n", 0, off_env),
+            "gate-rollback-switch-off");
+    }
     return 0;
 }
 int main(void) {
