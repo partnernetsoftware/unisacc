@@ -1,5 +1,7 @@
 English | [Chinese](README_zh.md)
 
+> **DEPRECATED (2026-12-10).** unisacc is no longer developed. Its compiler and its neural-network (nn) arm are being merged into the **cx** repository: https://github.com/partnernetsoftware/cx . Use cx for new work. The last public unisacc release is v0.2.16; it stays available on the releases page but receives no further fixes. Unfinished branches (v0.2.18 to v0.2.21) were merged into main for history only and are not qualified.
+
 <!--
 maintenance: keep README.md and README_zh.md in lockstep: same section ids in the same order, same link targets, same table rows; edit both in the same commit.
 section correspondence (id -> English heading -> Chinese heading):

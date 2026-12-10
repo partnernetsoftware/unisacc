@@ -1,5 +1,7 @@
 [English](README.md) | 中文
 
+> **已停止维护(2026-12-10)。** unisacc 不再开发。其编译器与神经网络(nn)臂正在并入 **cx** 仓库:https://github.com/partnernetsoftware/cx 。新工作请使用 cx。unisacc 最后一个公开版本是 v0.2.16,仍可在发布页获取,但不再提供任何修复。未完成的分支(v0.2.18 到 v0.2.21)仅为保留历史而合入 main,未经资格验证。
+
 <!--
 maintenance: keep README.md and README_zh.md in lockstep: same section ids in the same order, same link targets, same table rows; edit both in the same commit.
 section correspondence (id -> English heading -> Chinese heading):
