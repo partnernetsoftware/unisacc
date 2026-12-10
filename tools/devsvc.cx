@@ -898,6 +898,87 @@ static int push_launch_failure(const char *root, const char *prod, const char *s
 
 /* Explicit private preview uses the caller's Git context and the selected
    archive paths, never the daemon or a new .git in the archive. */
+static int env_private(int argc, char **argv) {
+    const char *base = "/tmp";
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--dir") && i + 1 < argc) base = argv[++i];
+        else { fprintf(stderr, "devsvc: REFUSE unknown-arg %s\n", argv[i]); return 2; }
+    }
+    char root[256], hdir[320], tdir[320], dvh[320];
+    if (sy_mkdtemp(base, "dv-", root, sizeof root) != 0) {
+        fprintf(stderr, "devsvc: REFUSE env-private-mkdtemp-failed base=%s\n", base);
+        return 2;
+    }
+    if ((int)strlen(root) + 27 >= 100) {
+        (void)sy_remove_all(root);
+        fprintf(stderr, "devsvc: REFUSE sock-path-too-long len=%d max=99 dir=%s/dvh\n", (int)strlen(root) + 27, root);
+        return 2;
+    }
+    if (cx_fmt(hdir, sizeof hdir, "%s/home", root) ||
+        cx_fmt(tdir, sizeof tdir, "%s/tmp", root) ||
+        cx_fmt(dvh, sizeof dvh, "%s/dvh", root) ||
+        sy_mkdir_all(hdir, 0700) || sy_mkdir_all(tdir, 0700) || sy_mkdir_all(dvh, 0700)) {
+        (void)sy_remove_all(root);
+        fprintf(stderr, "devsvc: REFUSE env-private-mkdir-failed\n");
+        return 2;
+    }
+    {
+        char mk[320];
+        if (cx_fmt(mk, sizeof mk, "%s/.devsvc-env-marker", root) ||
+            sy_write_atomic(mk, "devsvc-env-private\n", 19, 0600) != 0) {
+            (void)sy_remove_all(root);
+            fprintf(stderr, "devsvc: REFUSE env-private-marker-failed\n");
+            return 2;
+        }
+    }
+    const char *orig_home = getenv("HOME");
+    if (orig_home && orig_home[0]) {
+        char src_gc[512], dst_gc[512];
+        if (!cx_fmt(src_gc, sizeof src_gc, "%s/.gitconfig", orig_home) &&
+            !cx_fmt(dst_gc, sizeof dst_gc, "%s/.gitconfig", hdir)) {
+            size_t gn = 0;
+            char *gb = cx_read(src_gc, &gn);
+            if (gb) {
+                (void)sy_write_atomic(dst_gc, gb, gn, 0600);
+                mm_free(gb);
+            }
+        }
+    }
+    const char *cxpkgs = getenv("UNISACC_CXPKGS");
+    char cxpkgs_buf[512];
+    if (!cxpkgs || !cxpkgs[0]) {
+        cxpkgs = "";
+        if (orig_home && orig_home[0] && !cx_fmt(cxpkgs_buf, sizeof cxpkgs_buf, "%s/repos/cx-pkgs", orig_home)) {
+            sy_stat_t st;
+            if (sy_lstat(cxpkgs_buf, &st) == 0 && st.kind == 'd') cxpkgs = cxpkgs_buf;
+        }
+    }
+    printf("export DEVSVC_ENV_ROOT='%s'\n", root);
+    printf("export HOME='%s'\n", hdir);
+    printf("export TMPDIR='%s'\n", tdir);
+    printf("export DEVSVC_HOME='%s'\n", dvh);
+    printf("unset GIT_ASKPASS\n");
+    if (cxpkgs[0]) printf("export UNISACC_CXPKGS='%s'\n", cxpkgs);
+    printf("# cleanup: sh ./unisacc.com tools/devsvc.cx -- env --clean '%s'\n", root);
+    return 0;
+}
+
+static int env_clean(const char *root) {
+    if (!root || root[0] != '/') { fprintf(stderr, "devsvc: REFUSE unsafe-env-clean reason=not-abs\n"); return 2; }
+    const char *bn = strrchr(root, '/');
+    if (!bn || strncmp(bn + 1, "dv-", 3) != 0) { fprintf(stderr, "devsvc: REFUSE unsafe-env-clean reason=bad-prefix\n"); return 2; }
+    sy_stat_t st;
+    if (sy_lstat(root, &st) != 0 || st.kind != 'd') { fprintf(stderr, "devsvc: REFUSE unsafe-env-clean reason=not-dir\n"); return 2; }
+    if ((long)st.uid != (long)sy_uid()) { fprintf(stderr, "devsvc: REFUSE unsafe-env-clean reason=uid-mismatch\n"); return 2; }
+    char mk[360];
+    if (cx_fmt(mk, sizeof mk, "%s/.devsvc-env-marker", root) || sy_lstat(mk, &st) != 0 || st.kind != 'f') {
+        fprintf(stderr, "devsvc: REFUSE unsafe-env-clean reason=missing-marker\n");
+        return 2;
+    }
+    if (sy_remove_all(root) != 0) { fprintf(stderr, "devsvc: REFUSE env-clean-failed\n"); return 2; }
+    return 0;
+}
+
 static int precheck_root(int argc, char **argv) {
     long begin = sy_now_ms();
     int first = 2;
@@ -965,6 +1046,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (argc <= a || argc - a > 250) { fprintf(stderr, "usage: devsvc [--dev] <subcommand...>   (pinned to git HEAD unless --dev; subcommands: see tools/devsvc-core.cx header)\n"); return 2; }
+    if (argc > a + 1 && !strcmp(argv[a], "env") && !strcmp(argv[a + 1], "--private"))
+        return env_private(argc - a - 1, argv + a + 1);
+    if (argc > a + 2 && !strcmp(argv[a], "env") && !strcmp(argv[a + 1], "--clean"))
+        return env_clean(argv[a + 2]);
     if (argc > a + 1 && !strcmp(argv[a], "precheck") && !strcmp(argv[a + 1], "--root"))
         return precheck_root(argc - a - 1, argv + a + 1);
     preparing = argc == a + 1 && !strcmp(argv[a], "prebuild-self");
