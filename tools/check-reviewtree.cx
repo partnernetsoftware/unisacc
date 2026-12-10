@@ -1,0 +1,246 @@
+/* tools/check-reviewtree.cx -- U1 fresh self-check (15 cases: tracked-ignored, fixed at/ct, foreign index/GIT_DIR/GIT_CEILING_DIRECTORIES, inside-repo before mkdir, relative/bad/noop/failing patch). */
+#pragma cx use cxlib.reviewtree
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+static int run_sh(const char *cmd, char *out, long cap) {
+    char *av[] = {(char *)"/bin/sh", (char *)"-c", (char *)cmd, 0};
+    char *b = 0; size_t bn = 0;
+    int rc = cx_runv_timeout(av, 30, &b, &bn);
+    if (out && cap > 0) {
+        if (b && bn > 0) tx_copy(out, cap, b, (long)bn < cap - 1 ? (long)bn : cap - 1);
+        else out[0] = 0;
+    }
+    if (b) free(b);
+    return rc;
+}
+
+static void trim_nl(char *s, long cap) {
+    long n = tx_len(s, cap - 1);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
+    s[n] = 0;
+}
+
+int main(void) {
+    int pass = 0, fail = 0;
+    char tmp[256], repo[320], out[1024], cmd[1024], why[128], base_tree[80];
+    if (run_sh("mktemp -d", tmp, sizeof tmp) != 0) return 2;
+    trim_nl(tmp, sizeof tmp);
+    cx_fmt(repo, sizeof repo, "%s/repo", tmp);
+    /* Fixture includes a tracked-but-ignored file x.o */
+    cx_fmt(cmd, sizeof cmd,
+           "mkdir -p '%s' && cd '%s' && git init -q && git config user.email t@t && git config user.name t && "
+           "printf '*.o\\n' > .gitignore && echo base > a.txt && echo obj > x.o && "
+           "git add .gitignore a.txt && git add -f x.o && git commit -q -m init",
+           repo, repo);
+    if (run_sh(cmd, out, sizeof out) != 0) return 2;
+
+    cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse 'HEAD^{tree}'", repo);
+    run_sh(cmd, base_tree, sizeof base_tree); trim_nl(base_tree, sizeof base_tree);
+
+    char idx_before[128], head_before[128], idx_after[128], head_after[128];
+    cx_fmt(cmd, sizeof cmd, "sha256sum '%s/.git/index'", repo); run_sh(cmd, idx_before, sizeof idx_before);
+    cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse HEAD", repo); run_sh(cmd, head_before, sizeof head_before);
+
+    char patch_path[320];
+    cx_fmt(patch_path, sizeof patch_path, "%s/p.patch", tmp);
+    const char *patch_body =
+        "diff --git a/REVIEW_TREE_MARKER.txt b/REVIEW_TREE_MARKER.txt\n"
+        "new file mode 100644\n"
+        "index 0000000..3b18e51\n"
+        "--- /dev/null\n"
+        "+++ b/REVIEW_TREE_MARKER.txt\n"
+        "@@ -0,0 +1 @@\n"
+        "+hello review tree\n";
+    sy_write_atomic(patch_path, patch_body, (size_t)tx_len(patch_body, 512), 0644);
+
+    /* c1: deterministic same tree_sha, head_sha, and fixed author+committer timestamp 1700000000 */
+    char d1[320], d2[320], d3[320], t1[64], h1[64], t2[64], h2[64];
+    cx_fmt(d1, sizeof d1, "%s/rt1", tmp); cx_fmt(d2, sizeof d2, "%s/rt2", tmp); cx_fmt(d3, sizeof d3, "%s/rt3", tmp);
+    int rc1 = rt_create(repo, "HEAD", patch_path, d1, t1, sizeof t1, h1, sizeof h1, why, sizeof why);
+    int rc2 = rt_create(repo, "HEAD", patch_path, d2, t2, sizeof t2, h2, sizeof h2, why, sizeof why);
+    cx_fmt(cmd, sizeof cmd, "git -C '%s/tree' show -s --format=%%at,%%ct HEAD", d1);
+    run_sh(cmd, out, sizeof out); trim_nl(out, sizeof out);
+    if (rc1 == 0 && rc2 == 0 && tx_eqz(t1, t2) && tx_eqz(h1, h2) && tx_eqz(out, "1700000000,1700000000")) {
+        sy_printf("PASS\tc1_deterministic_and_fixed_date\thead=%s\n", h1); pass++;
+    } else {
+        sy_printf("FAIL\tc1_deterministic_and_fixed_date\trc1=%d\trc2=%d\tdate=%s\twhy=%s\n", rc1, rc2, out, why); fail++;
+    }
+
+    /* c2: refuse existing out_dir */
+    int rcex = rt_create(repo, "HEAD", patch_path, d1, t2, sizeof t2, h2, sizeof h2, why, sizeof why);
+    if (rcex != 0 && tx_eqz(why, "out-dir-exists")) {
+        sy_printf("PASS\tc2_refuse_existing_out_dir\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc2_refuse_existing_out_dir\trc=%d\twhy=%s\n", rcex, why); fail++;
+    }
+
+    /* c3: git rev-parse HEAD and git archive HEAD work inside review-tree */
+    cx_fmt(cmd, sizeof cmd, "git -C '%s/tree' rev-parse HEAD", d1);
+    int rcrp = run_sh(cmd, out, sizeof out); trim_nl(out, sizeof out);
+    cx_fmt(cmd, sizeof cmd, "git -C '%s/tree' archive HEAD | tar -t | grep -q '^REVIEW_TREE_MARKER.txt$'", d1);
+    int rcarc = run_sh(cmd, cmd, sizeof cmd);
+    if (rcrp == 0 && tx_eqz(out, h1) && rcarc == 0) {
+        sy_printf("PASS\tc3_git_revparse_and_archive_work\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc3_git_revparse_and_archive_work\trcrp=%d\trcarc=%d\n", rcrp, rcarc); fail++;
+    }
+
+    /* c4: foreign GIT_INDEX_FILE not created and repo index/HEAD untouched */
+    char fidx[320]; cx_fmt(fidx, sizeof fidx, "%s/nonexistent-foreign-index", tmp);
+    sy_setenv("GIT_INDEX_FILE", fidx, 1);
+    char t3[64], h3[64];
+    int rc3 = rt_create(repo, "HEAD", patch_path, d3, t3, sizeof t3, h3, sizeof h3, why, sizeof why);
+    sy_unsetenv("GIT_INDEX_FILE");
+    sy_stat_t fst;
+    int fidx_missing = (sy_lstat(fidx, &fst) != 0);
+    cx_fmt(cmd, sizeof cmd, "sha256sum '%s/.git/index'", repo); run_sh(cmd, idx_after, sizeof idx_after);
+    cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse HEAD", repo); run_sh(cmd, head_after, sizeof head_after);
+    if (rc3 == 0 && fidx_missing && tx_eqz(t3, t1) && tx_eqz(h3, h1) && tx_eqz(idx_before, idx_after) && tx_eqz(head_before, head_after)) {
+        sy_printf("PASS\tc4_foreign_index_not_created_repo_untouched\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc4_foreign_index_not_created_repo_untouched\trc3=%d\tfidx_missing=%d\n", rc3, fidx_missing); fail++;
+    }
+
+    /* c5: metacharacters in out_dir cannot inject shell commands */
+    char d5[384], pwn[320], t5[64], h5[64];
+    cx_fmt(pwn, sizeof pwn, "%s/PWNED", tmp);
+    cx_fmt(d5, sizeof d5, "%s/rt-a';touch %s;echo '", tmp, pwn);
+    int rc5 = rt_create(repo, "HEAD", patch_path, d5, t5, sizeof t5, h5, sizeof h5, why, sizeof why);
+    sy_stat_t pst;
+    if (rc5 == 0 && sy_lstat(pwn, &pst) != 0) {
+        sy_printf("PASS\tc5_special_chars_no_injection\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc5_special_chars_no_injection\trc5=%d\twhy=%s\n", rc5, why); fail++;
+    }
+
+    /* c6: bad base_rev refused with bad-base-rev */
+    char d6[320], t6[64], h6[64]; cx_fmt(d6, sizeof d6, "%s/rt6", tmp);
+    int rc6 = rt_create(repo, "nonexistent-ref-999", "", d6, t6, sizeof t6, h6, sizeof h6, why, sizeof why);
+    if (rc6 == 2 && tx_eqz(why, "bad-base-rev")) {
+        sy_printf("PASS\tc6_bad_base_rev_refused\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc6_bad_base_rev_refused\trc6=%d\twhy=%s\n", rc6, why); fail++;
+    }
+
+    /* c7: no patch -> tree_sha == base^{tree} (tracked-but-ignored x.o preserved) */
+    char d7[320], t7[64], h7[64]; cx_fmt(d7, sizeof d7, "%s/rt7", tmp);
+    int rc7 = rt_create(repo, "HEAD", "", d7, t7, sizeof t7, h7, sizeof h7, why, sizeof why);
+    if (rc7 == 0 && tx_eqz(t7, base_tree)) {
+        sy_printf("PASS\tc7_no_patch_preserves_tracked_ignored_eq_base_tree\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc7_no_patch_preserves_tracked_ignored_eq_base_tree\trc7=%d\tt7=%s\tbase=%s\n", rc7, t7, base_tree); fail++;
+    }
+
+    /* c8: out_dir inside git repo refused BEFORE mkdir (leaves nothing in repo) */
+    char d8[360], t8[64], h8[64]; cx_fmt(d8, sizeof d8, "%s/inside-rt", repo);
+    int rc8 = rt_create(repo, "HEAD", "", d8, t8, sizeof t8, h8, sizeof h8, why, sizeof why);
+    sy_stat_t st8;
+    if (rc8 == 3 && tx_eqz(why, "out-dir-inside-git-repo") && sy_lstat(d8, &st8) != 0) {
+        sy_printf("PASS\tc8_inside_repo_refused_before_mkdir\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc8_inside_repo_refused_before_mkdir\trc8=%d\twhy=%s\n", rc8, why); fail++;
+    }
+
+    /* c9: valid no-op patch refused strictly with patch-produced-identical-tree and out_dir cleaned */
+    char np[320], d9[320], t9[64], h9[64];
+    cx_fmt(np, sizeof np, "%s/noop.patch", tmp); cx_fmt(d9, sizeof d9, "%s/rt9", tmp);
+    const char *noop_p = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-base\n+base\n";
+    sy_write_atomic(np, noop_p, (size_t)tx_len(noop_p, 256), 0644);
+    int rc9 = rt_create(repo, "HEAD", np, d9, t9, sizeof t9, h9, sizeof h9, why, sizeof why);
+    sy_stat_t st9;
+    if (rc9 == 4 && tx_eqz(why, "patch-produced-identical-tree") && sy_lstat(d9, &st9) != 0) {
+        sy_printf("PASS\tc9_noop_patch_refused_and_cleaned\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc9_noop_patch_refused_and_cleaned\trc9=%d\twhy=%s\n", rc9, why); fail++;
+    }
+
+    /* c10: deep missing parent inside git repo refused BEFORE mkdir */
+    char d10[384], nx[360], t10[64], h10[64];
+    cx_fmt(nx, sizeof nx, "%s/nx", repo);
+    cx_fmt(d10, sizeof d10, "%s/nx/deep/rt10", repo);
+    int rc10 = rt_create(repo, "HEAD", "", d10, t10, sizeof t10, h10, sizeof h10, why, sizeof why);
+    sy_stat_t st10;
+    if (rc10 == 3 && tx_eqz(why, "out-dir-inside-git-repo") && sy_lstat(nx, &st10) != 0) {
+        sy_printf("PASS\tc10_deep_missing_parent_inside_repo_refused\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc10_deep_missing_parent_inside_repo_refused\trc10=%d\twhy=%s\n", rc10, why); fail++;
+    }
+
+    /* c11: foreign GIT_DIR pointing at another repo is ignored */
+    char repo2[320], gdir2[360], d11[320], t11[64], h11[64];
+    cx_fmt(repo2, sizeof repo2, "%s/repo2", tmp);
+    cx_fmt(gdir2, sizeof gdir2, "%s/.git", repo2);
+    cx_fmt(d11, sizeof d11, "%s/rt11", tmp);
+    cx_fmt(cmd, sizeof cmd, "mkdir -p '%s' && cd '%s' && git init -q && git config user.email t@t && git config user.name t && echo other > other.txt && git add other.txt && git commit -q -m other", repo2, repo2);
+    run_sh(cmd, out, sizeof out);
+    sy_setenv("GIT_DIR", gdir2, 1);
+    int rc11 = rt_create(repo, "HEAD", "", d11, t11, sizeof t11, h11, sizeof h11, why, sizeof why);
+    sy_unsetenv("GIT_DIR");
+    if (rc11 == 0 && tx_eqz(t11, base_tree)) {
+        sy_printf("PASS\tc11_foreign_git_dir_ignored\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc11_foreign_git_dir_ignored\trc11=%d\tt11=%s\tbase=%s\n", rc11, t11, base_tree); fail++;
+    }
+
+    /* c12: missing patch path -> rc=4, bad-patch-path, out_dir not created */
+    char bp[320], d12[320], t12[64], h12[64];
+    cx_fmt(bp, sizeof bp, "%s/missing_dir/no.patch", tmp);
+    cx_fmt(d12, sizeof d12, "%s/rt12", tmp);
+    int rc12 = rt_create(repo, "HEAD", bp, d12, t12, sizeof t12, h12, sizeof h12, why, sizeof why);
+    sy_stat_t st12;
+    if (rc12 == 4 && tx_eqz(why, "bad-patch-path") && sy_lstat(d12, &st12) != 0) {
+        sy_printf("PASS\tc12_bad_patch_path_refused\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc12_bad_patch_path_refused\trc12=%d\twhy=%s\n", rc12, why); fail++;
+    }
+
+    /* c13: relative patch path works */
+    char orig_cwd[512], d13[320], t13[64], h13[64];
+    sy_cwd(orig_cwd, sizeof orig_cwd);
+    sy_chdir(tmp);
+    cx_fmt(d13, sizeof d13, "%s/rt13", tmp);
+    int rc13 = rt_create(repo, "HEAD", "p.patch", d13, t13, sizeof t13, h13, sizeof h13, why, sizeof why);
+    sy_chdir(orig_cwd);
+    if (rc13 == 0 && tx_eqz(t13, t1) && tx_eqz(h13, h1)) {
+        sy_printf("PASS\tc13_relative_patch_path_works\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc13_relative_patch_path_works\trc13=%d\twhy=%s\n", rc13, why); fail++;
+    }
+
+    /* c14: GIT_CEILING_DIRECTORIES set to repo root cannot bypass inside-repo refusal */
+    char d14[384], sub14[360], t14[64], h14[64];
+    cx_fmt(sub14, sizeof sub14, "%s/sub14", repo);
+    cx_fmt(d14, sizeof d14, "%s/sub14/o2", repo);
+    sy_setenv("GIT_CEILING_DIRECTORIES", repo, 1);
+    int rc14 = rt_create(repo, "HEAD", "", d14, t14, sizeof t14, h14, sizeof h14, why, sizeof why);
+    sy_unsetenv("GIT_CEILING_DIRECTORIES");
+    sy_stat_t st14;
+    if (rc14 == 3 && tx_eqz(why, "out-dir-inside-git-repo") && sy_lstat(sub14, &st14) != 0) {
+        sy_printf("PASS\tc14_git_ceiling_directories_cleared\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc14_git_ceiling_directories_cleared\trc14=%d\twhy=%s\n", rc14, why); fail++;
+    }
+
+    /* c15: bad patch failing git apply -> rc=4, patch-apply-failed, out_dir absent */
+    char badp[320], d15[320], t15[64], h15[64];
+    cx_fmt(badp, sizeof badp, "%s/bad.patch", tmp);
+    cx_fmt(d15, sizeof d15, "%s/rt15", tmp);
+    const char *bad_body = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-NONEXISTENT_LINE\n+other\n";
+    sy_write_atomic(badp, bad_body, (size_t)tx_len(bad_body, 256), 0644);
+    int rc15 = rt_create(repo, "HEAD", badp, d15, t15, sizeof t15, h15, sizeof h15, why, sizeof why);
+    sy_stat_t st15;
+    if (rc15 == 4 && tx_eqz(why, "patch-apply-failed") && sy_lstat(d15, &st15) != 0) {
+        sy_printf("PASS\tc15_patch_apply_failed_cleaned\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc15_patch_apply_failed_cleaned\trc15=%d\twhy=%s\n", rc15, why); fail++;
+    }
+
+    cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", tmp); run_sh(cmd, out, sizeof out);
+    sy_printf("CHECK_REVIEWTREE\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}

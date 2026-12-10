@@ -1,0 +1,208 @@
+/* tools/cxlib/reviewtree.cx -- deterministic, isolated review-tree builder (true argv-only, zero /bin/sh -c). */
+#pragma cx module reviewtree
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+static void rt_trim_nl(char *s, long cap) {
+    long n = tx_len(s, cap - 1);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    s[n] = 0;
+}
+
+static int rt_runv(char **av, char *out, long cap) {
+    char *b = 0; size_t bn = 0;
+    int rc = cx_runv_timeout(av, 30, &b, &bn);
+    if (out && cap > 0) {
+        if (b && bn > 0) tx_copy(out, cap, b, (long)bn < cap - 1 ? (long)bn : cap - 1);
+        else out[0] = 0;
+    }
+    if (b) free(b);
+    return rc;
+}
+
+static void rt_parent_dir(const char *path, char *out, long cap) {
+    long n = tx_len(path, cap - 1);
+    while (n > 1 && path[n - 1] == '/') n--;
+    long sl = n - 1;
+    while (sl >= 0 && path[sl] != '/') sl--;
+    if (sl < 0) tx_copy(out, cap, ".", 1);
+    else if (sl == 0) tx_copy(out, cap, "/", 1);
+    else tx_copy(out, cap, path, sl);
+}
+
+int rt_create(const char *repo_root, const char *base_rev, const char *patch_path,
+              const char *out_dir, char *tree_out, long tree_cap, char *head_out, long head_cap,
+              char *why, long why_cap) {
+    char buf[1024], base_full[80], base_tree[80], common_dir[512], obj_dir[560];
+    char parent_dir[640], tree_dir[640], home_dir[640], tmp_dir[640], git_dir[640], idx_file[640], tar_file[640];
+    char abs_patch[640];
+    why[0] = 0; tree_out[0] = 0; head_out[0] = 0; abs_patch[0] = 0;
+
+    /* 1. Refuse existing out_dir before any filesystem mutation */
+    sy_stat_t st;
+    if (sy_lstat(out_dir, &st) == 0) {
+        tx_copy(why, why_cap, "out-dir-exists", 14);
+        return 2;
+    }
+
+    /* 2. Refuse out_dir inside any git repo BEFORE mkdir (walk up to nearest existing ancestor) */
+    rt_parent_dir(out_dir, parent_dir, sizeof parent_dir);
+    for (int hop = 0; hop < 64; hop++) {
+        sy_stat_t pst;
+        if (sy_lstat(parent_dir, &pst) == 0) break;
+        if (tx_eqz(parent_dir, "/") || tx_eqz(parent_dir, ".")) break;
+        char next_p[640];
+        rt_parent_dir(parent_dir, next_p, sizeof next_p);
+        if (tx_eqz(next_p, parent_dir)) break;
+        tx_copy(parent_dir, sizeof parent_dir, next_p, tx_len(next_p, sizeof parent_dir - 1));
+    }
+    char *av_in[] = {(char *)"env", (char *)"-u", (char *)"GIT_DIR", (char *)"-u", (char *)"GIT_WORK_TREE",
+                     (char *)"-u", (char *)"GIT_INDEX_FILE", (char *)"-u", (char *)"GIT_OBJECT_DIRECTORY",
+                     (char *)"-u", (char *)"GIT_COMMON_DIR", (char *)"-u", (char *)"GIT_CEILING_DIRECTORIES",
+                     (char *)"git", (char *)"-C", parent_dir, (char *)"rev-parse", (char *)"--git-dir", 0};
+    if (rt_runv(av_in, buf, sizeof buf) == 0) {
+        tx_copy(why, why_cap, "out-dir-inside-git-repo", 23);
+        return 3;
+    }
+
+    /* 3. Resolve optional relative patch path to absolute path before changing dir */
+    if (patch_path && patch_path[0]) {
+        char *av_rp[] = {(char *)"realpath", (char *)patch_path, 0};
+        if (rt_runv(av_rp, abs_patch, sizeof abs_patch) != 0) {
+            tx_copy(why, why_cap, "bad-patch-path", 14);
+            return 4;
+        }
+        rt_trim_nl(abs_patch, sizeof abs_patch);
+    }
+
+    /* 4. Resolve base commit, base tree, and shared git objects dir (clearing foreign GIT_* env) */
+    char rev_commit[160], rev_tree[160];
+    cx_fmt(rev_commit, sizeof rev_commit, "%s^{commit}", base_rev);
+    char *av_base[] = {(char *)"env", (char *)"-u", (char *)"GIT_DIR", (char *)"-u", (char *)"GIT_WORK_TREE",
+                       (char *)"-u", (char *)"GIT_INDEX_FILE", (char *)"-u", (char *)"GIT_OBJECT_DIRECTORY",
+                       (char *)"-u", (char *)"GIT_COMMON_DIR",
+                       (char *)"git", (char *)"-C", (char *)repo_root, (char *)"rev-parse", (char *)"--verify", rev_commit, 0};
+    if (rt_runv(av_base, buf, sizeof buf) != 0) { tx_copy(why, why_cap, "bad-base-rev", 12); return 2; }
+    rt_trim_nl(buf, sizeof buf);
+    if (tx_len(buf, 80) != 40) { tx_copy(why, why_cap, "non-40-base-sha", 15); return 2; }
+    tx_copy(base_full, sizeof base_full, buf, 40);
+
+    cx_fmt(rev_tree, sizeof rev_tree, "%s^{tree}", base_full);
+    char *av_bt[] = {(char *)"env", (char *)"-u", (char *)"GIT_DIR", (char *)"-u", (char *)"GIT_WORK_TREE",
+                     (char *)"-u", (char *)"GIT_INDEX_FILE", (char *)"-u", (char *)"GIT_OBJECT_DIRECTORY",
+                     (char *)"-u", (char *)"GIT_COMMON_DIR",
+                     (char *)"git", (char *)"-C", (char *)repo_root, (char *)"rev-parse", (char *)"--verify", rev_tree, 0};
+    if (rt_runv(av_bt, buf, sizeof buf) != 0) { tx_copy(why, why_cap, "bad-base-tree", 13); return 2; }
+    rt_trim_nl(buf, sizeof buf);
+    tx_copy(base_tree, sizeof base_tree, buf, 40);
+
+    char *av_cd[] = {(char *)"env", (char *)"-u", (char *)"GIT_DIR", (char *)"-u", (char *)"GIT_WORK_TREE",
+                     (char *)"-u", (char *)"GIT_INDEX_FILE", (char *)"-u", (char *)"GIT_OBJECT_DIRECTORY",
+                     (char *)"-u", (char *)"GIT_COMMON_DIR",
+                     (char *)"git", (char *)"-C", (char *)repo_root, (char *)"rev-parse", (char *)"--path-format=absolute", (char *)"--git-common-dir", 0};
+    if (rt_runv(av_cd, buf, sizeof buf) != 0) { tx_copy(why, why_cap, "git-common-dir-failed", 21); return 2; }
+    rt_trim_nl(buf, sizeof buf);
+    tx_copy(common_dir, sizeof common_dir, buf, tx_len(buf, sizeof common_dir - 1));
+    cx_fmt(obj_dir, sizeof obj_dir, "%s/objects", common_dir);
+
+    /* 5. Create directories and unpack archive via tar file (zero /bin/sh -c) */
+    cx_fmt(tree_dir, sizeof tree_dir, "%s/tree", out_dir);
+    cx_fmt(home_dir, sizeof home_dir, "%s/home", out_dir);
+    cx_fmt(tmp_dir, sizeof tmp_dir, "%s/tmp", out_dir);
+    cx_fmt(git_dir, sizeof git_dir, "%s/git", out_dir);
+    cx_fmt(idx_file, sizeof idx_file, "%s/index", out_dir);
+    cx_fmt(tar_file, sizeof tar_file, "%s/base.tar", out_dir);
+
+    char *av_mk[] = {(char *)"mkdir", (char *)"-p", tree_dir, home_dir, tmp_dir, 0};
+    if (rt_runv(av_mk, buf, sizeof buf) != 0) { tx_copy(why, why_cap, "mkdir-failed", 12); return 3; }
+
+    char *av_arc[] = {(char *)"env", (char *)"-u", (char *)"GIT_DIR", (char *)"-u", (char *)"GIT_WORK_TREE",
+                      (char *)"-u", (char *)"GIT_INDEX_FILE", (char *)"-u", (char *)"GIT_OBJECT_DIRECTORY",
+                      (char *)"-u", (char *)"GIT_COMMON_DIR",
+                      (char *)"git", (char *)"-C", (char *)repo_root, (char *)"archive", (char *)"--format=tar", (char *)"-o", tar_file, base_full, 0};
+    if (rt_runv(av_arc, buf, sizeof buf) != 0) { tx_copy(why, why_cap, "archive-failed", 14); return 3; }
+    char *av_tar[] = {(char *)"tar", (char *)"-xf", tar_file, (char *)"-C", tree_dir, 0};
+    if (rt_runv(av_tar, buf, sizeof buf) != 0) { tx_copy(why, why_cap, "untar-failed", 12); return 3; }
+    sy_unlink(tar_file);
+
+    /* 6. Apply optional patch via git -C tree_dir apply */
+    if (abs_patch[0]) {
+        char *av_ap[] = {(char *)"env", (char *)"-u", (char *)"GIT_DIR", (char *)"-u", (char *)"GIT_WORK_TREE",
+                         (char *)"-u", (char *)"GIT_INDEX_FILE", (char *)"-u", (char *)"GIT_OBJECT_DIRECTORY",
+                         (char *)"-u", (char *)"GIT_COMMON_DIR",
+                         (char *)"git", (char *)"-C", tree_dir, (char *)"apply", (char *)"--whitespace=nowarn", abs_patch, 0};
+        if (rt_runv(av_ap, buf, sizeof buf) != 0) {
+            char *av_rm[] = {(char *)"rm", (char *)"-rf", (char *)out_dir, 0};
+            rt_runv(av_rm, buf, sizeof buf);
+            tx_copy(why, why_cap, "patch-apply-failed", 18);
+            return 4;
+        }
+    }
+
+    /* 7. Private bare repo + alternates */
+    char *av_gi[] = {(char *)"env", (char *)"-u", (char *)"GIT_DIR", (char *)"-u", (char *)"GIT_WORK_TREE",
+                     (char *)"-u", (char *)"GIT_INDEX_FILE", (char *)"-u", (char *)"GIT_OBJECT_DIRECTORY",
+                     (char *)"-u", (char *)"GIT_COMMON_DIR",
+                     (char *)"git", (char *)"init", (char *)"--bare", (char *)"-q", git_dir, 0};
+    if (rt_runv(av_gi, buf, sizeof buf) != 0) { tx_copy(why, why_cap, "git-init-bare-failed", 20); return 5; }
+    char alt_path[680], alt_line[600];
+    cx_fmt(alt_path, sizeof alt_path, "%s/objects/info/alternates", git_dir);
+    cx_fmt(alt_line, sizeof alt_line, "%s\n", obj_dir);
+    if (sy_write_atomic(alt_path, alt_line, (size_t)tx_len(alt_line, sizeof alt_line - 1), 0644) != 0) {
+        tx_copy(why, why_cap, "alternates-write-failed", 23);
+        return 5;
+    }
+
+    /* 8. git add -A -f (preserves tracked-but-ignored files) + git write-tree */
+    char env_gd[700], env_wt[700], env_ix[700];
+    cx_fmt(env_gd, sizeof env_gd, "GIT_DIR=%s", git_dir);
+    cx_fmt(env_wt, sizeof env_wt, "GIT_WORK_TREE=%s", tree_dir);
+    cx_fmt(env_ix, sizeof env_ix, "GIT_INDEX_FILE=%s", idx_file);
+    char *av_add[] = {(char *)"env", (char *)"-u", (char *)"GIT_OBJECT_DIRECTORY", (char *)"-u", (char *)"GIT_COMMON_DIR",
+                      env_gd, env_wt, env_ix, (char *)"git", (char *)"add", (char *)"-A", (char *)"-f", 0};
+    if (rt_runv(av_add, buf, sizeof buf) != 0) { tx_copy(why, why_cap, "git-add-failed", 14); return 6; }
+
+    char *av_wt[] = {(char *)"env", (char *)"-u", (char *)"GIT_OBJECT_DIRECTORY", (char *)"-u", (char *)"GIT_COMMON_DIR",
+                     env_gd, env_wt, env_ix, (char *)"git", (char *)"write-tree", 0};
+    if (rt_runv(av_wt, buf, sizeof buf) != 0) { tx_copy(why, why_cap, "write-tree-failed", 17); return 6; }
+    rt_trim_nl(buf, sizeof buf);
+    if (tx_len(buf, 80) != 40) { tx_copy(why, why_cap, "bad-tree-sha", 12); return 6; }
+    char tree_sha[64];
+    tx_copy(tree_sha, sizeof tree_sha, buf, 40);
+    if (abs_patch[0] && tx_eqz(tree_sha, base_tree)) {
+        char *av_rm[] = {(char *)"rm", (char *)"-rf", (char *)out_dir, 0};
+        rt_runv(av_rm, buf, sizeof buf);
+        tx_copy(why, why_cap, "patch-produced-identical-tree", 29);
+        return 4;
+    }
+    tx_copy(tree_out, tree_cap, tree_sha, 40);
+
+    /* 9. Fixed-identity commit-tree -m (zero /bin/sh -c) */
+    char *av_ct[] = {(char *)"env", (char *)"-u", (char *)"GIT_WORK_TREE", (char *)"-u", (char *)"GIT_INDEX_FILE",
+                     (char *)"-u", (char *)"GIT_OBJECT_DIRECTORY", (char *)"-u", (char *)"GIT_COMMON_DIR",
+                     env_gd,
+                     (char *)"GIT_AUTHOR_NAME=review-tree", (char *)"GIT_AUTHOR_EMAIL=review@unisacc", (char *)"GIT_AUTHOR_DATE=1700000000 +0000",
+                     (char *)"GIT_COMMITTER_NAME=review-tree", (char *)"GIT_COMMITTER_EMAIL=review@unisacc", (char *)"GIT_COMMITTER_DATE=1700000000 +0000",
+                     (char *)"git", (char *)"commit-tree", tree_sha, (char *)"-p", base_full, (char *)"-m", (char *)"review-tree", 0};
+    if (rt_runv(av_ct, buf, sizeof buf) != 0) { tx_copy(why, why_cap, "commit-tree-failed", 18); return 7; }
+    rt_trim_nl(buf, sizeof buf);
+    if (tx_len(buf, 80) != 40) { tx_copy(why, why_cap, "bad-head-sha", 12); return 7; }
+    char head_sha[64];
+    tx_copy(head_sha, sizeof head_sha, buf, 40);
+    tx_copy(head_out, head_cap, head_sha, 40);
+
+    char *av_ur[] = {(char *)"env", (char *)"-u", (char *)"GIT_WORK_TREE", (char *)"-u", (char *)"GIT_INDEX_FILE",
+                     (char *)"-u", (char *)"GIT_OBJECT_DIRECTORY", (char *)"-u", (char *)"GIT_COMMON_DIR",
+                     env_gd, (char *)"git", (char *)"update-ref", (char *)"HEAD", head_sha, 0};
+    if (rt_runv(av_ur, buf, sizeof buf) != 0) { tx_copy(why, why_cap, "update-ref-failed", 17); return 8; }
+
+    char dotgit[680], marker[680], mbody[128];
+    cx_fmt(dotgit, sizeof dotgit, "%s/.git", tree_dir);
+    if (sy_write_atomic(dotgit, "gitdir: ../git\n", 15, 0644) != 0) { tx_copy(why, why_cap, "dotgit-write-failed", 19); return 8; }
+    cx_fmt(marker, sizeof marker, "%s/.unisacc-review-tree-marker", out_dir);
+    cx_fmt(mbody, sizeof mbody, "UNISACC_REVIEW_TREE_V3\thead=%s\n", head_sha);
+    if (sy_write_atomic(marker, mbody, (size_t)tx_len(mbody, sizeof mbody - 1), 0644) != 0) { tx_copy(why, why_cap, "marker-write-failed", 19); return 8; }
+    return 0;
+}
