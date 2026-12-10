@@ -356,6 +356,40 @@ static int lane_fixture_prepared_product(void) {
         "exec sh \"$DVGIT_REAL_PRODUCT\" \"$@\"\n");
 }
 
+/* The real facts gate runs before lane-policy assertions. Populate its stamped read set. */
+static int lane_fixture_facts(void) {
+    const char *table = "exec/facts/pp-autoinc-gen.tsv";
+    char src[1400], dst[1400];
+    size_t n = 0;
+    if (cx_fmt(src, sizeof src, "%s/%s", root, table) ||
+        cx_fmt(dst, sizeof dst, "%s/%s", fx, table)) return 1;
+    char *body = cx_read(src, &n);
+    if (!body) return 1;
+    int rc = cx_write(dst, body, n);
+    char *p = strchr(body, '\n');
+    if (!p) rc = 1;
+    else p++;
+    while (!rc && !strncmp(p, "# input ", 8)) {
+        const char *rel = p + 8;
+        const char *end = strchr(rel, '\n'), *space = strchr(rel, ' ');
+        if (!end || !space || space <= rel || end - space < 8 ||
+            strncmp(space, " sha256:", 8) ||
+            cx_fmt(src, sizeof src, "%s/%.*s", root, (int)(space - rel), rel) ||
+            cx_fmt(dst, sizeof dst, "%s/%.*s", fx, (int)(space - rel), rel)) {
+            rc = 1;
+            break;
+        }
+        char *sep = strrchr(dst, '/');
+        *sep = 0;
+        rc = sy_mkdir_all(dst, 0700);
+        *sep = '/';
+        if (!rc) rc = sy_copy(src, dst, 0600);
+        p = (char *)end + 1;
+    }
+    mm_free(body);
+    return rc;
+}
+
 static int check_lane_derive_body(const char *cli, int tool_case, int owner_lane, int part) {
     char cmd[8192], lane[300], hook[300], file[420];
     const char *branch = owner_lane ? "v/alice" : "w/alice-batch";
@@ -365,12 +399,16 @@ static int check_lane_derive_body(const char *cli, int tool_case, int owner_lane
     if (cx_fmt(cmd, sizeof cmd,
         "git init -qb main && git config user.name fixture && git config user.email fixture@example.invalid && "
         "mkdir -p exec/facts tools/dv tests/manifests build plans .claude/worktrees && "
-        "ln -s '%s/unisacc.com' unisacc.com && ln -s '%s/cx' cx && ln -s '%s/ext' ext && ln -s '%s/tools/cxlib' tools/cxlib && "
+        "ln -s '%s/unisacc.com' unisacc.com && cp -aL '%s/cx' cx && cp -aL '%s/ext' ext && ln -s '%s/tools/cxlib' tools/cxlib && "
         "cp '%s/cxroot.tsv' . && cp '%s/tools/derive.cx' '%s/tools/tables-gen.cx' '%s/tools/reg-manifest.cx' '%s/tools/precommit.cx' "
         "'%s/tools/devsvc-repo.tsv' '%s/tools/gitsync-run.cx' '%s/tools/bound' '%s/tools/bound.c' tools/ && "
         "cp '%s/tools/dv/ownernorm.cx' '%s/tools/dv/deferredretire.cx' '%s/tools/dv/worktreeadopt.cx' tools/dv/",
         root, root, root, root, root, root, root, root, root, root, root, root, root, root, root, root) || sh(cmd, fx) ||
         (part != LANE_ALL && lane_fixture_prepared_product())) return 2;
+    if (lane_fixture_facts()) {
+        fputs("devsvc-git: REFUSE lane-fixture-facts-input\n", stderr);
+        return 2;
+    }
     const char *policy =
         "tables-gen\ttools/tables-gen.cx\tsh ./unisacc.com tools/tables-gen.cx -- --check\tsh ./unisacc.com tools/tables-gen.cx -- --write\ttests/batches.tsv tests/coverage.tsv\ttests/manifests/*\t1\t20\tintegrator\n"
         "lane-domains\ttools/lane-projection.cx\tsh ./unisacc.com tools/lane-projection.cx -- --check tests/batch-domain-index.tsv\tsh ./unisacc.com tools/lane-projection.cx -- --write tests/batch-domain-index.tsv\ttests/batch-domain-index.tsv\ttests/batches.tsv\t2\t20\tintegrator\n"
@@ -407,6 +445,7 @@ static int check_lane_derive_body(const char *cli, int tool_case, int owner_lane
     const char *tool_base =
         "tools/affected.cx\tregular\ntools/batch-packages-gen.cx\tregular\ntools/derive.cx\tregular\n"
         "tools/dv/deferredretire.cx\tregular\ntools/dv/ownernorm.cx\tregular\ntools/dv/worktreeadopt.cx\tregular\n"
+        "tools/facts-gen.cx\tregular\n"
         "tools/fixture-base-0.cx\tregular\ntools/fixture-base-1.cx\tregular\ntools/fixture-base-2.cx\tregular\n"
         "tools/fixture-base-3.cx\tregular\ntools/fixture-base-4.cx\tregular\n"
         "tools/gen-all-check.cx\tregular\ntools/gitsync-run.cx\tregular\ntools/lane-inputs-gen.cx\tregular\ntools/lane-projection.cx\tregular\n"
@@ -497,8 +536,9 @@ static int check_lane_derive_body(const char *cli, int tool_case, int owner_lane
         wfile("tests/batch-domain-index.tsv", "base\n") || wfile("build/links.tsv", "base\n") ||
         (tool_case && (wfile("tools/affected.cx", "int main(void){puts(\"REGISTRY_CLOSURE\\tfixture\");puts(\"AFFECTED_REGISTRY_CHECK\\tfixture\");return 0;}\n") ||
          cx_fmt(cmd, sizeof cmd, "cp '%s/tests/tools-compile.cx' tests/", root) || sh(cmd, fx))) ||
+        /* The lane inherits real cx/ext mirrors; genall refuses symlinked mirror roots. */
         cx_fmt(cmd, sizeof cmd, "git add -A && git commit -qm base && git worktree add -qb %s .claude/worktrees/%s && "
-               "ln -s ../../../unisacc.com .claude/worktrees/%s/unisacc.com && (cd .claude/worktrees/%s && UNISACC_LAUNCHER=%s/unisacc.com sh tools/std-bootstrap.sh >/dev/null)", branch, leaf, leaf, leaf, root) || sh(cmd, fx)) return 2;
+               "ln -s ../../../unisacc.com .claude/worktrees/%s/unisacc.com", branch, leaf, leaf) || sh(cmd, fx)) return 2;
     if (tool_case == 7) {
         /* The integration ref and the lane both carry the rule, but their fork policy predates it. */
         if (wfile("exec/facts/derive.tsv", policy) ||
