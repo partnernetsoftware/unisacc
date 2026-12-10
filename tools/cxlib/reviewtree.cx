@@ -1,6 +1,7 @@
 /* tools/cxlib/reviewtree.cx -- deterministic, isolated review-tree builder (true argv-only, zero /bin/sh -c). */
 #pragma cx module reviewtree
 #pragma cx use sys.fs
+#pragma cx use sys.posix
 #pragma cx use sys.proc
 #pragma cx use text.text
 #pragma cx use text.fmt
@@ -205,4 +206,107 @@ int rt_create(const char *repo_root, const char *base_rev, const char *patch_pat
     cx_fmt(mbody, sizeof mbody, "UNISACC_REVIEW_TREE_V3\thead=%s\n", head_sha);
     if (sy_write_atomic(marker, mbody, (size_t)tx_len(mbody, sizeof mbody - 1), 0644) != 0) { tx_copy(why, why_cap, "marker-write-failed", 19); return 8; }
     return 0;
+}
+
+int fx_tree(const char *repo_root, const char *mode, const char *out_base,
+            char *root_out, long root_cap, char *tree_out, long tree_cap,
+            char *home_out, long home_cap, char *tmp_out, long tmp_cap,
+            char *dvh_out, long dvh_cap, char *why, long why_cap) {
+    char buf[1024], root[256], hdir[320], tdir[320], dvh[320], tree[320], mk[320], tar_f[360];
+    why[0] = 0;
+
+    int is_clone = tx_eqz(mode, "clone");
+    int is_arch = tx_eqz(mode, "archive");
+    int is_bare = tx_eqz(mode, "bare");
+    if (!is_clone && !is_arch && !is_bare) { tx_copy(why, why_cap, "bad-mode", 8); return 2; }
+
+    const char *base = (out_base && out_base[0]) ? out_base : "/tmp";
+    if (sy_mkdtemp(base, "fx-", root, sizeof root) != 0) { tx_copy(why, why_cap, "mkdtemp-failed", 14); return 2; }
+    if ((int)tx_len(root, sizeof root - 1) + 27 >= 100) {
+        (void)sy_remove_all(root);
+        tx_copy(why, why_cap, "sock-path-too-long", 18);
+        return 2;
+    }
+    cx_fmt(hdir, sizeof hdir, "%s/home", root);
+    cx_fmt(tdir, sizeof tdir, "%s/tmp", root);
+    cx_fmt(dvh, sizeof dvh, "%s/dvh", root);
+    cx_fmt(tree, sizeof tree, "%s/tree", root);
+    cx_fmt(mk, sizeof mk, "%s/.fx-tree-marker", root);
+    if (sy_mkdir_all(hdir, 0700) || sy_mkdir_all(tdir, 0700) || sy_mkdir_all(dvh, 0700) ||
+        sy_write_atomic(mk, "FX_TREE_V1\n", 11, 0600) != 0) {
+        (void)sy_remove_all(root);
+        tx_copy(why, why_cap, "mkdir-failed", 12);
+        return 2;
+    }
+
+    const char *oh = getenv("HOME");
+    if (oh && oh[0]) {
+        char sgc[512], dgc[512];
+        if (!cx_fmt(sgc, sizeof sgc, "%s/.gitconfig", oh) && !cx_fmt(dgc, sizeof dgc, "%s/.gitconfig", hdir)) {
+            size_t gn = 0;
+            char *gb = cx_read(sgc, &gn);
+            if (gb) { (void)sy_write_atomic(dgc, gb, gn, 0600); free(gb); }
+        }
+    }
+
+    if (is_clone) {
+        char *av_cl[] = {(char *)"env", (char *)"-u", (char *)"GIT_DIR", (char *)"-u", (char *)"GIT_WORK_TREE",
+                         (char *)"-u", (char *)"GIT_INDEX_FILE", (char *)"-u", (char *)"GIT_ASKPASS",
+                         (char *)"git", (char *)"clone", (char *)"--quiet", (char *)repo_root, tree, 0};
+        if (rt_runv(av_cl, buf, sizeof buf) != 0) { (void)sy_remove_all(root); tx_copy(why, why_cap, "clone-failed", 12); return 3; }
+    } else {
+        if (sy_mkdir_all(tree, 0700)) { (void)sy_remove_all(root); tx_copy(why, why_cap, "mkdir-tree-failed", 17); return 3; }
+        cx_fmt(tar_f, sizeof tar_f, "%s/base.tar", tdir);
+        char *av_ar[] = {(char *)"env", (char *)"-u", (char *)"GIT_DIR", (char *)"-u", (char *)"GIT_WORK_TREE",
+                         (char *)"-u", (char *)"GIT_INDEX_FILE",
+                         (char *)"git", (char *)"-C", (char *)repo_root, (char *)"archive", (char *)"--format=tar", (char *)"-o", tar_f, (char *)"HEAD", 0};
+        if (rt_runv(av_ar, buf, sizeof buf) != 0) { (void)sy_remove_all(root); tx_copy(why, why_cap, "archive-failed", 14); return 3; }
+        char *av_ut[] = {(char *)"tar", (char *)"-xf", tar_f, (char *)"-C", tree, 0};
+        int urc = rt_runv(av_ut, buf, sizeof buf);
+        (void)sy_unlink(tar_f);
+        if (urc != 0) { (void)sy_remove_all(root); tx_copy(why, why_cap, "untar-failed", 12); return 3; }
+        if (is_arch) {
+            char *av_in[] = {(char *)"git", (char *)"-C", tree, (char *)"init", (char *)"-q", 0};
+            char *av_ad[] = {(char *)"git", (char *)"-C", tree, (char *)"add", (char *)"-A", 0};
+            char *av_cm[] = {(char *)"env", (char *)"GIT_AUTHOR_NAME=fx", (char *)"GIT_AUTHOR_EMAIL=fx@unisacc",
+                             (char *)"GIT_COMMITTER_NAME=fx", (char *)"GIT_COMMITTER_EMAIL=fx@unisacc",
+                             (char *)"git", (char *)"-C", tree, (char *)"commit", (char *)"-q", (char *)"-m", (char *)"fx-base", 0};
+            if (rt_runv(av_in, buf, sizeof buf) != 0 || rt_runv(av_ad, buf, sizeof buf) != 0 || rt_runv(av_cm, buf, sizeof buf) != 0) {
+                (void)sy_remove_all(root); tx_copy(why, why_cap, "git-init-failed", 15); return 3;
+            }
+        }
+    }
+
+    if (!is_bare) {
+        char launcher[640], sm_tool[640];
+        cx_fmt(launcher, sizeof launcher, "%s/%s.%s", repo_root, "unisacc", "com");
+        cx_fmt(sm_tool, sizeof sm_tool, "%s/tools/std-materialize.cx", repo_root);
+        sy_stat_t st_l, st_m;
+        if (sy_lstat(launcher, &st_l) == 0 && sy_lstat(sm_tool, &st_m) == 0) {
+            char *av_sm[] = {(char *)"sh", launcher, sm_tool, (char *)"--", (char *)"--root", tree, (char *)"--copy", 0};
+            if (rt_runv(av_sm, buf, sizeof buf) != 0) {
+                (void)sy_remove_all(root); tx_copy(why, why_cap, "std-materialize-failed", 22); return 4;
+            }
+        }
+    }
+
+    if (root_out && root_cap > 0) tx_copy(root_out, root_cap, root, tx_len(root, root_cap - 1));
+    if (tree_out && tree_cap > 0) tx_copy(tree_out, tree_cap, tree, tx_len(tree, tree_cap - 1));
+    if (home_out && home_cap > 0) tx_copy(home_out, home_cap, hdir, tx_len(hdir, home_cap - 1));
+    if (tmp_out && tmp_cap > 0) tx_copy(tmp_out, tmp_cap, tdir, tx_len(tdir, tmp_cap - 1));
+    if (dvh_out && dvh_cap > 0) tx_copy(dvh_out, dvh_cap, dvh, tx_len(dvh, dvh_cap - 1));
+    return 0;
+}
+
+int fx_tree_clean(const char *root) {
+    if (!root || root[0] != '/') return 2;
+    long n = tx_len(root, 511);
+    long sl = n - 1;
+    while (sl >= 0 && root[sl] != '/') sl--;
+    if (sl < 0 || root[sl + 1] != 'f' || root[sl + 2] != 'x' || root[sl + 3] != '-') return 2;
+    sy_stat_t st;
+    if (sy_lstat(root, &st) != 0 || st.kind != 'd') return 2;
+    char mk[360];
+    if (cx_fmt(mk, sizeof mk, "%s/.fx-tree-marker", root) || sy_lstat(mk, &st) != 0 || st.kind != 'f') return 2;
+    return sy_remove_all(root) == 0 ? 0 : 2;
 }
