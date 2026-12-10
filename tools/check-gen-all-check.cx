@@ -152,6 +152,14 @@ static int cgac_ready_launcher(FILE *fp, const char *cwd, const char *gen, char 
             else if (!strcmp(mode, "root"))
                 fprintf(fp, "'%s') [ \"$#\" = 4 ] && [ \"$2\" = -- ] && [ \"$3\" = --check ] && [ \"$4\" = . ] || exit 2; exec '%s' --check .;;\n",
                         source, images[i]);
+            else if (pass && !strcmp(id, "libc-decl-scan") && !strcmp(mode, "noarg"))
+                /* The scanner re-enters its own verified image for each target. */
+                fprintf(fp, "'%s') [ \"${2-}\" = -- ] && "
+                            "{ { [ \"$#\" = 3 ] && [ \"$3\" = --check ]; } || "
+                            "{ [ \"$#\" = 7 ] && [ \"$3\" = --forward-ratchet ] && "
+                            "[ \"$4\" = --target ] && [ -n \"$5\" ] && [ \"$6\" = --root ] && [ \"$7\" = . ]; }; } "
+                            "|| exit 2; shift 2; exec '%s' \"$@\";;\n",
+                        source, images[i]);
             else if (!strcmp(mode, "noarg"))
                 fprintf(fp, "'%s') [ \"$#\" = 3 ] && [ \"$2\" = -- ] && [ \"$3\" = --check ] || exit 2; exec '%s' --check;;\n",
                         source, images[i]);
@@ -274,7 +282,7 @@ static void cgac_check_minirepo(const char *rep) {
 /* Keep generator ownership and check commands for gen-all discovery. Use the
  * explicit query-only policy to exclude unrelated rows from this fixture's
  * precommit check; a "-" writer means a real check without an automatic writer. */
-static void cgac_neutralize_derive(const char *rep) {
+static void cgac_neutralize_derive(const char *rep, const char *keep) {
     static const char writer[] = "query-only true";
     char dpath[CGAC_PW];
     size_t dn = 0;
@@ -285,13 +293,18 @@ static void cgac_neutralize_derive(const char *rep) {
     char *ob = (char *)malloc(cap);
     if (!ob) { free(db); cgac_abort("minirepo-derive-oom"); }
     size_t pos = 0, op = 0;
+    size_t keep_len = keep ? strlen(keep) : 0;
+    int kept = 0;
     while (pos < dn) {
         size_t ls = pos;
         while (pos < dn && db[pos] != '\n') pos++;
         size_t le = pos;
         int has_nl = (pos < dn && db[pos] == '\n');
         if (has_nl) pos++;
-        if (le == ls || db[ls] == '#') {
+        int keep_row = keep_len && le - ls > keep_len && db[ls + keep_len] == '\t' &&
+                       mm_same(db + ls, keep, keep_len);
+        if (le == ls || db[ls] == '#' || keep_row) {
+            if (keep_row) kept++;
             size_t len = le - ls;
             if (len > 0) { mm_copy(ob + op, cap - op, db + ls, len); op += len; }
             if (has_nl) ob[op++] = '\n';
@@ -315,14 +328,14 @@ static void cgac_neutralize_derive(const char *rep) {
         mm_copy(ob + op, cap - op, db + c3e, post_len); op += post_len;
         if (has_nl) ob[op++] = '\n';
     }
-    int wrc = cx_write(dpath, ob, op);
+    int wrc = (keep && kept != 1) ? -1 : cx_write(dpath, ob, op);
     free(ob);
     free(db);
     if (wrc != 0) cgac_abort("minirepo-derive-write");
 }
 
 static const char *cgac_launcher_override; /* --pass-gates prepared: the fixture's unisacc.com links to the shim */
-static void cgac_prep_minirepo(const char *cwd, const char *rep, char *out) {
+static void cgac_prep_minirepo(const char *cwd, const char *rep, char *out, const char *keep_derive) {
     char cmd[8192], launcher[CGAC_PW];
     if (cx_fmt(launcher, sizeof launcher, "%s", cgac_launcher_override ? cgac_launcher_override : cwd) ||
         (!cgac_launcher_override && cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", cwd))) cgac_abort("minirepo-launcher");
@@ -334,13 +347,54 @@ static void cgac_prep_minirepo(const char *cwd, const char *rep, char *out) {
         "ln -s '%s' '%s/unisacc.com'",
         cwd, rep, cwd, cwd, rep, rep, rep, rep, launcher, rep)) cgac_abort("minirepo-fmt");
     if (ckk_sh("check-gen-all-check", cmd, out, CGAC_OUT) != 0) cgac_abort("minirepo-run");
-    cgac_neutralize_derive(rep);
+    cgac_neutralize_derive(rep, keep_derive);
+    if (cx_fmt(cmd, sizeof cmd,
+        "unset UNISA_CONTAINER UNISACC_CONTAINER && cd '%s' && "
+        "sh ./unisacc.com tools/std-materialize.cx -- materialize --root '%s' --copy",
+        cwd, rep)) cgac_abort("minirepo-std-fmt");
+    if (ckk_sh("check-gen-all-check", cmd, out, CGAC_OUT) != 0) {
+        fputs(out, stderr);
+        cgac_abort("minirepo-std");
+    }
     if (cx_fmt(cmd, sizeof cmd,
         "cd '%s' && git init -q -b main && git config user.email test@local && git config user.name test && "
         "git add -A && git commit -q -m init",
         rep)) cgac_abort("minirepo-git-fmt");
     if (ckk_sh("check-gen-all-check", cmd, out, CGAC_OUT) != 0) cgac_abort("minirepo-git-run");
     cgac_check_minirepo(rep);
+}
+
+enum { CGAC_OWNERSHIP_VERIFIED = 19 };
+
+static int cgac_list_respects_derive(const char *root, const char *listing, char first[256]) {
+    char path[CGAC_PW];
+    size_t size = 0;
+    if (cx_fmt(path, sizeof path, "%s/exec/facts/derive.tsv", root)) return 0;
+    char *facts = (char *)cx_read(path, &size);
+    if (!facts) return 0;
+    int checked = 0, ok = 1;
+    for (long at = 0; at < (long)size; ) {
+        const char *row = facts + at;
+        long n = tx_chr(row, (long)size - at, '\n'), off, len;
+        if (n < 0) n = (long)size - at;
+        at += n + 1;
+        if (!n || *row == '#' || tx_field(row, n, '\t', 1, &off, &len) ||
+            len < 8 || !mm_same(row + off + len - 7, "-gen.cx", 7)) continue;
+        char pattern[256];
+        /* gen-all explicitly runs these core generators even if derive owns them. */
+        if ((len == 18 && mm_same(row + off, "tools/facts-gen.cx", 18)) ||
+            (len == 18 && mm_same(row + off, "tools/arity-gen.cx", 18)) ||
+            (len == 21 && mm_same(row + off, "tools/win-argv-gen.cx", 21))) continue;
+        checked++;
+        if (checked == 1 && first && tx_copy(first, 256, row + off, len)) { ok = 0; break; }
+        if (cx_fmt(pattern, sizeof pattern, "\t%.*s\t", (int)len, row + off) ||
+            ckk_has(listing, CGAC_OUT, pattern)) {
+            fprintf(stderr, "CGAC_LIST_DERIVE_OVERLAP tool=%.*s\n", (int)len, row + off);
+            ok = 0;
+        }
+    }
+    free(facts);
+    return checked > 0 && ok ? CGAC_OWNERSHIP_VERIFIED : 0;
 }
 
 static int cgac_list_slice(const char *out, int start, int count, char *dst, size_t dcap) {
@@ -506,7 +560,7 @@ int main(int argc, char **argv) {
         char rep[CGAC_PW];
         int rc;
         if (cx_fmt(rep, sizeof rep, "%s/drift-repo", work)) cgac_abort("drep");
-        cgac_prep_minirepo(cwd, rep, out);
+        cgac_prep_minirepo(cwd, rep, out, 0);
 
         /* Step 1: direct gen-all-check on edited include/stdlib.h -> facts-gen + cx-flatten DIFF + --write fix (also warms unit cache) */
         if (cx_fmt(cmd, sizeof cmd,
@@ -543,21 +597,21 @@ int main(int argc, char **argv) {
         if (argc != 4 || !tx_eqz(argv[2], "--precommit-tool") || argv[3][0] != '/' ||
             ckk_shq(precommit, sizeof precommit, argv[3])) cgac_abort("drift-lane-block-needs-precommit-tool");
         if (cx_fmt(rep, sizeof rep, "%s/drift-lane-block-repo", work)) cgac_abort("dlbrep");
-        cgac_prep_minirepo(cwd, rep, out);
+        cgac_prep_minirepo(cwd, rep, out, "lane-inputs-gen");
         setup_ms = sy_now_ms() - setup_start;
 
         /* Step 3a: staging a newly added ext/ file without updating build/lane-inputs.tsv is blocked by lane-inputs-gen DIFF */
         if (cx_fmt(cmd, sizeof cmd,
             CGAC_SH_PHASE
             "unset UNISA_CONTAINER UNISACC_CONTAINER && cd '%s' && "
-            "mkdir -p ext/workspace && "
-            "printf '#pragma unisa module cgac_dummy\\nstatic int cgac_d(void) { return 0; }\\n' > ext/workspace/cgac_dummy.cx && "
-            "phase stage git add ext/workspace/cgac_dummy.cx && "
+            "mkdir -p ext/cgac-fixture && "
+            "printf '#pragma cx module cgac_dummy\\nstatic int cgac_d(void) { return 0; }\\n' > ext/cgac-fixture/cgac_dummy.cx && "
+            "phase stage git add ext/cgac-fixture/cgac_dummy.cx && "
             "phase precommit env UNISACC_PRECOMMIT_SERIAL=1 %s", rep, precommit)) cgac_abort("d1c");
         run_start = sy_now_ms();
         rc = ckk_sh("check-gen-all-check", cmd, out, sizeof out);
-        blocked_ok = (rc != 0 && ckk_has(out, CGAC_OUT, "BLOCKED product-table-drift") &&
-                      ckk_has(out, CGAC_OUT, "GEN_CHECK\tlane-inputs-gen\tDIFF") &&
+        blocked_ok = (rc != 0 && ckk_has(out, CGAC_OUT,
+                      "BLOCKED derived-table-drift name=lane-inputs-gen outputs=build/lane-inputs.tsv") &&
                       ckk_has(out, CGAC_OUT, "AFFECTED_CANARY skipped=1 reason=no-tools/affected.cx (fixture repo)"));
         fprintf(stderr, "CGAC_PRECOMMIT\tphase=lane-added\trc=%d\tsetup_ms=%ld\trun_ms=%ld\n",
                 rc, setup_ms, sy_now_ms() - run_start);
@@ -580,16 +634,16 @@ int main(int argc, char **argv) {
             argv[5][0] != '/' || ckk_shq(generator, sizeof generator, argv[5]))
             cgac_abort("lane-sync-needs-prepared-tools");
         if (cx_fmt(rep, sizeof rep, "%s/drift-lane-sync-repo", work)) cgac_abort("dlsrep");
-        cgac_prep_minirepo(cwd, rep, out);
+        cgac_prep_minirepo(cwd, rep, out, "lane-inputs-gen");
         long setup_ms = sy_now_ms() - start;
 
         /* Step 3b: staging a newly added ext/ file along with recomputed build/lane-inputs.tsv passes precommit */
         if (cx_fmt(cmd, sizeof cmd,
             CGAC_SH_PHASE
             "unset UNISA_CONTAINER UNISACC_CONTAINER && cd '%s' && "
-            "mkdir -p ext/workspace && "
-            "printf '#pragma unisa module cgac_dummy\\nstatic int cgac_d(void) { return 0; }\\n' > ext/workspace/cgac_dummy.cx && "
-            "phase stage-ext git add ext/workspace/cgac_dummy.cx && "
+            "mkdir -p ext/cgac-fixture && "
+            "printf '#pragma cx module cgac_dummy\\nstatic int cgac_d(void) { return 0; }\\n' > ext/cgac-fixture/cgac_dummy.cx && "
+            "phase stage-ext git add ext/cgac-fixture/cgac_dummy.cx && "
             "phase lane-inputs-gen %s --write . >/dev/null && "
             "phase stage-table git add build/lane-inputs.tsv && "
             "phase precommit env UNISACC_PRECOMMIT_SERIAL=1 UNISACC_PRECOMMIT_TIMES='%s/precommit-times.tsv' "
@@ -599,7 +653,8 @@ int main(int argc, char **argv) {
         rc = ckk_sh("check-gen-all-check", cmd, out, sizeof out);
         pass_ok = (rc == 0 && ckk_has(out, CGAC_OUT, "PRECOMMIT\t") && ckk_has(out, CGAC_OUT, "blocked=0") &&
                    ckk_has(out, CGAC_OUT, "AFFECTED_CANARY skipped=1 reason=no-tools/affected.cx (fixture repo)") &&
-                   !ckk_has(out, CGAC_OUT, "GEN_ALL_GATE_UNAVAILABLE"));
+                   !ckk_has(out, CGAC_OUT, "GEN_ALL_GATE_UNAVAILABLE") &&
+                   !ckk_has(out, CGAC_OUT, "DERIVE_GATE_UNAVAILABLE"));
         fprintf(stderr, "CGAC_PRECOMMIT\tphase=lane-synced\trc=%d\tsetup_ms=%ld\trun_ms=%ld\n",
                 rc, setup_ms, sy_now_ms() - start);
         if (!pass_ok) fputs(out, stderr);
@@ -618,7 +673,7 @@ int main(int argc, char **argv) {
         char rep[CGAC_PW];
         int rc;
         if (cx_fmt(rep, sizeof rep, "%s/unstaged-repo", work)) cgac_abort("urep");
-        cgac_prep_minirepo(cwd, rep, out);
+        cgac_prep_minirepo(cwd, rep, out, 0);
 
         /* Recompute in worktree without staging -> index tree still drifts -> BLOCKED product-table-drift */
         if (cx_fmt(cmd, sizeof cmd,
@@ -644,6 +699,10 @@ int main(int argc, char **argv) {
             ckk_shq(precommit, sizeof precommit, argv[4+idx[0]]) || ckk_shq(facts, sizeof facts, argv[4+idx[1]]) ||
             ckk_shq(flat, sizeof flat, argv[4+idx[2]]) || ckk_shq(libc, sizeof libc, argv[4+idx[3]]))
             cgac_abort("pass-gates-needs-prepared-tools");
+        if (cx_fmt(cmd, sizeof cmd, "sh '%s' tools/axis-gen.cx -- --forward-ratchet --target lnx/x86_64 --root .", shim))
+            cgac_abort("unrelated-forward-argv");
+        rc = ckk_sh("check-gen-all-check", cmd, out, sizeof out);
+        ck(rc == 2 && !out[0], "scanner-only-forward-argv-rejected-before-unrelated-tool");
         { /* mutant: a proof whose first image sha is wrong must be refused, or the identity check is not real */
             char mp[CGAC_PW], names[CGAC_READY_MATERIALS][128] = {{0}};
             const char *proof = sy_env("UNISACC_GEN_ALL_PREP_PROOF");
@@ -667,7 +726,7 @@ int main(int argc, char **argv) {
         }
         if (cx_fmt(rep, sizeof rep, "%s/pass-repo", work)) cgac_abort("prep");
         cgac_launcher_override = shim;
-        cgac_prep_minirepo(cwd, rep, out);
+        cgac_prep_minirepo(cwd, rep, out, 0);
         setup_ms = sy_now_ms() - setup_start;
 
         /* P1 (Scene 4): staging include/stdlib.h + all recomputed downstream tables -> precommit PASS (rc=0, blocked=0) */
@@ -755,7 +814,7 @@ int main(int argc, char **argv) {
         int rc;
         /* Unstaged cx/ edit by another session does NOT block staging comments in tools/axis-gen.cx + tools/arity-gen.cx */
         if (cx_fmt(rep, sizeof rep, "%s/ready-repo", work)) cgac_abort("rrep");
-        cgac_prep_minirepo(cwd, rep, out);
+        cgac_prep_minirepo(cwd, rep, out, 0);
         if (cx_fmt(cmd, sizeof cmd,
             "unset UNISA_CONTAINER UNISACC_CONTAINER && cd '%s' && "
             "printf '\\n/* other-session-unstaged */\\n' >> cx/check_memory.cx && "
@@ -779,7 +838,7 @@ int main(int argc, char **argv) {
         long t10;
         int rc, rc_pg;
         if (cx_fmt(rep, sizeof rep, "%s/hang-repo", work)) cgac_abort("hrep");
-        cgac_prep_minirepo(cwd, rep, out);
+        cgac_prep_minirepo(cwd, rep, out, 0);
 
         /* H1: a generator ERROR without DIFF reports GEN_ALL_GATE_UNAVAILABLE and refuses the commit. */
         if (cx_fmt(cmd, sizeof cmd,
@@ -861,7 +920,7 @@ int main(int argc, char **argv) {
 
     if (!synth_mode) {
         /* Paired with --part2 for full discovered-generator coverage. */
-        char slice[2048], summary[128];
+        char slice[2048], summary[128], derived_tool[256] = {0};
         int rc, got, gtot, gpart, gpart2;
         if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/gen-all-check.cx' -- --root '%s' --list", cwd, cwd, cwd))
             cgac_abort("c1b");
@@ -876,11 +935,18 @@ int main(int argc, char **argv) {
            ckk_has(out, CGAC_OUT, "GEN_ITEM\tfacts-gen\t") &&
            ckk_has(out, CGAC_OUT, "GEN_ITEM\twin-argv-gen\t") &&
            ckk_has(out, CGAC_OUT, "GEN_ITEM\tcx-flatten\t") &&
-           ckk_has(out, CGAC_OUT, "GEN_ITEM\tlane-inputs-gen\t") &&
+           cgac_list_respects_derive(cwd, out, derived_tool) == CGAC_OWNERSHIP_VERIFIED &&
            ckk_has(out, CGAC_OUT, "GEN_ITEM\tversion-metrics-gen\t") &&
            ckk_has(out, CGAC_OUT, "GEN_UNCOVERED\ttools/rt-shared-gen.cx\tknown-gap:unlisted-stdlib-state;expires=0.0.87\n") &&
            ckk_has(out, CGAC_OUT, "GEN_UNCOVERED\ttools/ucn-pp-gen.cx\tneeds-pristine-root;expires=0.0.87\n"),
            "current-tree-list-discovered: --list discovers generators dynamically and both named waivers ending at 0.0.87");
+        size_t list_n = strlen(out);
+        if (!derived_tool[0] || cx_fmt(out + list_n, sizeof out - list_n,
+                                      "GEN_ITEM\toverlap-control\t%s\tnoarg\n", derived_tool))
+            cgac_abort("ownership-negative-control");
+        ck(cgac_list_respects_derive(cwd, out, 0) != CGAC_OWNERSHIP_VERIFIED,
+           "current-tree-derive-overlap-refused");
+        out[list_n] = 0;
 
         got = (rc == 0 && gtot > 0) ? cgac_list_slice(out, 0, gpart, slice, sizeof slice) : -1;
         if (got != gpart) cgac_abort("c1slice");
@@ -891,7 +957,6 @@ int main(int argc, char **argv) {
            gpart + gpart2 == gtot &&
            ckk_has(out, CGAC_OUT, "GEN_CHECK\tcore-abi-gen\tPASS\t") &&
            ckk_has(out, CGAC_OUT, "GEN_CHECK\tfacts-gen\tPASS\t") &&
-           ckk_has(out, CGAC_OUT, "GEN_CHECK\tlane-inputs-gen\tPASS\t") &&
            ckk_has(out, CGAC_OUT, "GEN_CHECK\tcx-flatten\tPASS\t"),
            "current-tree-all-same: --root . passes first half of discovered product-table generators");
 
