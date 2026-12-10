@@ -15,9 +15,11 @@
 #pragma unisa use sys.fs
 #pragma unisa use mem.heap
 #pragma unisa use text.text
+#pragma cx use mem.bytes
 #pragma unisa use cxlib.netpack
 
 #define UO_EXPECT 21
+#define UO_FAULT_EXPECT 5
 
 static const char *probe_src =
 "/* The implicit runtime header declares cx_read and cx_write. */\n"
@@ -137,6 +139,91 @@ int main(void) {
     if (rc != 0) { printf("FAIL\tprobe-rc=%d\n", rc); fails++; }
     if (n != UO_EXPECT) { printf("FAIL\tprobe-pass-count=%d expect=%d\n", n, UO_EXPECT); fails++; }
     if (no_tmp_left(objdir)) printf("PASS\tno-temp-left\n"); else { printf("FAIL\tno-temp-left\n"); fails++; }
+    /* Fault-seam probe: inject sy_sha256_any_hex refusal (incl. rc=1 with valid digest for uo_load) */
+    {
+        size_t ulen = 0; char *usrc = cx_read("cx/driver/unitobj.cx", &ulen);
+        char fpath[640], fdir[640], fcxr[640], fcx[640], rcxr[4200], rcx[4200];
+        if (!usrc || ulen == 0 || cx_fmt(fpath, sizeof fpath, "%s/unitobj.cx", dir) ||
+            cx_fmt(fdir, sizeof fdir, "%s/fobj", dir) || sy_mkdir_all(fdir, 0700) ||
+            cx_fmt(fcxr, sizeof fcxr, "%s/cxroot.tsv", dir) || cx_fmt(fcx, sizeof fcx, "%s/cx", dir) ||
+            cx_fmt(rcxr, sizeof rcxr, "%s/cxroot.tsv", root) || cx_fmt(rcx, sizeof rcx, "%s/cx", root)) {
+            printf("FAIL\tfault-probe-setup\n"); fails++;
+        } else {
+            (void)sy_symlink(rcxr, fcxr); (void)sy_symlink(rcx, fcx);
+            const char *seam =
+                "#pragma cx use sys.io\n"
+                "static int g_fmode = 0;\n"
+                "static int fault_sha(const void *d, long n, char hex[65]) {\n"
+                "    if (g_fmode == 1) { hex[0] = 0; return 1; }\n"
+                "    if (g_fmode == 2) { (void)sy_sha256_any_hex(d, n, hex); return 1; }\n"
+                "    return sy_sha256_any_hex(d, n, hex);\n"
+                "}\n"
+                "#define sy_sha256_any_hex fault_sha\n";
+            const char *tail =
+                "\n#undef sy_sha256_any_hex\n"
+                "int main(int argc, char **argv) {\n"
+                "    const char *dir = (argc > 1 && argv[1][0] != '-') ? argv[1] : (argc > 2 ? argv[2] : \".\");\n"
+                "    char key[65];\n"
+                "    unsigned char *out = 0; long outn = 0; int bad = 0;\n"
+                "    g_fmode = 0;\n"
+                "    if (uo_key(key, \"cand\", \"lnx/x86_64\", 2, 1, (const unsigned char *)\"src\", 3, 0, 0) != 0) return 2;\n"
+                "    if (uo_store(dir, key, (const unsigned char *)\"obj\", 3) != 0) return 3;\n"
+                "    g_fmode = 1;\n"
+                "    char k2[65]; k2[0] = 88; k2[1] = 0;\n"
+                "    int rk = uo_key(k2, \"cand\", \"lnx/x86_64\", 2, 1, (const unsigned char *)\"src\", 3, 0, 0);\n"
+                "    if (rk != 0 && k2[0] == 0) printf(\"PASS\\tsha-refusal-key-refused\\n\"); else { printf(\"FAIL\\tsha-refusal-key-refused\\n\"); bad++; }\n"
+                "    const char *k3 = \"1111111111111111111111111111111111111111111111111111111111111111\";\n"
+                "    int rs = uo_store(dir, k3, (const unsigned char *)\"obj\", 3);\n"
+                "    if (rs != 0) printf(\"PASS\\tsha-refusal-store-refused\\n\"); else { printf(\"FAIL\\tsha-refusal-store-refused\\n\"); bad++; }\n"
+                "    char p3[800]; uo_path(p3, sizeof p3, dir, k3);\n"
+                "    if (sy_exists(p3) == 0) printf(\"PASS\\tsha-refusal-store-wrote-nothing\\n\"); else { printf(\"FAIL\\tsha-refusal-store-wrote-nothing\\n\"); bad++; }\n"
+                "    g_fmode = 2;\n"
+                "    int rl = uo_load(dir, key, &out, &outn);\n"
+                "    if (rl != 0) printf(\"PASS\\tsha-refusal-load-refused\\n\"); else { printf(\"FAIL\\tsha-refusal-load-refused\\n\"); bad++; }\n"
+                "    char p1[800]; uo_path(p1, sizeof p1, dir, key);\n"
+                "    if (sy_exists(p1) == 1) printf(\"PASS\\tsha-refusal-load-kept-good-file\\n\"); else { printf(\"FAIL\\tsha-refusal-load-kept-good-file\\n\"); bad++; }\n"
+                "    return bad ? 1 : 0;\n"
+                "}\n";
+            size_t start = 0;
+            if (ulen > 28 && !memcmp(usrc, "#pragma unisa module unitobj", 28)) {
+                while (start < ulen && usrc[start] != '\n') start++;
+                if (start < ulen) start++;
+            }
+            size_t ins = start;
+            while (ins < ulen) {
+                size_t ls = ins; while (ins < ulen && usrc[ins] != '\n') ins++;
+                if (ins < ulen) ins++;
+                if (ins - ls >= 8 && !memcmp(usrc + ls, "#pragma ", 8)) continue;
+                ins = ls; break;
+            }
+            size_t sl = (size_t)tx_len(seam, 4096), tl = (size_t)tx_len(tail, 8192);
+            size_t headn = ins - start, bodyn = ulen - ins;
+            char *comb = (char *)mm_alloc(headn + sl + bodyn + tl + 1);
+            if (!comb) { printf("FAIL\tfault-probe-oom\n"); fails++; }
+            else {
+                mm_copy(comb, headn + sl + bodyn + tl + 1, usrc + start, headn);
+                mm_copy(comb + headn, sl + bodyn + tl + 1, seam, sl);
+                mm_copy(comb + headn + sl, bodyn + tl + 1, usrc + ins, bodyn);
+                mm_copy(comb + headn + sl + bodyn, tl + 1, tail, tl);
+                comb[headn + sl + bodyn + tl] = 0;
+                if (cx_write(fpath, comb, headn + sl + bodyn + tl)) { printf("FAIL\tfault-probe-write\n"); fails++; }
+                else {
+                    v[0] = "sh"; v[1] = (char *)product; v[2] = fpath; v[3] = "--"; v[4] = fdir; v[5] = 0;
+                    if (np_run(v, root, envadd, 55, &r, why, sizeof why)) { printf("FAIL\tfault-probe-spawn\n"); fails++; }
+                    else {
+                        if (r.outn) fwrite(r.out, 1, r.outn, stdout);
+                        if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+                        int fn = count_pass(r.out ? r.out : "", r.outn);
+                        if (r.rc != 0 || fn != UO_FAULT_EXPECT) { printf("FAIL\tfault-probe-rc=%d pass=%d expect=%d\n", r.rc, fn, UO_FAULT_EXPECT); fails++; }
+                        else n += fn;
+                        np_free(&r);
+                    }
+                }
+                mm_free(comb);
+            }
+            mm_free(usrc);
+        }
+    }
     printf("check-unitobj: %s\n", fails ? "FAIL" : "PASS");
     if (!fails) printf("UNITOBJ_OK\tchecks=%d\n", n + 1);
     return fails ? 1 : 0;
