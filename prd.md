@@ -111,6 +111,7 @@ G2预算夹具的成功行遵循 `tests/run-batch.cx` 标记合同：`CHECK_G2_B
 - `tools/release-members.cx -- DIR NEW_MANIFEST APE OSX_ARM OSX_X64 CACHE_ARM CACHE_X64`:生成与核对无 header 五角色签名交接清单(`--check DIR MANIFEST`);检查 `tools/check-release-members.cx`,只证明字节与结构,不认证签名或最终候选资格。
 - `tools/tapepack.cx -- INPUT.s -o OUT.tapeslice [--no-dce]`(`--check INPUT.s SLICE.tapeslice [--no-dce]`):将 `-S` 文本 tape 确定性打包为 UTAPEBIN minor=3 六段 `.tapeslice` 容器并做往返校验;检查 `tools/check-tapepack.cx`(批次 tapepack)。
 - tools/check-lane.cx:核对本地及 origin 跟踪分支、版本工作树、main 产品脏路径及基准后第一父直提交；策略见 build/lane-repos.tsv、build/lane-scope.tsv，夹具批次 lane-fixture。
+- `tools/check-contracts.cx --`：在 Linux 用 strace 观察登记批是否实际启动协议生产者，并核对指定断言；`build/contracts.tsv` 列协议两端并钉住遗留字面量的事实行摘要，旧缺口不计通过。
 
 #### 2.1 日常（运行、改写、查询）
 
