@@ -2,6 +2,7 @@
 #pragma cx use sys.fs
 #pragma cx use sys.io
 #pragma cx use text.text
+#pragma cx use sys.sha
 
 #define TARGETS 6
 #define MAX_UNITS 128
@@ -12,6 +13,107 @@ static const char *targets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/ar
 static char *units[MAX_UNITS];
 static int weight[TARGETS * MAX_UNITS], defaults[TARGETS], closure[TARGETS];
 static int units_count, total_parts, write_mode;
+static const char *weights_path = "tests/span-unit-times.tsv";
+static const char *pin_prefix = "# roots-sha256\t";
+
+static int roots_digest(char current[65], char full[65]) {
+    unsigned char *bytes = 0;
+    int64_t len = 0;
+    if (sy_read_file("build/chain-facts.tsv", &bytes, &len, 1 << 20)) return -1;
+    np_buf roots = {0};
+    for (char *p = (char *)bytes, *end = p + len; p < end;) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        if (!nl) { free(roots.p); free(bytes); return -1; }
+        size_t n = (size_t)(nl - p + 1);
+        if ((n >= 5 && !memcmp(p, "root\t", 5)) ||
+            (n >= 12 && !memcmp(p, "root_target\t", 12))) np_put(&roots, p, n);
+        p = nl + 1;
+    }
+    int rc = !roots.n || sy_sha256_hex(roots.p, roots.n, current) ||
+        sy_sha256_hex(bytes, len, full);
+    free(roots.p);
+    free(bytes);
+    return rc ? -1 : 0;
+}
+
+static int observed_plan(const char *dir, int t, const char *full, char family_tree[65],
+                         char family_ape[65], int *count) {
+    char path[4400], line[512], target[32], fact[65], tree[65], ape[65];
+    if (cx_fmt(path, sizeof path, "%s/%s.log", dir, ids[t])) return -1;
+    FILE *fp = fopen(path, "r");
+    if (!fp) return -1;
+    int rows = 0, n = 0, end = 0;
+    while (fgets(line, sizeof line, fp)) {
+        if (strncmp(line, "SPAN_CENSUS_V1\t", 15)) continue;
+        if (++rows != 1 || sscanf(line, "SPAN_CENSUS_V1\t%31s\t%d\t%64s\t%64s\t%64s%n",
+                                   target, &n, fact, tree, ape, &end) != 5 ||
+            strcmp(line + end, "\n") || !tx_eqz(target, targets[t]) || !tx_eqz(fact, full) ||
+            strlen(tree) != 64 || strlen(ape) != 64 || n < 1 || n > MAX_UNITS) break;
+        rows++;
+    }
+    int rc = ferror(fp) || rows != 2;
+    if (fclose(fp) || rc) return -1;
+    if (!t) {
+        memcpy(family_tree, tree, 65);
+        memcpy(family_ape, ape, 65);
+    } else if (!tx_eqz(tree, family_tree) || !tx_eqz(ape, family_ape)) return -1;
+    unsigned char *bytes = 0;
+    int64_t len = 0;
+    if (cx_fmt(path, sizeof path, "%s/%s/plan.tsv", dir, ids[t]) ||
+        sy_read_file(path, &bytes, &len, 512 << 10)) return -1;
+    char *nl = memchr(bytes, '\n', (size_t)len), dig[65], head[256];
+    if (!nl) { free(bytes); return -1; }
+    char *body = nl + 1;
+    long size = (char *)bytes + len - body;
+    rows = 0;
+    for (long i = 0; i < size; i++) rows += body[i] == '\n';
+    rc = rows != n || sy_sha256_hex(body, size, dig) ||
+        cx_fmt(head, sizeof head, "SPAN_PLAN2\t%s\t%s\t%s\tunits=%d\t%s\n",
+               tree, ape, target, n, dig) ||
+        strlen(head) != (size_t)(body - (char *)bytes) ||
+        memcmp(head, bytes, strlen(head));
+    free(bytes);
+    if (rc) return -1;
+    *count = n;
+    return 0;
+}
+
+static int refresh_weights(const char *dir, const char *pin, const char *full,
+                           const unsigned char *bytes, int64_t len) {
+    int counts[TARGETS];
+    char tree[65], ape[65];
+    for (int t = 0; t < TARGETS; t++) {
+        if (observed_plan(dir, t, full, tree, ape, &counts[t])) {
+            fprintf(stderr, "SPAN_MANIFESTS REFUSE census-receipt target=%s\n", targets[t]);
+            return -1;
+        }
+    }
+    np_buf wire = {0};
+    np_puts(&wire, pin);
+    const char *cursor = (const char *)bytes, *end = cursor + len;
+    while (cursor < end) {
+        const char *nl = memchr(cursor, '\n', (size_t)(end - cursor));
+        if (!nl) { free(wire.p); return -1; }
+        size_t n = (size_t)(nl - cursor + 1);
+        long off, field;
+        int count_row = !tx_field(cursor, (long)n - 1, '\t', 1, &off, &field) &&
+                        field == 14 && !memcmp(cursor + off, "@closure-units", 14);
+        if (!count_row && (n < strlen(pin_prefix) || memcmp(cursor, pin_prefix, strlen(pin_prefix))))
+            np_put(&wire, cursor, n);
+        cursor = nl + 1;
+    }
+    for (int t = 0; t < TARGETS; t++) {
+        char row[96];
+        if (cx_fmt(row, sizeof row, "%s\t@closure-units\t%d\n", targets[t], counts[t])) {
+            free(wire.p);
+            return -1;
+        }
+        np_puts(&wire, row);
+    }
+    int rc = sy_write_atomic(weights_path, wire.p, (long)wire.n, 0644);
+    free(wire.p);
+    return rc;
+}
 
 static int target_index(const char *s) {
     for (int i = 0; i < TARGETS; i++) if (tx_eqz(s, targets[i])) return i;
@@ -86,9 +188,9 @@ static int manifest(int t, int part, np_buf *inputs) {
 }
 
 static int layout(int t, np_buf *ranges, np_buf *inputs) {
-    if (closure[t] != units_count || !defaults[t]) return -1;
+    if (!closure[t] || !defaults[t]) return -1;
     int part = 0, start = 0, failed = 0;
-    while (start < units_count) {
+    while (start < closure[t]) {
         if (part == MAX_UNITS) return -1;
         int stop = start, ms = 0;
         do {
@@ -98,7 +200,7 @@ static int layout(int t, np_buf *ranges, np_buf *inputs) {
             if (ms + next > SHARD_MS) break;
             ms += next;
             stop++;
-        } while (stop < units_count);
+        } while (stop < closure[t]);
         char row[160];
         if (stop <= start || cx_fmt(row, sizeof row, "%s\t%d\t%d\t%d\t%d\n", targets[t], part, start, stop, ms)) return -1;
         np_puts(ranges, row);
@@ -114,7 +216,7 @@ static int layout(int t, np_buf *ranges, np_buf *inputs) {
             failed++;
         }
     }
-    printf("SPAN_LAYOUT\ttarget=%s\tparts=%d\tunits=%d\n", targets[t], part, units_count);
+    printf("SPAN_LAYOUT\ttarget=%s\tparts=%d\tunits=%d\n", targets[t], part, closure[t]);
     return failed;
 }
 
@@ -144,13 +246,30 @@ static int product_inputs(const char *path, np_buf *rows) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || (!tx_eqz(argv[1], "--write") && !tx_eqz(argv[1], "--check"))) {
-        fprintf(stderr, "usage: span-manifests --write|--check\n");
+    int refreshing = argc == 4 && tx_eqz(argv[1], "--write") && tx_eqz(argv[2], "--receipts");
+    if (!refreshing && (argc != 2 || (!tx_eqz(argv[1], "--write") && !tx_eqz(argv[1], "--check")))) {
+        fprintf(stderr, "usage: span-manifests --write [--receipts DIR]|--check\n");
         return 2;
     }
     unsigned char *data = 0;
     int64_t len = 0;
-    if (sy_read_file("tests/span-unit-times.tsv", &data, &len, 1 << 20) || load_weights((char *)data, len)) {
+    char current[65], full[65], pin[100];
+    if (roots_digest(current, full) || cx_fmt(pin, sizeof pin, "%s%s\n", pin_prefix, current) ||
+        sy_read_file(weights_path, &data, &len, 1 << 20)) {
+        fprintf(stderr, "SPAN_MANIFESTS REFUSE roots-pin-input\n");
+        return 2;
+    }
+    if (refreshing) {
+        int rc = refresh_weights(argv[3], pin, full, data, len);
+        free(data);
+        if (rc || sy_read_file(weights_path, &data, &len, 1 << 20)) return 2;
+    }
+    if (len < (int64_t)strlen(pin) || memcmp(data, pin, strlen(pin))) {
+        fprintf(stderr, "SPAN_MANIFESTS DRIFT reason=closure-roots-changed current=%s; run six --observe then --write --receipts DIR\n", current);
+        free(data);
+        return 1;
+    }
+    if (load_weights((char *)data, len)) {
         fprintf(stderr, "SPAN_MANIFESTS REFUSE invalid unit weights\n");
         free(data);
         return 2;

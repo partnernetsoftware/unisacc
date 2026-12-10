@@ -1,6 +1,7 @@
 /* Candidate object preflight for the same root closure used by whole-front.
  * --prepare ROOT APE NEW_OUT TARGET writes an input, not a verdict.
  * ROOT APE NEW_OUT TARGET PART PLAN_DIR checks one disjoint shard.
+ * --observe ROOT APE NEW_OUT TARGET measures the full plan for a facts refresh.
  */
 #pragma unisa use cxlib.chainfacts
 #pragma unisa use cxlib.netpack
@@ -69,6 +70,25 @@ static int parse_plan(char *body, size_t len) {
         row = line + 1;
     }
     return n >= nr ? n : -1;
+}
+
+static int roots_present(const char *target, int count) {
+    int nr = cf_root_count();
+    if (count < nr) return 0;
+    for (int i = 0; i < nr; i++) {
+        char joined[4400], physical[4400];
+        if (cx_fmt(joined, sizeof joined, "%s/%s", root, cf_root_source_for(i, target)) ||
+            !realpath(joined, physical)) return 0;
+        int found = 0;
+        for (int j = 0; j < count; j++)
+            found += tx_eqz(units[j], joined) || tx_eqz(units[j], physical);
+        if (found != 1) {
+            fprintf(stderr, "SPAN_ROOT_COVERAGE\ttarget=%s\tunit=%s\tfound=%d\n",
+                    target, cf_root_source_for(i, target), found);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static int expected_units(const char *target) {
@@ -153,9 +173,9 @@ static int header(char out[256], const char *target, const char *body, size_t le
                   tree, compiler, target, units_count, digest);
 }
 
-static int prepare(const char *target, const char *publish) {
+static int prepare(const char *target, const char *publish, int observing) {
     char tree[65], compiler[65];
-    int expected = expected_units(target);
+    int expected = observing ? 0 : expected_units(target);
     if (expected < 0) return refuse("missing independent closure count");
     if (identity(tree, compiler)) return refuse("plan source identity unavailable");
     np_result r = {0};
@@ -168,11 +188,17 @@ static int prepare(const char *target, const char *publish) {
         return refuse("plan validation copy");
     }
     int n = parse_plan(probe, r.outn);
+    int complete = roots_present(target, n);
     free(probe);
-    if (n != expected) { np_free(&r); return refuse("candidate closure count mismatch"); }
+    if (!complete) { np_free(&r); return refuse("candidate plan missing routed root"); }
+    if (!observing && n != expected) {
+        fprintf(stderr, "SPAN_CLOSURE_COUNT\ttarget=%s\tactual=%d\texpected=%d\n", target, n, expected);
+        np_free(&r);
+        return refuse("candidate closure count mismatch");
+    }
     char after[65], again[65], file[4400], head[256];
     if (identity(after, again) || !tx_eqz(tree, after) || !tx_eqz(compiler, again) ||
-        header(head, target, r.out, r.outn, tree, compiler, expected) ||
+        header(head, target, r.out, r.outn, tree, compiler, n) ||
         cx_fmt(file, sizeof file, "%s/plan.tsv", output)) {
         np_free(&r);
         return refuse("plan source identity changed");
@@ -184,6 +210,13 @@ static int prepare(const char *target, const char *publish) {
     free(wire.p);
     np_free(&r);
     if (rc || sy_remove_all(temp_env + 7)) return refuse("plan publish");
+    if (observing) {
+        char facts[4400], sha[65];
+        if (cx_fmt(facts, sizeof facts, "%s/build/chain-facts.tsv", root) || file_sha(facts, sha))
+            return refuse("observation facts unavailable");
+        printf("SPAN_CENSUS_V1\t%s\t%d\t%s\t%s\t%s\n", target, n, sha, tree, compiler);
+        return 0;
+    }
     if (publish && (sy_rename(output, publish) || cx_fmt(file, sizeof file, "%s/plan.tsv", publish)))
         return refuse("plan cache publish");
     printf("SPAN_PLAN\tPREPARED\ttarget=%s\troots=%d\tunits=%d\ttree=%s\tape=%s\tpath=%s\n",
@@ -299,11 +332,12 @@ int main(int argc, char **argv) {
     if (argc == 4 && tx_eqz(argv[1], "--fingerprint")) return fingerprint(argv[2], argv[3]);
     const char *targets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
     const char *publish = argc == 7 && tx_eqz(argv[1], "--prepare-cache") ? argv[6] : 0;
-    int preparing = publish || (argc == 6 && tx_eqz(argv[1], "--prepare"));
+    int observing = argc == 6 && tx_eqz(argv[1], "--observe");
+    int preparing = observing || publish || (argc == 6 && tx_eqz(argv[1], "--prepare"));
     if (preparing) argv++;
     if ((!preparing && argc != 7) || !realpath(argv[1], root) || !realpath(argv[2], ape) ||
         argv[3][0] != '/')
-        return refuse("usage --prepare ROOT APE NEW_OUT TARGET | ROOT APE NEW_OUT TARGET PART PLAN_DIR");
+        return refuse("usage --prepare|--observe ROOT APE NEW_OUT TARGET | ROOT APE NEW_OUT TARGET PART PLAN_DIR");
     int valid = 0;
     for (int i = 0; i < 6; i++) valid |= tx_eqz(argv[4], targets[i]);
     if (!valid) return refuse("target");
@@ -316,8 +350,9 @@ int main(int argc, char **argv) {
             unsigned char *cached = read_plan(publish, argv[4], &body, &len);
             if (!cached) return refuse("plan cache identity mismatch");
             int count = parse_plan(body, len);
+            int complete = roots_present(argv[4], count);
             free(cached);
-            if (count < 1) return refuse("invalid cached plan");
+            if (!complete) return refuse("invalid cached plan");
             printf("SPAN_PLAN\tPREPARED\ttarget=%s\tunits=%d\tcache=reused\tpath=%s/plan.tsv\n",
                    argv[4], count, publish);
             return 0;
@@ -325,7 +360,7 @@ int main(int argc, char **argv) {
     }
     if (preparing) {
         if (new_output(argv[3])) return 2;
-        int rc = prepare(argv[4], publish);
+        int rc = prepare(argv[4], publish, observing);
         if (rc) sy_remove_all(output);
         return rc;
     }
@@ -335,7 +370,7 @@ int main(int argc, char **argv) {
     unsigned char *wire = read_plan(argv[6], argv[4], &body, &len);
     if (!wire) return refuse("prepared plan identity mismatch or unavailable");
     int n = parse_plan(body, len);
-    if (n < 1) { free(wire); return refuse("invalid candidate unit plan"); }
+    if (!roots_present(argv[4], n)) { free(wire); return refuse("invalid candidate unit plan"); }
     char *end;
     long part = strtol(argv[5], &end, 10);
     int first, last;
