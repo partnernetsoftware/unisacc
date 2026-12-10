@@ -7,6 +7,7 @@
 #define _XOPEN_SOURCE 700
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <signal.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -391,10 +392,26 @@ static int save_status(const char *path, int status) {
 
 int main(int argc, char **argv) {
     const char *status_path = NULL;
-    int first = 1, status = 0;
-    if (argc > 2 && !strcmp(argv[first], "--status")) {
-        status_path = argv[first + 1]; first += 2;
+    int first = 1, status = 0, want_bg = 0;
+    while (first < argc) {
+        if (argc > first + 1 && !strcmp(argv[first], "--status")) {
+            status_path = argv[first + 1]; first += 2;
+        } else if (!strcmp(argv[first], "--bg")) {
+            want_bg = 1; first += 1;
+        } else {
+            break;
+        }
     }
+    const char *prio_env = getenv("UNISACC_BOUND_PRIORITY");
+    if (prio_env && *prio_env && strcmp(prio_env, "BG") != 0 && strcmp(prio_env, "P0") != 0) {
+        fprintf(stderr, "bound: bad UNISACC_BOUND_PRIORITY=%s, expected BG or P0\n", prio_env);
+        return 2;
+    }
+    const char *prio_locked = getenv("UNISACC_BOUND_PRIO_LOCKED");
+    int is_outer = (!prio_locked || !*prio_locked);
+    int explicit_p0 = (prio_env && !strcmp(prio_env, "P0"));
+    int do_lower = is_outer && (want_bg || (prio_env && !strcmp(prio_env, "BG")));
+    int set_locked = is_outer && (do_lower || explicit_p0);
     if (argc < first + 2 || !argv[first][0]) goto usage;
     int sec = bg_seconds(argv[first]);
     if (sec < 1) goto usage;
@@ -454,6 +471,16 @@ int main(int argc, char **argv) {
     if (!child) {
         signal(SIGTERM, SIG_DFL); signal(SIGINT, SIG_DFL); signal(SIGHUP, SIG_DFL);
         if (setsid() < 0) { perror("bound: setsid"); _exit(127); }
+        if (set_locked) (void)setenv("UNISACC_BOUND_PRIO_LOCKED", "1", 1);
+        if (do_lower) {
+            errno = 0;
+            int cur = getpriority(PRIO_PROCESS, 0);
+            if (errno != 0 || cur < 19) {
+                if (setpriority(PRIO_PROCESS, 0, 19) < 0 && errno != EACCES && errno != EPERM) {
+                    perror("bound: setpriority");
+                }
+            }
+        }
         execvp(argv[first + 1], argv + first + 1);
         perror("bound: exec"); _exit(127);
     }
@@ -491,6 +518,6 @@ int main(int argc, char **argv) {
     if (interrupted) return interrupted;
     return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 2;
 usage:
-    fprintf(stderr, "usage: bound [--status FILE] SECONDS(1..95) COMMAND [ARG...]\n");
+    fprintf(stderr, "usage: bound [--bg] [--status FILE] SECONDS(1..95) COMMAND [ARG...]\n");
     return 2;
 }

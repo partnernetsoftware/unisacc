@@ -1,0 +1,97 @@
+/* tools/check-bound-nice.cx -- S1 check: bound never lowers by default; explicit --bg or UNISACC_BOUND_PRIORITY=BG lowers to 19; whitelist BG/P0; inner bound preserves outer priority. */
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use text.text
+
+static int trim_int(const char *s) {
+    int i = 0, neg = 0, v = 0;
+    while (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') i++;
+    if (s[i] == '-') { neg = 1; i++; }
+    if (s[i] < '0' || s[i] > '9') return -999;
+    while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; }
+    return neg ? -v : v;
+}
+
+int main(void) {
+    char out[512];
+    int cut = 0, pass = 0, fail = 0;
+
+    char *avp[] = {(char *)"/bin/sh", (char *)"-c", (char *)"ps -o ni= -p $$", 0};
+    sy_run(avp, out, sizeof out, &cut);
+    int parent_ni = trim_int(out);
+    if (parent_ni >= 19) {
+        sy_printf("UNMEASURED\tparent_ni=%d\treason=parent-already-nice-19\n", parent_ni);
+        return 0;
+    }
+
+    /* c1: default bound (no --bg, no env) keeps parent NI */
+    char *av1[] = {(char *)"/bin/sh", (char *)"-c", (char *)"unset UNISACC_BOUND_PRIORITY UNISACC_BOUND_PRIO_LOCKED; tools/bound 10 sh -c 'ps -o ni= -p $$'", 0};
+    int rc1 = sy_run(av1, out, sizeof out, &cut);
+    int ni1 = trim_int(out);
+    if (rc1 == 0 && ni1 == parent_ni) {
+        sy_printf("PASS\tc1_default_keeps_parent_ni\tni=%d\tparent=%d\n", ni1, parent_ni); pass++;
+    } else {
+        sy_printf("FAIL\tc1_default_keeps_parent_ni\trc=%d\tni=%d\tparent=%d\n", rc1, ni1, parent_ni); fail++;
+    }
+
+    /* c2: explicit --bg flag lowers child to NI 19 */
+    char *av2[] = {(char *)"/bin/sh", (char *)"-c", (char *)"unset UNISACC_BOUND_PRIORITY UNISACC_BOUND_PRIO_LOCKED; tools/bound --bg 10 sh -c 'ps -o ni= -p $$'", 0};
+    int rc2 = sy_run(av2, out, sizeof out, &cut);
+    int ni2 = trim_int(out);
+    if (rc2 == 0 && ni2 == 19) {
+        sy_printf("PASS\tc2_bg_flag_lowers_to_19\tni=%d\n", ni2); pass++;
+    } else {
+        sy_printf("FAIL\tc2_bg_flag_lowers_to_19\trc=%d\tni=%d\n", rc2, ni2); fail++;
+    }
+
+    /* c3: UNISACC_BOUND_PRIORITY=BG lowers child to NI 19 */
+    char *av3[] = {(char *)"/bin/sh", (char *)"-c", (char *)"unset UNISACC_BOUND_PRIO_LOCKED; UNISACC_BOUND_PRIORITY=BG tools/bound 10 sh -c 'ps -o ni= -p $$'", 0};
+    int rc3 = sy_run(av3, out, sizeof out, &cut);
+    int ni3 = trim_int(out);
+    if (rc3 == 0 && ni3 == 19) {
+        sy_printf("PASS\tc3_env_bg_lowers_to_19\tni=%d\n", ni3); pass++;
+    } else {
+        sy_printf("FAIL\tc3_env_bg_lowers_to_19\trc=%d\tni=%d\n", rc3, ni3); fail++;
+    }
+
+    /* c4: unknown UNISACC_BOUND_PRIORITY value is refused with rc=2 */
+    char *av4[] = {(char *)"/bin/sh", (char *)"-c", (char *)"unset UNISACC_BOUND_PRIO_LOCKED; UNISACC_BOUND_PRIORITY=zzz tools/bound 10 sh -c 'echo ok' 2>&1", 0};
+    int rc4 = sy_run(av4, out, sizeof out, &cut);
+    if (rc4 == 2 && tx_find(out, tx_len(out, sizeof out - 1), "bad UNISACC_BOUND_PRIORITY", 26) >= 0) {
+        sy_printf("PASS\tc4_unknown_priority_refused\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc4_unknown_priority_refused\trc=%d\tout=%s\n", rc4, out); fail++;
+    }
+
+    /* c5: outer P0 + inner --bg keeps parent NI */
+    char *av5[] = {(char *)"/bin/sh", (char *)"-c", (char *)"unset UNISACC_BOUND_PRIO_LOCKED; UNISACC_BOUND_PRIORITY=P0 tools/bound 10 tools/bound --bg 8 sh -c 'ps -o ni= -p $$'", 0};
+    int rc5 = sy_run(av5, out, sizeof out, &cut);
+    int ni5 = trim_int(out);
+    if (rc5 == 0 && ni5 == parent_ni) {
+        sy_printf("PASS\tc5_outer_p0_inner_bg_keeps_parent_ni\tni=%d\tparent=%d\n", ni5, parent_ni); pass++;
+    } else {
+        sy_printf("FAIL\tc5_outer_p0_inner_bg_keeps_parent_ni\trc=%d\tni=%d\tparent=%d\n", rc5, ni5, parent_ni); fail++;
+    }
+
+    /* c6: outer default bound + inner --bg lowers to 19 */
+    char *av6[] = {(char *)"/bin/sh", (char *)"-c", (char *)"unset UNISACC_BOUND_PRIORITY UNISACC_BOUND_PRIO_LOCKED; tools/bound 10 tools/bound --bg 8 sh -c 'ps -o ni= -p $$'", 0};
+    int rc6 = sy_run(av6, out, sizeof out, &cut);
+    int ni6 = trim_int(out);
+    if (rc6 == 0 && ni6 == 19) {
+        sy_printf("PASS\tc6_outer_default_inner_bg_lowers_to_19\tni=%d\n", ni6); pass++;
+    } else {
+        sy_printf("FAIL\tc6_outer_default_inner_bg_lowers_to_19\trc=%d\tni=%d\n", rc6, ni6); fail++;
+    }
+
+    /* c7: default bound env has no UNISACC_BOUND_PRIO_LOCKED */
+    char *av7[] = {(char *)"/bin/sh", (char *)"-c", (char *)"unset UNISACC_BOUND_PRIORITY UNISACC_BOUND_PRIO_LOCKED; tools/bound 10 sh -c 'test -z \"${UNISACC_BOUND_PRIO_LOCKED:-}\"'", 0};
+    int rc7 = sy_run(av7, out, sizeof out, &cut);
+    if (rc7 == 0) {
+        sy_printf("PASS\tc7_default_bound_has_no_locked_env\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc7_default_bound_has_no_locked_env\trc=%d\n", rc7); fail++;
+    }
+
+    sy_printf("CHECK_BOUND_NICE\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}
