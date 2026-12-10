@@ -1,0 +1,250 @@
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use text.num
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+/* tools/disk-roots.cx -- validate policy table build/disk-roots.tsv and emit
+ * read-only one-level du reports under ~/.cache/unisacc/disk/. Deletes nothing.
+ * Check: tools/check-disk-roots.cx. */
+
+static const char *DR_DEFAULT = "build/disk-roots.tsv";
+static const char *DR_HDR = "root\towner\treclaim_rule\tcap_gb\tmay_reclaim_without_asking";
+static const char *DR_RPT_HDR = "root\towner\treclaim_rule\tcap_gb\tmay_reclaim_without_asking\tbytes\tgb";
+
+static int split_cols(const char *line, long len, const char **f, long *w, int maxf) {
+    int n = 0; long p = 0;
+    while (n < maxf) {
+        long s = p;
+        while (p < len && line[p] != '\t') p++;
+        f[n] = line + s;
+        w[n] = p - s;
+        n++;
+        if (p >= len) break;
+        p++;
+    }
+    return n;
+}
+
+static int is_nonneg_int(const char *s, long n) {
+    if (n <= 0) return 0;
+    for (long i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+    }
+    return 1;
+}
+
+static int expand_tilde(const char *src, long sn, char *dst, long cap) {
+    if (sn >= 2 && src[0] == '~' && src[1] == '/') {
+        const char *home = sy_env("HOME");
+        if (!home || !home[0]) return -1;
+        char rest[512];
+        tx_copy(rest, sizeof rest, src + 1, sn - 1 < 511 ? sn - 1 : 511);
+        return cx_fmt(dst, (size_t)cap, "%s%s", home, rest) ? -1 : 0;
+    }
+    tx_copy(dst, (size_t)cap, src, sn < cap - 1 ? sn : cap - 1);
+    return 0;
+}
+
+static long sh_num_cmd(const char *cmd, int timeout_s) {
+    char *av[] = { (char *)"sh", (char *)"-c", (char *)cmd, 0 };
+    char *o = 0; size_t n = 0;
+    int rc = cx_runv_timeout(av, timeout_s, &o, &n);
+    long v = (rc == 0 && o && n > 0) ? tx_atol(o) : -1;
+    if (o) mm_free(o);
+    return v;
+}
+
+static long du_bytes_one(const char *path) {
+    if (!path || !path[0] || sy_exists(path) != 1) return -1;
+    char cmd[1024];
+    if (cx_fmt(cmd, sizeof cmd, "du -sB1 '%s' 2>/dev/null | cut -f1", path)) return -1;
+    return sh_num_cmd(cmd, 30);
+}
+
+static long df_used_root(void) {
+    return sh_num_cmd("df -B1 --output=used / 2>/dev/null | tail -n 1 | tr -d ' \\t\\n'", 10);
+}
+
+static int default_report_path(char *dst, long cap) {
+    const char *home = sy_env("HOME");
+    if (!home || !home[0]) return -1;
+    char dir[512];
+    if (cx_fmt(dir, sizeof dir, "%s/.cache/unisacc/disk", home)) return -1;
+    (void)sy_mkdir_all(dir, 0755);
+    char *av[] = { (char *)"sh", (char *)"-c", (char *)"date +%Y-%m-%d", 0 };
+    char *o = 0; size_t n = 0;
+    int rc = cx_runv_timeout(av, 10, &o, &n);
+    char day[32];
+    if (rc == 0 && o && n >= 10) { tx_copy(day, sizeof day, o, 10); }
+    else { tx_copy(day, sizeof day, "unknown", 7); }
+    if (o) mm_free(o);
+    return cx_fmt(dst, (size_t)cap, "%s/disk-roots-%s.tsv", dir, day) ? -1 : 0;
+}
+
+static int validate_table(const char *buf, long n, int *out_rows) {
+    long p = 0;
+    int line_no = 0, rows = 0;
+    char seen[64][256];
+    int nseen = 0;
+    while (p < n) {
+        long s = p;
+        while (p < n && buf[p] != '\n') p++;
+        long e = p;
+        if (p < n && buf[p] == '\n') p++;
+        if (e <= s) continue;
+        line_no++;
+        if (line_no == 1) {
+            long hl = tx_len(DR_HDR, 256);
+            if (e - s != hl || tx_find(buf + s, hl, DR_HDR, hl) != 0) {
+                sy_eprintf("REFUSE disk-roots: bad-header\n");
+                sy_printf("REFUSE disk-roots: bad-header\n");
+                return 2;
+            }
+            continue;
+        }
+        const char *f[8]; long w[8];
+        int nf = split_cols(buf + s, e - s, f, w, 8);
+        if (nf != 5) {
+            sy_eprintf("REFUSE disk-roots: bad-cols line=%d cols=%d\n", line_no, nf);
+            sy_printf("REFUSE disk-roots: bad-cols line=%d cols=%d\n", line_no, nf);
+            return 2;
+        }
+        if (w[0] <= 0 || w[1] <= 0 || w[2] <= 0) {
+            sy_eprintf("REFUSE disk-roots: empty-field line=%d\n", line_no);
+            sy_printf("REFUSE disk-roots: empty-field line=%d\n", line_no);
+            return 2;
+        }
+        if (!is_nonneg_int(f[3], w[3])) {
+            sy_eprintf("REFUSE disk-roots: bad-cap-gb line=%d\n", line_no);
+            sy_printf("REFUSE disk-roots: bad-cap-gb line=%d\n", line_no);
+            return 2;
+        }
+        if (!((w[4] == 3 && tx_find(f[4], 3, "yes", 3) == 0) || (w[4] == 2 && tx_find(f[4], 2, "no", 2) == 0))) {
+            sy_eprintf("REFUSE disk-roots: bad-may-reclaim line=%d\n", line_no);
+            sy_printf("REFUSE disk-roots: bad-may-reclaim line=%d\n", line_no);
+            return 2;
+        }
+        char rbuf[256];
+        tx_copy(rbuf, sizeof rbuf, f[0], w[0] < 255 ? w[0] : 255);
+        for (int i = 0; i < nseen; i++) {
+            if (tx_eqz(seen[i], rbuf)) {
+                sy_eprintf("REFUSE disk-roots: duplicate-root root=%s\n", rbuf);
+                sy_printf("REFUSE disk-roots: duplicate-root root=%s\n", rbuf);
+                return 2;
+            }
+        }
+        if (nseen < 64) {
+            tx_copy(seen[nseen], sizeof seen[nseen], rbuf, tx_len(rbuf, 255));
+            nseen++;
+        }
+        rows++;
+    }
+    if (rows <= 0) {
+        sy_eprintf("REFUSE disk-roots: empty-table\n");
+        sy_printf("REFUSE disk-roots: empty-table\n");
+        return 2;
+    }
+    *out_rows = rows;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int mode_check = 0, mode_measure = 0;
+    const char *file = DR_DEFAULT;
+    const char *out_file = 0;
+    for (int i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--check")) mode_check = 1;
+        else if (tx_eqz(argv[i], "--measure")) mode_measure = 1;
+        else if (tx_eqz(argv[i], "--file") && i + 1 < argc) file = argv[++i];
+        else if (tx_eqz(argv[i], "--out") && i + 1 < argc) out_file = argv[++i];
+        else { sy_eprintf("REFUSE disk-roots: usage --check|--measure [--file P] [--out P]\n"); return 2; }
+    }
+    if (mode_check == mode_measure) {
+        sy_eprintf("REFUSE disk-roots: usage --check|--measure [--file P] [--out P]\n");
+        return 2;
+    }
+    size_t n = 0;
+    char *buf = cx_read(file, &n);
+    if (!buf || n == 0) {
+        if (buf) mm_free(buf);
+        sy_eprintf("REFUSE disk-roots: unreadable %s\n", file);
+        return 2;
+    }
+    int rows = 0;
+    int vrc = validate_table(buf, (long)n, &rows);
+    if (vrc != 0) { mm_free(buf); return vrc; }
+    if (mode_check) {
+        mm_free(buf);
+        sy_printf("DISK_ROOTS\tstatus=OK\trows=%d\n", rows);
+        return 0;
+    }
+    char def_out[640];
+    if (!out_file) {
+        if (default_report_path(def_out, sizeof def_out) != 0) {
+            mm_free(buf);
+            sy_eprintf("REFUSE disk-roots: cannot resolve report path\n");
+            return 2;
+        }
+        out_file = def_out;
+    }
+    char *obuf = (char *)mm_alloc(65536);
+    if (!obuf) { mm_free(buf); return 2; }
+    long olen = 0;
+    long hl = tx_len(DR_RPT_HDR, 256);
+    mm_copy(obuf + olen, 65536 - olen, DR_RPT_HDR, hl); olen += hl; obuf[olen++] = '\n';
+    long p = 0; int lno = 0, measured = 0;
+    long total_bytes = 0;
+    while (p < (long)n) {
+        long s = p;
+        while (p < (long)n && buf[p] != '\n') p++;
+        long e = p;
+        if (p < (long)n && buf[p] == '\n') p++;
+        if (e <= s) continue;
+        lno++;
+        if (lno == 1) continue;
+        const char *f[8]; long w[8];
+        (void)split_cols(buf + s, e - s, f, w, 8);
+        char exp[512], bbuf[64], gbuf[64], line[1024];
+        tx_copy(bbuf, sizeof bbuf, "UNMEASURED", 10);
+        tx_copy(gbuf, sizeof gbuf, "UNMEASURED", 10);
+        if (tx_find(f[0], w[0], "*", 1) < 0 && expand_tilde(f[0], w[0], exp, sizeof exp) == 0) {
+            long bytes = du_bytes_one(exp);
+            if (bytes >= 0) {
+                long tenths = (bytes * 10 + 536870912L) / 1073741824L;
+                cx_fmt(bbuf, sizeof bbuf, "%ld", bytes);
+                cx_fmt(gbuf, sizeof gbuf, "%ld.%ld", tenths / 10, tenths % 10);
+                total_bytes += bytes;
+                measured++;
+            }
+        }
+        char c0[256], c1[64], c2[256], c3[32], c4[16];
+        tx_copy(c0, sizeof c0, f[0], w[0] < 255 ? w[0] : 255);
+        tx_copy(c1, sizeof c1, f[1], w[1] < 63 ? w[1] : 63);
+        tx_copy(c2, sizeof c2, f[2], w[2] < 255 ? w[2] : 255);
+        tx_copy(c3, sizeof c3, f[3], w[3] < 31 ? w[3] : 31);
+        tx_copy(c4, sizeof c4, f[4], w[4] < 15 ? w[4] : 15);
+        sy_printf("DISK_ROOT\troot=%s\tbytes=%s\tgb=%s\tcap_gb=%s\tmay_reclaim=%s\n", c0, bbuf, gbuf, c3, c4);
+        if (!cx_fmt(line, sizeof line, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c0, c1, c2, c3, c4, bbuf, gbuf)) {
+            long ll = tx_len(line, sizeof line);
+            if (olen + ll < 65535) { mm_copy(obuf + olen, 65536 - olen, line, ll); olen += ll; }
+        }
+    }
+    obuf[olen] = 0;
+    if (cx_write(out_file, obuf, (size_t)olen) != 0) {
+        mm_free(obuf); mm_free(buf);
+        sy_eprintf("REFUSE disk-roots: write-failed %s\n", out_file);
+        return 2;
+    }
+    long df_used = df_used_root();
+    long uncovered = (df_used > total_bytes) ? (df_used - total_bytes) : 0;
+    sy_printf("DISK_ROOTS_SUMMARY\trows=%d\tmeasured=%d\ttotal_bytes=%ld\tdf_used_bytes=%ld\tuncovered_bytes=%ld\treport=%s\n",
+              rows, measured, total_bytes, df_used, uncovered, out_file);
+    mm_free(obuf);
+    mm_free(buf);
+    return 0;
+}

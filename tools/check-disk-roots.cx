@@ -1,0 +1,140 @@
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+/* tools/check-disk-roots.cx -- verifies build/disk-roots.tsv policy schema and tools/disk-roots.cx. */
+
+static int dr_exec(char **av, char *out, long cap) {
+    char *o = 0; size_t n = 0;
+    int rc = cx_runv_timeout(av, 30, &o, &n);
+    if (out && cap > 0) {
+        long m = (long)n < cap - 1 ? (long)n : cap - 1;
+        if (m > 0 && o) mm_copy(out, cap, o, m);
+        out[m > 0 ? m : 0] = 0;
+    }
+    if (o) mm_free(o);
+    return rc;
+}
+
+int main(void) {
+    int pass = 0, fail = 0;
+    char td[256], out[2048];
+    if (sy_mkdtemp(sy_tmpdir(), "ck-disk-roots-", td, sizeof td) != 0) {
+        sy_printf("FAIL\tmkdtemp\n");
+        return 2;
+    }
+
+    /* c1: repo build/disk-roots.tsv passes --check */
+    {
+        char *av[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/disk-roots.cx", (char *)"--check", 0 };
+        int rc = dr_exec(av, out, sizeof out);
+        if (rc == 0 && tx_find(out, tx_len(out, sizeof out), "DISK_ROOTS\tstatus=OK", 20) >= 0) {
+            sy_printf("PASS\tc1_repo_table_valid\n"); pass++;
+        } else {
+            sy_printf("FAIL\tc1_repo_table_valid\trc=%d\t%s\n", rc, out); fail++;
+        }
+    }
+
+    /* c2: refuse bad column count (4 cols) */
+    {
+        char f[320]; cx_fmt(f, sizeof f, "%s/bad-cols.tsv", td);
+        const char *b = "root\towner\treclaim_rule\tcap_gb\tmay_reclaim_without_asking\n/tmp/a\tu\tr\t1\n";
+        cx_write(f, b, (size_t)tx_len(b, 512));
+        char *av[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/disk-roots.cx", (char *)"--check", (char *)"--file", f, 0 };
+        int rc = dr_exec(av, out, sizeof out);
+        if (rc == 2 && tx_find(out, tx_len(out, sizeof out), "bad-cols", 8) >= 0) {
+            sy_printf("PASS\tc2_refuse_bad_cols\n"); pass++;
+        } else {
+            sy_printf("FAIL\tc2_refuse_bad_cols\trc=%d\t%s\n", rc, out); fail++;
+        }
+    }
+
+    /* c3: refuse bad may_reclaim_without_asking */
+    {
+        char f[320]; cx_fmt(f, sizeof f, "%s/bad-may.tsv", td);
+        const char *b = "root\towner\treclaim_rule\tcap_gb\tmay_reclaim_without_asking\n/tmp/a\tu\tr\t1\tmaybe\n";
+        cx_write(f, b, (size_t)tx_len(b, 512));
+        char *av[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/disk-roots.cx", (char *)"--check", (char *)"--file", f, 0 };
+        int rc = dr_exec(av, out, sizeof out);
+        if (rc == 2 && tx_find(out, tx_len(out, sizeof out), "bad-may-reclaim", 15) >= 0) {
+            sy_printf("PASS\tc3_refuse_bad_may_reclaim\n"); pass++;
+        } else {
+            sy_printf("FAIL\tc3_refuse_bad_may_reclaim\trc=%d\t%s\n", rc, out); fail++;
+        }
+    }
+
+    /* c4: refuse duplicate root */
+    {
+        char f[320]; cx_fmt(f, sizeof f, "%s/dup.tsv", td);
+        const char *b = "root\towner\treclaim_rule\tcap_gb\tmay_reclaim_without_asking\n"
+                        "/tmp/a\tu\tr\t1\tyes\n/tmp/a\tu\tr\t2\tno\n";
+        cx_write(f, b, (size_t)tx_len(b, 512));
+        char *av[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/disk-roots.cx", (char *)"--check", (char *)"--file", f, 0 };
+        int rc = dr_exec(av, out, sizeof out);
+        if (rc == 2 && tx_find(out, tx_len(out, sizeof out), "duplicate-root", 14) >= 0) {
+            sy_printf("PASS\tc4_refuse_dup_root\n"); pass++;
+        } else {
+            sy_printf("FAIL\tc4_refuse_dup_root\trc=%d\t%s\n", rc, out); fail++;
+        }
+    }
+
+    /* c5: refuse negative cap_gb */
+    {
+        char f[320]; cx_fmt(f, sizeof f, "%s/neg.tsv", td);
+        const char *b = "root\towner\treclaim_rule\tcap_gb\tmay_reclaim_without_asking\n/tmp/a\tu\tr\t-1\tyes\n";
+        cx_write(f, b, (size_t)tx_len(b, 512));
+        char *av[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/disk-roots.cx", (char *)"--check", (char *)"--file", f, 0 };
+        int rc = dr_exec(av, out, sizeof out);
+        if (rc == 2 && tx_find(out, tx_len(out, sizeof out), "bad-cap-gb", 10) >= 0) {
+            sy_printf("PASS\tc5_refuse_neg_cap\n"); pass++;
+        } else {
+            sy_printf("FAIL\tc5_refuse_neg_cap\trc=%d\t%s\n", rc, out); fail++;
+        }
+    }
+
+    /* c6: --measure writes report under --out, prints DISK_ROOT + DISK_ROOTS_SUMMARY with uncovered_bytes, deletes nothing */
+    {
+        char sub[320], sample[384], tf[320], of[320], body[1024];
+        cx_fmt(sub, sizeof sub, "%s/sample-dir", td);
+        sy_mkdir_all(sub, 0700);
+        cx_fmt(sample, sizeof sample, "%s/keep.txt", sub);
+        cx_write(sample, "hello\n", 6);
+        cx_fmt(tf, sizeof tf, "%s/in.tsv", td);
+        cx_fmt(of, sizeof of, "%s/out.tsv", td);
+        cx_fmt(body, sizeof body, "root\towner\treclaim_rule\tcap_gb\tmay_reclaim_without_asking\n%s\tu\tr\t1\tno\n", sub);
+        cx_write(tf, body, (size_t)tx_len(body, sizeof body));
+        char *av[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/disk-roots.cx", (char *)"--measure", (char *)"--file", tf, (char *)"--out", of, 0 };
+        int rc = dr_exec(av, out, sizeof out);
+        size_t on = 0; char *ob = cx_read(of, &on);
+        int ok = (rc == 0 && sy_exists(sample) == 1 && ob &&
+                  tx_find(out, tx_len(out, sizeof out), "DISK_ROOT\t", 10) >= 0 &&
+                  tx_find(out, tx_len(out, sizeof out), "DISK_ROOTS_SUMMARY\t", 19) >= 0 &&
+                  tx_find(out, tx_len(out, sizeof out), "uncovered_bytes=", 16) >= 0 &&
+                  tx_find(ob, (long)on, "\t0.0\n", 5) >= 0);
+        if (ob) mm_free(ob);
+        if (ok) { sy_printf("PASS\tc6_measure_readonly_report_and_summary\n"); pass++; }
+        else { sy_printf("FAIL\tc6_measure_readonly_report_and_summary\trc=%d\t%s\n", rc, out); fail++; }
+
+        /* c7: --measure without --out writes default report under $HOME/.cache/unisacc/disk/ */
+        {
+            char dcmd[512];
+            cx_fmt(dcmd, sizeof dcmd, "HOME='%s' sh tools/cxbin tools/disk-roots.cx --measure --file '%s' 2>&1", td, tf);
+            char *dav[] = { (char *)"sh", (char *)"-c", dcmd, 0 };
+            int drc = dr_exec(dav, out, sizeof out);
+            if (drc == 0 && tx_find(out, tx_len(out, sizeof out), "/.cache/unisacc/disk/disk-roots-", 32) >= 0) {
+                sy_printf("PASS\tc7_measure_default_report_path\n"); pass++;
+            } else {
+                sy_printf("FAIL\tc7_measure_default_report_path\trc=%d\t%s\n", drc, out); fail++;
+            }
+        }
+    }
+
+    (void)sy_remove_all(td);
+    sy_printf("CHECK_DISK_ROOTS\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}
