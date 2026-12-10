@@ -1,0 +1,85 @@
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use cxlib.ckassert
+
+/* tools/check-ckassert-diag.cx -- verifies ck_eq_i, ck_eq_s, and ck_run_fail_tail in tools/cxlib/ckassert.cx. */
+
+static int run_probe_mode(const char *mode) {
+    if (tx_eqz(mode, "eq_i_pass")) { ck_eq_i(42, 42, "sample.eq_i_ok"); return ck_failures() == 0 ? 0 : 1; }
+    if (tx_eqz(mode, "tail_pass")) { ck_run_fail_tail(1, "sample.tail_ok", 0, "err", 3); return ck_failures() == 0 ? 0 : 1; }
+    if (tx_eqz(mode, "eq_i_fail")) { ck_eq_i(42, 7, "sample.eq_i"); return ck_failures() == 1 ? 0 : 1; }
+    if (tx_eqz(mode, "eq_s_fail")) { ck_eq_s("alpha", "beta", "sample.eq_s"); return ck_failures() == 1 ? 0 : 1; }
+    if (tx_eqz(mode, "eq_s_null")) { ck_eq_s("alpha", 0, "sample.eq_s_null"); return ck_failures() == 1 ? 0 : 1; }
+    if (tx_eqz(mode, "tail_fail")) {
+        const char *msg = "line1\nREFUSE detail=boom\n";
+        ck_run_fail_tail(0, "sample.tail", 2, msg, (size_t)tx_len(msg, 256));
+        return ck_failures() == 1 ? 0 : 1;
+    }
+    if (tx_eqz(mode, "tail_empty")) {
+        ck_run_fail_tail(0, "sample.tail_empty", 1, 0, 0);
+        return ck_failures() == 1 ? 0 : 1;
+    }
+    return 2;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && tx_eqz(argv[1], "--probe")) return run_probe_mode(argv[2]);
+
+    int pass = 0, fail = 0;
+    /* Direct PASS paths keep counters and PASS format */
+    int ok_c = 0, fail_c = 0;
+    ca_bind(&ok_c, &fail_c);
+    ck_eq_i(10, 10, "c1_eq_i_pass");
+    ck_eq_s("ok", "ok", "c2_eq_s_pass");
+    ck_run_fail_tail(1, "c3_tail_pass", 0, "ignored", 7);
+    if (ok_c == 3 && fail_c == 0 && ck_assertions() == 3 && ck_failures() == 0) {
+        sy_printf("PASS\tc4_counters_after_pass\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc4_counters_after_pass\tok=%d\tfail=%d\n", ok_c, fail_c); fail++;
+    }
+    pass += 3;
+
+    /* Probe PASS and FAIL paths to verify exact PASS text (single line) and FAIL diagnostics */
+    const char *modes[7] = { "eq_i_pass", "tail_pass", "eq_i_fail", "eq_s_fail", "eq_s_null", "tail_fail", "tail_empty" };
+    const char *wants[7] = {
+        "PASS\tsample.eq_i_ok\n",
+        "PASS\tsample.tail_ok\n",
+        "FAIL\tsample.eq_i\texpected=42\tgot=7",
+        "FAIL\tsample.eq_s\texpected=alpha\tgot=beta",
+        "FAIL\tsample.eq_s_null\texpected=alpha\tgot=(null)",
+        "FAIL\tsample.tail\trc=2\terr_tail=line1 REFUSE detail=boom ",
+        "FAIL\tsample.tail_empty\trc=1\terr_tail=(empty)"
+    };
+    const char *names[7] = {
+        "c5a_eq_i_pass_exact_line",
+        "c5b_tail_pass_exact_single_line",
+        "c5_eq_i_fail_prints_expected_got",
+        "c6_eq_s_fail_prints_expected_got",
+        "c7_eq_s_null_prints_null",
+        "c8_tail_fail_prints_rc_and_err_tail",
+        "c9_tail_empty_prints_empty"
+    };
+    for (int i = 0; i < 7; i++) {
+        char *av[] = { (char *)"sh", (char *)"tools/cxbin", (char *)"tools/check-ckassert-diag.cx", (char *)"--probe", (char *)modes[i], 0 };
+        char *o = 0; size_t n = 0;
+        int rc = cx_runv_timeout(av, 30, &o, &n);
+        long wl = tx_len(wants[i], 256);
+        int ok = (rc == 0 && o && tx_find(o, (long)n, wants[i], wl) >= 0);
+        if (i < 2) ok = (ok && tx_find(o, (long)n, "FAIL\t", 5) < 0);
+        if (ok) {
+            sy_printf("PASS\t%s\n", names[i]); pass++;
+        } else {
+            sy_printf("FAIL\t%s\trc=%d\tgot=%s\n", names[i], rc, o ? o : ""); fail++;
+        }
+        if (o) mm_free(o);
+    }
+
+    sy_printf("CHECK_CKASSERT_DIAG\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}
