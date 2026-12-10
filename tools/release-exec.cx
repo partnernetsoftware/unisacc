@@ -1083,6 +1083,24 @@ static const char *prior_compare(const prior_attempt *old,const prior_attempt *c
     return 0;
 }
 
+static const char *prior_candidate_match(const char *id, const prior_attempt *old, int weak,
+                                        const char *strict, long strict_n) {
+    prior_reader candidate={strict,strict_n,0,0,0,{0}};
+    prior_attempt cur={0};
+    const char *difference=0;
+    int failures=0,passed_again=0;
+    while(prior_next(&candidate,id,cand.sha[0],&cur)){
+        if(cur.found&&tx_eqz(cur.row.status,"PASS")&&failures)passed_again=1;
+        if(!cur.found||!tx_eqz(cur.row.status,"FAIL"))continue;
+        if(passed_again)return "prior-flapping";
+        failures++;
+        const char *why=prior_compare(old,&cur,weak);
+        if(!difference)difference=why;
+    }
+    if(!cur.found||!tx_eqz(cur.row.status,"FAIL"))return "candidate-row-not-fail";
+    return difference;
+}
+
 static const char *prior_match(const char *id,const char *sha,const char *published,
                                const char *reason,const char *strict,long strict_n,prior_result *result) {
     int ea,eb,ec,ca,cb,cc;
@@ -1101,24 +1119,13 @@ static const char *prior_match(const char *id,const char *sha,const char *publis
     cx_sha256_hex(bytes,n,digest);
     if(!tx_eqz(digest,result->sha))return "prior-evidence-digest";
     prior_reader reference={bytes,n,0,0,0,{0}};
-    prior_attempt old={0},cur={0};
+    prior_attempt old={0};
     while(prior_next(&reference,id,sha,&old)){}
     if(!old.found||!old.witness)return "prior-row-missing";
     if(!old.bound||!tx_eqz(old.row.candidate,sha)||!tx_eqz(old.raw.candidate,sha))return "prior-sha-mismatch";
     if(!tx_eqz(old.row.status,"FAIL")||!tx_eqz(old.raw.status,"FAIL"))return "prior-status-differs";
     result->weak=prior_weak(&old.raw);
-    prior_reader candidate={strict,strict_n,0,0,0,{0}};
-    const char *difference=0;
-    int failures=0,passed_again=0;
-    while(prior_next(&candidate,id,cand.sha[0],&cur)){
-        if(cur.found&&tx_eqz(cur.row.status,"PASS")&&failures)passed_again=1;
-        if(!cur.found||!tx_eqz(cur.row.status,"FAIL"))continue;
-        if(passed_again)return "prior-flapping";
-        failures++;
-        const char *why=prior_compare(&old,&cur,result->weak);
-        if(!difference)difference=why;
-    }
-    if(!cur.found||!tx_eqz(cur.row.status,"FAIL"))return "candidate-row-not-fail";
+    const char *difference=prior_candidate_match(id,&old,result->weak,strict,strict_n);
     if(difference)return difference;
     result->rc=old.row.rc;
     if(cx_fmt(result->assertions,sizeof result->assertions,"%s",old.raw.assertions))die("prior assertion count");
