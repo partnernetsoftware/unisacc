@@ -1,0 +1,269 @@
+/* tools/check-devsvc-review.cx -- Unit RT-gc v3 self-check (10 cases, argv-only + cxlib.limits, lock blocking, long outside path, unknown arg). */
+#pragma cx use cxlib.limits
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+
+static int runv(char **av, char *out, long cap) {
+    int lim_s = (int)lm_get("cmd.inner", 0);
+    if (lim_s <= 0) return -1;
+    char *b = 0; size_t bn = 0;
+    int rc = cx_runv_timeout(av, lim_s, &b, &bn);
+    out[0] = 0;
+    if (b) {
+        if (bn > 0) tx_copy(out, cap, b, (long)bn < cap - 1 ? (long)bn : cap - 1);
+        free(b);
+    }
+    return rc;
+}
+
+static void trim_nl(char *s, long cap) {
+    long n = tx_len(s, cap - 1);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
+    s[n] = 0;
+}
+
+static void extract_field(const char *s, long n, const char *key, char *out, long cap) {
+    out[0] = 0;
+    long kl = tx_len(key, 32), p = -1;
+    for (long i = 0; i + kl <= n; i++) if (tx_same(s + i, kl, key, kl)) { p = i; break; }
+    if (p < 0) return;
+    long b = p + kl, e = b;
+    while (e < n && s[e] != '\t' && s[e] != '\n') e++;
+    tx_copy(out, cap, s + b, e - b);
+}
+
+static void append_line(const char *path, const char *line) {
+    size_t n = 0;
+    char *old = cx_read(path, &n);
+    long ll = tx_len(line, 2048);
+    char *nb = (char *)mm_alloc(n + (size_t)ll + 1);
+    long k = 0;
+    if (old && n > 0) { for (long i = 0; i < (long)n; i++) nb[k++] = old[i]; mm_free(old); }
+    for (long i = 0; i < ll; i++) nb[k++] = line[i];
+    sy_write_atomic(path, nb, (size_t)k, 0644);
+    mm_free(nb);
+}
+
+int main(void) {
+    int pass = 0, fail = 0;
+    char tmp[256], fake_home[320], repo[320], out[2048], reg[400], lk[420];
+    char *av_mkd[] = {(char *)"mktemp", (char *)"-d", 0};
+    if (runv(av_mkd, tmp, sizeof tmp) != 0) return 2;
+    trim_nl(tmp, sizeof tmp);
+    cx_fmt(fake_home, sizeof fake_home, "%s/home", tmp);
+    cx_fmt(repo, sizeof repo, "%s/repo", tmp);
+    cx_fmt(reg, sizeof reg, "%s/.cache/unisacc/review-trees/registry.tsv", fake_home);
+    cx_fmt(lk, sizeof lk, "%s/.cache/unisacc/review-trees/registry.tsv.lock", fake_home);
+
+    char src_dir[360], src_a[380], prod_f[380];
+    cx_fmt(src_dir, sizeof src_dir, "%s/src", repo);
+    cx_fmt(src_a, sizeof src_a, "%s/src/a.c", repo);
+    cx_fmt(prod_f, sizeof prod_f, "%s/%s.%s", repo, "unisacc", "com");
+    char *av_mk1[] = {(char *)"mkdir", (char *)"-p", fake_home, src_dir, 0};
+    if (runv(av_mk1, out, sizeof out) != 0) return 2;
+    sy_write_atomic(src_a, "int x;\n", 7, 0644);
+    sy_write_atomic(prod_f, "#!/bin/sh\n# UNIPKG1\nexit 0\n", 27, 0755);
+    char *av_gi[] = {(char *)"git", (char *)"-C", repo, (char *)"init", (char *)"-q", 0};
+    char *av_ge[] = {(char *)"git", (char *)"-C", repo, (char *)"config", (char *)"user.email", (char *)"t@t", 0};
+    char *av_gn[] = {(char *)"git", (char *)"-C", repo, (char *)"config", (char *)"user.name", (char *)"t", 0};
+    char *av_ga[] = {(char *)"git", (char *)"-C", repo, (char *)"add", (char *)"-A", 0};
+    char *av_gc[] = {(char *)"git", (char *)"-C", repo, (char *)"commit", (char *)"-q", (char *)"-m", (char *)"init", 0};
+    if (runv(av_gi, out, sizeof out) || runv(av_ge, out, sizeof out) || runv(av_gn, out, sizeof out) ||
+        runv(av_ga, out, sizeof out) || runv(av_gc, out, sizeof out)) return 2;
+
+    char env_home[360], prod_cli[32];
+    cx_fmt(env_home, sizeof env_home, "HOME=%s", fake_home);
+    cx_fmt(prod_cli, sizeof prod_cli, "./%s.%s", "unisacc", "com");
+
+    /* c1: review-tree prints all fields (installed -> embed=yes, dev -> embed=no) + 3 cold timings */
+    char id[80], tree[512]; id[0] = 0; tree[0] = 0;
+    long t_ms[3] = {0, 0, 0}; int c1_ok = 1;
+    for (int k = 0; k < 3; k++) {
+        long t0 = sy_now_ms();
+        const char *lmode = (k == 0) ? "installed" : "dev";
+        char *av[] = {(char *)"env", env_home, (char *)"sh", prod_cli, (char *)"tools/devsvc-review.cx",
+                      (char *)"--", (char *)"review-tree", (char *)"--repo", repo, (char *)"--base", (char *)"HEAD",
+                      (char *)"--launcher", (char *)lmode, 0};
+        int rc = runv(av, out, sizeof out);
+        t_ms[k] = sy_now_ms() - t0;
+        long n = tx_len(out, sizeof out - 1);
+        const char *want_emb = (k == 0) ? "embed=yes" : "embed=no";
+        char lsha[80], psha[80];
+        extract_field(out, n, "launcher_sha=", lsha, sizeof lsha);
+        extract_field(out, n, "patch_sha=", psha, sizeof psha);
+        if (rc != 0 || tx_find(out, n, "REVIEW_TREE\t", 12) < 0 || tx_find(out, n, want_emb, tx_len(want_emb, 16)) < 0 ||
+            tx_len(lsha, 80) != 64 || !tx_eqz(psha, "-")) c1_ok = 0;
+        if (k == 2) { extract_field(out, n, "id=", id, sizeof id); extract_field(out, n, "tree=", tree, sizeof tree); }
+    }
+    if (c1_ok && id[0] && tree[0]) {
+        sy_printf("PASS\tc1_review_tree_embed_and_3_cold_timings\tms=%ld,%ld,%ld\n", t_ms[0], t_ms[1], t_ms[2]); pass++;
+    } else {
+        sy_printf("FAIL\tc1_review_tree_embed_and_3_cold_timings\tout=%s\n", out); fail++;
+    }
+
+    /* c2: --registry override refused */
+    char forged_reg[320]; cx_fmt(forged_reg, sizeof forged_reg, "%s/forged.tsv", tmp);
+    char *av2[] = {(char *)"env", env_home, (char *)"sh", prod_cli, (char *)"tools/devsvc-review.cx",
+                   (char *)"--", (char *)"review-tree", (char *)"--registry", forged_reg, (char *)"--gc", 0};
+    int rc2 = runv(av2, out, sizeof out);
+    if (rc2 == 2) {
+        sy_printf("PASS\tc2_registry_override_refused\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc2_registry_override_refused\trc=%d\tout=%s\n", rc2, out); fail++;
+    }
+
+    /* c3: forged rows (outside+marker longer than prefix, symlink, inside-prefix missing-marker) all refused and victims intact */
+    char v_long[420], v_git[440], v_mk[460], sym_t[320], sym_l[400], nomk[400];
+    cx_fmt(v_long, sizeof v_long, "%s/outside-victim-path-much-longer-than-review-trees-prefix-1234567890", tmp);
+    cx_fmt(v_git, sizeof v_git, "%s/.git/objects", v_long);
+    cx_fmt(v_mk, sizeof v_mk, "%s/.unisacc-review-tree-marker", v_long);
+    cx_fmt(sym_t, sizeof sym_t, "%s/symtarget", tmp);
+    cx_fmt(sym_l, sizeof sym_l, "%s/.cache/unisacc/review-trees/rt-symlink", fake_home);
+    cx_fmt(nomk, sizeof nomk, "%s/.cache/unisacc/review-trees/rt-nomarker", fake_home);
+    char *av_mk3[] = {(char *)"mkdir", (char *)"-p", v_git, sym_t, nomk, 0};
+    runv(av_mk3, out, sizeof out);
+    sy_write_atomic(v_mk, "m\n", 2, 0644);
+    char *av_ln[] = {(char *)"ln", (char *)"-s", sym_t, sym_l, 0};
+    runv(av_ln, out, sizeof out);
+    char row[1024];
+    cx_fmt(row, sizeof row, "f1\tHEAD\t-\t%s\t0\t/bin/true\t-\tno\t-\t1\t%s\t0\tdev\n", v_long, v_long); append_line(reg, row);
+    cx_fmt(row, sizeof row, "f2\tHEAD\t-\t%s\t0\t/bin/true\t-\tno\t-\t1\t%s\t0\tdev\n", sym_l, sym_l); append_line(reg, row);
+    cx_fmt(row, sizeof row, "f3\tHEAD\t-\t%s\t0\t/bin/true\t-\tno\t-\t1\t%s\t0\tdev\n", nomk, nomk); append_line(reg, row);
+    char *av3[] = {(char *)"env", env_home, (char *)"sh", prod_cli, (char *)"tools/devsvc-review.cx",
+                   (char *)"--", (char *)"review-tree", (char *)"--gc", 0};
+    int rc3 = runv(av3, out, sizeof out);
+    sy_stat_t st1, st2, st3;
+    int intact = (sy_lstat(v_git, &st1) == 0 && sy_lstat(sym_t, &st2) == 0 && sy_lstat(nomk, &st3) == 0);
+    long n3 = tx_len(out, sizeof out - 1);
+    if (rc3 == 2 && intact && tx_find(out, n3, "refused=3", 9) >= 0) {
+        sy_printf("PASS\tc3_forged_long_outside_symlink_nomarker_refused\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc3_forged_long_outside_symlink_nomarker_refused\trc=%d\tintact=%d\tout=%s\n", rc3, intact, out); fail++;
+    }
+
+    /* c4: malformed <12-col row refused (not silently dropped) */
+    append_line(reg, "badrow\tHEAD\tshort\n");
+    int rc4 = runv(av3, out, sizeof out);
+    if (rc4 == 2 && tx_find(out, tx_len(out, sizeof out - 1), "refused=4", 9) >= 0) {
+        sy_printf("PASS\tc4_malformed_row_refused\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc4_malformed_row_refused\trc=%d\tout=%s\n", rc4, out); fail++;
+    }
+
+    /* c5: --retire retires refused and malformed rows cleanly (rc=0, retired=4) */
+    char *av5[] = {(char *)"env", env_home, (char *)"sh", prod_cli, (char *)"tools/devsvc-review.cx",
+                   (char *)"--", (char *)"review-tree", (char *)"--retire", 0};
+    int rc5 = runv(av5, out, sizeof out);
+    if (rc5 == 0 && tx_find(out, tx_len(out, sizeof out - 1), "retired=4", 9) >= 0) {
+        sy_printf("PASS\tc5_retire_clears_refused_and_malformed_rows\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc5_retire_clears_refused_and_malformed_rows\trc=%d\tout=%s\n", rc5, out); fail++;
+    }
+
+    /* c6: external flock holder blocks --gc via deterministic file handshake */
+    char f_locked[360], f_rel[360], f_done[360];
+    cx_fmt(f_locked, sizeof f_locked, "%s/holder.locked", tmp);
+    cx_fmt(f_rel, sizeof f_rel, "%s/holder.release", tmp);
+    cx_fmt(f_done, sizeof f_done, "%s/gc.done", tmp);
+    int holder_pid = fork();
+    if (holder_pid == 0) {
+        int hfd = sy_open(lk, 66, 0644);
+        if (hfd >= 0 && sy_flock(hfd, 2) == 0) {
+            sy_write_atomic(f_locked, "1\n", 2, 0644);
+            sy_stat_t rst;
+            for (int w = 0; w < 200 && sy_lstat(f_rel, &rst) != 0; w++) sy_sleep_ms(25);
+            (void)sy_flock(hfd, 8);
+            sy_close(hfd);
+        }
+        _exit(0);
+    }
+    sy_stat_t lst6;
+    for (int w = 0; w < 100 && sy_lstat(f_locked, &lst6) != 0; w++) sy_sleep_ms(20);
+    int gc_pid = fork();
+    if (gc_pid == 0) {
+        int grc = runv(av3, out, sizeof out);
+        sy_write_atomic(f_done, grc == 0 ? "0\n" : "1\n", 2, 0644);
+        _exit(grc);
+    }
+    sy_sleep_ms(250);
+    int still_waiting = (sy_lstat(f_done, &lst6) != 0);
+    sy_write_atomic(f_rel, "go\n", 3, 0644);
+    int wst = 0, gst = 0;
+    waitpid(holder_pid, &wst, 0);
+    waitpid(gc_pid, &gst, 0);
+    int gc_finished = (sy_lstat(f_done, &lst6) == 0);
+    if (still_waiting && gc_finished && gst == 0) {
+        sy_printf("PASS\tc6_external_lock_blocks_gc_handshake\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc6_external_lock_blocks_gc_handshake\twait=%d\tdone=%d\tgst=%d\n", still_waiting, gc_finished, gst); fail++;
+    }
+
+    /* c7: --rm removes legitimate registered tree cleanly */
+    char *av7[] = {(char *)"env", env_home, (char *)"sh", prod_cli, (char *)"tools/devsvc-review.cx",
+                   (char *)"--", (char *)"review-tree", (char *)"--rm", id, 0};
+    int rc7 = runv(av7, out, sizeof out);
+    sy_stat_t st7;
+    if (rc7 == 0 && sy_lstat(tree, &st7) != 0) {
+        sy_printf("PASS\tc7_rm_legitimate_registered_tree\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc7_rm_legitimate_registered_tree\trc=%d\tout=%s\n", rc7, out); fail++;
+    }
+
+    /* c8: --rm on unregistered id refused with not-in-registry */
+    char *av8[] = {(char *)"env", env_home, (char *)"sh", prod_cli, (char *)"tools/devsvc-review.cx",
+                   (char *)"--", (char *)"review-tree", (char *)"--rm", (char *)"nonexistent-id", 0};
+    int rc8 = runv(av8, out, sizeof out);
+    if (rc8 == 2) {
+        sy_printf("PASS\tc8_unregistered_rm_refused\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc8_unregistered_rm_refused\trc=%d\tout=%s\n", rc8, out); fail++;
+    }
+
+    /* c9: unknown arg and bare --rm refused with rc=2 */
+    char *av9a[] = {(char *)"env", env_home, (char *)"sh", prod_cli, (char *)"tools/devsvc-review.cx",
+                    (char *)"--", (char *)"review-tree", (char *)"--bogus-flag", 0};
+    char *av9b[] = {(char *)"env", env_home, (char *)"sh", prod_cli, (char *)"tools/devsvc-review.cx",
+                    (char *)"--", (char *)"review-tree", (char *)"--rm", 0};
+    int rc9a = runv(av9a, out, sizeof out);
+    int rc9b = runv(av9b, out, sizeof out);
+    if (rc9a == 2 && rc9b == 2) {
+        sy_printf("PASS\tc9_unknown_arg_and_bare_rm_refused\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc9_unknown_arg_and_bare_rm_refused\trc9a=%d\trc9b=%d\n", rc9a, rc9b); fail++;
+    }
+
+    /* c10: lying id binary on PATH does not affect uid check (uses sy_lstat().uid == sy_uid() directly) */
+    char mbin[320], mid[340], mpath[420], udir[400], umk[420];
+    cx_fmt(mbin, sizeof mbin, "%s/mockbin", tmp);
+    cx_fmt(mid, sizeof mid, "%s/mockbin/id", tmp);
+    cx_fmt(mpath, sizeof mpath, "PATH=%s:/usr/local/bin:/usr/bin:/bin", mbin);
+    cx_fmt(udir, sizeof udir, "%s/.cache/unisacc/review-trees/rt-uidtest", fake_home);
+    cx_fmt(umk, sizeof umk, "%s/.unisacc-review-tree-marker", udir);
+    char *av_mku[] = {(char *)"mkdir", (char *)"-p", mbin, udir, 0};
+    runv(av_mku, out, sizeof out);
+    sy_write_atomic(mid, "#!/bin/sh\necho 999999\n", 22, 0755);
+    sy_write_atomic(umk, "m\n", 2, 0644);
+    cx_fmt(row, sizeof row, "uid1\tHEAD\t-\t%s\t0\t/bin/true\t-\tno\t-\t1\t%s\t0\tdev\n", udir, udir);
+    append_line(reg, row);
+    char *av10[] = {(char *)"env", env_home, mpath, (char *)"sh", prod_cli, (char *)"tools/devsvc-review.cx",
+                    (char *)"--", (char *)"review-tree", (char *)"--gc", 0};
+    int rc10 = runv(av10, out, sizeof out);
+    sy_stat_t st10;
+    if (rc10 == 0 && sy_lstat(udir, &st10) != 0) {
+        sy_printf("PASS\tc10_lying_path_id_ignored\n"); pass++;
+    } else {
+        sy_printf("FAIL\tc10_lying_path_id_ignored\trc=%d\tout=%s\n", rc10, out); fail++;
+    }
+
+    char *av_cl[] = {(char *)"rm", (char *)"-rf", (char *)"--", tmp, 0};
+    runv(av_cl, out, sizeof out);
+    sy_printf("CHECK_DEVSVC_REVIEW\tpass=%d\tfail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}

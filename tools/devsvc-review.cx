@@ -1,0 +1,272 @@
+/* tools/devsvc-review.cx -- Unit RT-gc: devsvc review-tree create + safe gc/rm/retire (sy_flock, cxlib.limits, argv-only). */
+#pragma cx use cxlib.limits
+#pragma cx use cxlib.reviewtree
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+
+static void trim_nl(char *s, long cap) {
+    long n = tx_len(s, cap - 1);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    s[n] = 0;
+}
+
+static int rv_runv(char **av, char *out, long cap) {
+    int lim_s = (int)lm_get("cmd.inner", 0);
+    if (lim_s <= 0) return -1;
+    char *b = 0; size_t bn = 0;
+    int rc = cx_runv_timeout(av, lim_s, &b, &bn);
+    out[0] = 0;
+    if (b) {
+        if (bn > 0) tx_copy(out, cap, b, (long)bn < cap - 1 ? (long)bn : cap - 1);
+        free(b);
+    }
+    return rc;
+}
+
+static void sha256_file(const char *path, char *hex, long cap) {
+    tx_copy(hex, cap, "-", 1);
+    if (!path[0]) return;
+    char out[256];
+    char *av[] = {(char *)"sha256sum", (char *)"--", (char *)path, 0};
+    if (rv_runv(av, out, sizeof out) == 0 && tx_len(out, 255) >= 64) tx_copy(hex, cap, out, 64);
+}
+
+static int probe_embed(const char *launcher_mode, const char *launcher_path) {
+    if (tx_eqz(launcher_mode, "dev")) return 0;
+    char out[64];
+    char *av[] = {(char *)"grep", (char *)"-a", (char *)"-q", (char *)"UNIPKG1", (char *)launcher_path, 0};
+    return rv_runv(av, out, sizeof out) == 0 ? 1 : 0;
+}
+
+/* Strict safe-delete guard: lstat real dir, realpath under base_dir/rt-, uid match, creation marker */
+static int safe_remove_registered_dir(const char *base_dir, const char *out_dir) {
+    sy_stat_t lst;
+    if (sy_lstat(out_dir, &lst) != 0 || lst.kind != 'd') {
+        sy_eprintf("REFUSE\tunsafe-delete-path\treason=not-real-dir\tpath=%s\n", out_dir);
+        return 2;
+    }
+    char rbase[512], rdir[512], prefix[560];
+    char *av_rb[] = {(char *)"realpath", (char *)"--", (char *)base_dir, 0};
+    if (rv_runv(av_rb, rbase, sizeof rbase) != 0) return 2;
+    trim_nl(rbase, sizeof rbase);
+    char *av_rd[] = {(char *)"realpath", (char *)"--", (char *)out_dir, 0};
+    if (rv_runv(av_rd, rdir, sizeof rdir) != 0) return 2;
+    trim_nl(rdir, sizeof rdir);
+    cx_fmt(prefix, sizeof prefix, "%s/rt-", rbase);
+    long pl = tx_len(prefix, sizeof prefix - 1);
+    long rl = tx_len(rdir, sizeof rdir - 1);
+    if (rl <= pl || !tx_same(rdir, pl, prefix, pl)) {
+        sy_eprintf("REFUSE\tunsafe-delete-path\treason=outside-review-trees\tpath=%s\n", out_dir);
+        return 2;
+    }
+    sy_stat_t rst;
+    if (sy_lstat(rdir, &rst) != 0 || rst.kind != 'd' || rst.uid != (long)sy_uid()) {
+        sy_eprintf("REFUSE\tunsafe-delete-path\treason=uid-mismatch\tpath=%s\n", out_dir);
+        return 2;
+    }
+    char marker[640], dotgit[640], u1[32];
+    cx_fmt(marker, sizeof marker, "%s/.unisacc-review-tree-marker", rdir);
+    sy_stat_t mst;
+    if (sy_lstat(marker, &mst) != 0 || mst.kind != 'f') {
+        sy_eprintf("REFUSE\tunsafe-delete-path\treason=missing-marker\tpath=%s\n", out_dir);
+        return 2;
+    }
+    cx_fmt(dotgit, sizeof dotgit, "%s/tree/.git", rdir);
+    sy_unlink(dotgit);
+    char *av_rm[] = {(char *)"rm", (char *)"-rf", (char *)"--", rdir, 0};
+    return rv_runv(av_rm, u1, sizeof u1);
+}
+
+static int cmd_gc_or_retire(const char *base_dir, const char *reg_path, int gc_all, int do_retire, const char *rm_target) {
+    size_t n = 0;
+    char *b = cx_read(reg_path, &n);
+    if (!b || n == 0) {
+        if (rm_target[0]) { sy_eprintf("REFUSE\tnot-in-registry\t%s\n", rm_target); return 2; }
+        sy_printf("REVIEW_TREE_GC\tremoved=0\tkept=0\trefused=0\tretired=0\n");
+        return 0;
+    }
+    long now = (long)(sy_now_ms() / 1000);
+    char *kept = (char *)mm_alloc(n + 1);
+    long klen = 0;
+    int removed = 0, kept_cnt = 0, refused = 0, retired = 0, found_rm = 0, lineno = 0;
+    long p = 0;
+    while (p < (long)n) {
+        long ls = p; while (p < (long)n && b[p] != '\n') p++;
+        long le = p; if (p < (long)n) p++;
+        if (le <= ls) continue;
+        lineno++;
+        long cs[14], ce[14]; int nc = 0; long q = ls;
+        while (q <= le && nc < 13) {
+            cs[nc] = q; while (q < le && b[q] != '\t') q++; ce[nc] = q; nc++;
+            if (q < le && b[q] == '\t') q++; else break;
+        }
+        if (nc < 12) {
+            if (do_retire) { retired++; continue; }
+            sy_eprintf("REFUSE\tmalformed-registry-row\tline=%d\tcols=%d\n", lineno, nc);
+            refused++;
+            for (long k = ls; k < p; k++) kept[klen++] = b[k];
+            kept_cnt++;
+            continue;
+        }
+        char id[80], tree[512], out_dir[512], exp_s[32];
+        tx_copy(id, sizeof id, b + cs[0], ce[0] - cs[0]);
+        tx_copy(tree, sizeof tree, b + cs[3], ce[3] - cs[3]);
+        tx_copy(out_dir, sizeof out_dir, b + cs[10], ce[10] - cs[10]);
+        tx_copy(exp_s, sizeof exp_s, b + cs[9], ce[9] - cs[9]);
+        long exp_v = 0;
+        for (int k = 0; exp_s[k] >= '0' && exp_s[k] <= '9'; k++) exp_v = exp_v * 10 + (exp_s[k] - '0');
+        int do_rm = 0;
+        if (rm_target[0]) {
+            if (tx_eqz(rm_target, id) || tx_eqz(rm_target, tree) || tx_eqz(rm_target, out_dir)) { do_rm = 1; found_rm = 1; }
+        } else if (gc_all || (exp_v > 0 && exp_v <= now)) {
+            do_rm = 1;
+        }
+        if (do_rm) {
+            if (safe_remove_registered_dir(base_dir, out_dir) == 0) removed++;
+            else if (do_retire) retired++;
+            else { refused++; for (long k = ls; k < p; k++) kept[klen++] = b[k]; kept_cnt++; }
+        } else {
+            for (long k = ls; k < p; k++) kept[klen++] = b[k];
+            kept_cnt++;
+        }
+    }
+    if (sy_write_atomic(reg_path, kept, (size_t)klen, 0644) != 0) {
+        mm_free(kept); mm_free(b);
+        sy_eprintf("REFUSE\tregistry-write-failed\n");
+        return 2;
+    }
+    mm_free(kept);
+    mm_free(b);
+    if (rm_target[0] && !found_rm) { sy_eprintf("REFUSE\tnot-in-registry\t%s\n", rm_target); return 2; }
+    sy_printf("REVIEW_TREE_GC\tremoved=%d\tkept=%d\trefused=%d\tretired=%d\n", removed, kept_cnt, refused, retired);
+    return refused ? 2 : 0;
+}
+
+int main(int argc, char **argv) {
+    int a = 1;
+    if (a < argc && tx_eqz(argv[a], "--")) a++;
+    if (a >= argc || !tx_eqz(argv[a], "review-tree")) {
+        sy_eprintf("usage: devsvc-review review-tree --base REV [--patch P] [--launcher dev|installed|PATH] [--ttl SEC] | --gc [--all] [--retire] | --rm ID\n");
+        return 2;
+    }
+    a++;
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) { sy_eprintf("REFUSE\tmissing-HOME\n"); return 2; }
+    char base_dir[512], reg_path[560], lock_path[580];
+    cx_fmt(base_dir, sizeof base_dir, "%s/.cache/unisacc/review-trees", home);
+    cx_fmt(reg_path, sizeof reg_path, "%s/registry.tsv", base_dir);
+    cx_fmt(lock_path, sizeof lock_path, "%s/registry.tsv.lock", base_dir);
+
+    char cwd[512];
+    if (sy_cwd(cwd, sizeof cwd) < 0) tx_copy(cwd, sizeof cwd, ".", 1);
+    const char *base = "HEAD", *patch = "", *launcher_mode = "installed", *rm_target = "", *repo_root = cwd;
+    long ttl = 3600;
+    int do_gc = 0, gc_all = 0, do_retire = 0;
+
+    for (; a < argc; a++) {
+        if (tx_eqz(argv[a], "--base") && a + 1 < argc) base = argv[++a];
+        else if (tx_eqz(argv[a], "--patch") && a + 1 < argc) patch = argv[++a];
+        else if (tx_eqz(argv[a], "--launcher") && a + 1 < argc) launcher_mode = argv[++a];
+        else if (tx_eqz(argv[a], "--ttl") && a + 1 < argc) { a++; ttl = 0; for (int k = 0; argv[a][k] >= '0' && argv[a][k] <= '9'; k++) ttl = ttl * 10 + (argv[a][k] - '0'); }
+        else if (tx_eqz(argv[a], "--repo") && a + 1 < argc) repo_root = argv[++a];
+        else if (tx_eqz(argv[a], "--gc")) do_gc = 1;
+        else if (tx_eqz(argv[a], "--all")) gc_all = 1;
+        else if (tx_eqz(argv[a], "--retire")) { do_gc = 1; do_retire = 1; }
+        else if (tx_eqz(argv[a], "--rm")) {
+            if (a + 1 >= argc) { sy_eprintf("REFUSE\tmissing-arg\t--rm\n"); return 2; }
+            do_gc = 1; rm_target = argv[++a];
+        }
+        else if (tx_eqz(argv[a], "--registry")) { sy_eprintf("REFUSE\tregistry-override-disallowed\n"); return 2; }
+        else { sy_eprintf("REFUSE\tunknown-arg\t%s\n", argv[a]); return 2; }
+    }
+
+    char out[256];
+    char *av_mk[] = {(char *)"mkdir", (char *)"-p", base_dir, 0};
+    rv_runv(av_mk, out, sizeof out);
+
+    int lfd = sy_open(lock_path, 66, 0644); /* O_RDWR | O_CREAT */
+    if (lfd < 0) { sy_eprintf("REFUSE\tregistry-lock-failed\n"); return 2; }
+    long lim_ms = (long)lm_get("cmd.inner", 0) * 1000L;
+    if (lim_ms <= 0) { sy_close(lfd); sy_eprintf("REFUSE\tmissing-limit\tcmd.inner\n"); return 2; }
+    long lock_end = sy_now_ms() + lim_ms;
+    int locked = 0;
+    while (sy_now_ms() < lock_end) {
+        if (sy_flock(lfd, 2 | 4) == 0) { locked = 1; break; }
+        sy_sleep_ms(50);
+    }
+    if (!locked) {
+        sy_close(lfd);
+        sy_eprintf("REFUSE\tregistry-lock-timeout\n");
+        return 2;
+    }
+
+    if (do_gc) {
+        int grc = cmd_gc_or_retire(base_dir, reg_path, gc_all, do_retire, rm_target);
+        (void)sy_flock(lfd, 8);
+        sy_close(lfd);
+        return grc;
+    }
+
+    char id[80], out_dir[640], tree_sha[64], head_sha[64], why[128];
+    cx_fmt(id, sizeof id, "rt-%d-%lld", (int)sy_pid(), (long long)sy_mono_ns());
+    cx_fmt(out_dir, sizeof out_dir, "%s/%s", base_dir, id);
+    int rc = rt_create(repo_root, base, patch, out_dir, tree_sha, sizeof tree_sha, head_sha, sizeof head_sha, why, sizeof why);
+    if (rc != 0) {
+        (void)sy_flock(lfd, 8); sy_close(lfd);
+        sy_eprintf("REFUSE\treview-tree-create-failed\twhy=%s\n", why);
+        return rc;
+    }
+
+    char raw_launcher[512], launcher_path[512];
+    const char *mode_tag = "custom";
+    const char *prod_bin = getenv("UNISACC_PRODUCT");
+    if (tx_eqz(launcher_mode, "installed") || tx_eqz(launcher_mode, "dev")) {
+        mode_tag = tx_eqz(launcher_mode, "installed") ? "installed" : "dev";
+        if (prod_bin && prod_bin[0]) tx_copy(raw_launcher, sizeof raw_launcher, prod_bin, tx_len(prod_bin, sizeof raw_launcher - 1));
+        else cx_fmt(raw_launcher, sizeof raw_launcher, "%s/%s.%s", repo_root, "unisacc", "com");
+    } else tx_copy(raw_launcher, sizeof raw_launcher, launcher_mode, tx_len(launcher_mode, sizeof raw_launcher - 1));
+
+    char *av_rp[] = {(char *)"realpath", (char *)"--", raw_launcher, 0};
+    if (rv_runv(av_rp, launcher_path, sizeof launcher_path) == 0) trim_nl(launcher_path, sizeof launcher_path);
+    else tx_copy(launcher_path, sizeof launcher_path, raw_launcher, tx_len(raw_launcher, sizeof launcher_path - 1));
+
+    char patch_sha[80], launcher_sha[80], pins_sha[80], pins_path[640];
+    sha256_file(patch, patch_sha, sizeof patch_sha);
+    sha256_file(launcher_path, launcher_sha, sizeof launcher_sha);
+    cx_fmt(pins_path, sizeof pins_path, "%s/tree/build/ext-package-pins.tsv", out_dir);
+    sha256_file(pins_path, pins_sha, sizeof pins_sha);
+    int emb = probe_embed(launcher_mode, launcher_path);
+    long expires = (long)(sy_now_ms() / 1000) + ttl;
+
+    char row[2048];
+    cx_fmt(row, sizeof row, "%s\t%s\t%s\t%s/tree\t%s\t%s\t%s\t%s\t%s\t%ld\t%s\t%s\t%s\n",
+           id, base, patch_sha, out_dir, head_sha, launcher_path, launcher_sha, emb ? "yes" : "no", pins_sha, expires, out_dir, tree_sha, mode_tag);
+    size_t rn = 0;
+    char *old = cx_read(reg_path, &rn);
+    long rl = tx_len(row, sizeof row - 1);
+    char *nb = (char *)mm_alloc(rn + (size_t)rl + 1);
+    long nlen = 0;
+    if (old && rn > 0) { for (long k = 0; k < (long)rn; k++) nb[nlen++] = old[k]; mm_free(old); }
+    for (long k = 0; k < rl; k++) nb[nlen++] = row[k];
+    if (sy_write_atomic(reg_path, nb, (size_t)nlen, 0644) != 0) {
+        mm_free(nb);
+        (void)sy_flock(lfd, 8);
+        sy_close(lfd);
+        sy_eprintf("REFUSE\tregistry-write-failed\n");
+        return 2;
+    }
+    mm_free(nb);
+    (void)sy_flock(lfd, 8);
+    sy_close(lfd);
+
+    sy_printf("REVIEW_TREE\tid=%s\tbase=%s\tpatch_sha=%s\ttree=%s/tree\thead=%s\tlauncher=%s\tlauncher_sha=%s\tembed=%s\tstd_pins=%s\thome=%s/home\texpires=%ld\n",
+              id, base, patch_sha, out_dir, head_sha, launcher_path, launcher_sha, emb ? "yes" : "no", pins_sha, out_dir, expires);
+    return 0;
+}

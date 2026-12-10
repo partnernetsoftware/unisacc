@@ -789,3 +789,4 @@ prd.md                 当前状态（本文件，只写当前事实；结构点
 
 
 0.0.48.1 OSX-LAUNCH-SLOW / OSX-SIGN-ROSETTA 与 0.0.49 收尾的逐条完成记录已逐字迁入 [prd_hist.md](prd_hist.md)「0.0.49 收尾」；本文件不再保留。
+- `tools/devsvc-review.cx`（`review-tree` 创建与 `--gc`/`--rm`/`--retire` 安全清理，含 `sy_flock`、`cxlib.limits`、四重安全删除守卫，检查 `tools/check-devsvc-review.cx`）
