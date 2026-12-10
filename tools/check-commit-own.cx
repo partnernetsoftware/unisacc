@@ -85,9 +85,14 @@ static void case_(const char *name, int lock_s) {
         "%s run --local tools/commit-own.cx -- -m %s --whole %s.txt 2>&1 | grep -v DEVSVC_RUN | tail -1; wait; "
         "echo STATUS; git status --short -- %s.txt; echo ENTRY; git ls-files -s -- %s.txt | cut -c1-6",
         base, root, root, name, lock_s, lock_s, dvcmd, name, name, name, name)) die("script");
-    sh(script, out, sizeof out);
+    int src = sh(script, out, sizeof out);
     {   const char *a = "index_unsynced=0", *b = "STATUS\nENTRY\n100644";
-        ck(tx_find(out, tx_len(out, sizeof out), a, tx_len(a, 64)) >= 0 && tx_find(out, tx_len(out, sizeof out), b, tx_len(b, 64)) >= 0, name); }
+        char lbl[128];
+        int ok = (tx_find(out, tx_len(out, sizeof out), a, tx_len(a, 64)) >= 0 && tx_find(out, tx_len(out, sizeof out), b, tx_len(b, 64)) >= 0);
+        if (cx_fmt(lbl, sizeof lbl, "check-commit-own.%s", name)) die("label");
+        ck_run_fail_tail(ok, lbl, src, out, (size_t)tx_len(out, sizeof out));
+        if (!ok) failed++;
+    }
 }
 
 /* a --whole symlink commits as 120000 with the target string as the blob, not as a 100644 copy of its target. */
@@ -729,16 +734,11 @@ int main(int argc, char **argv) {
            sy_setenv("COMMIT_GATE_FIXTURE_SOURCE",source,1)||
            sy_setenv("COMMIT_GATE_FIXTURE_PRODUCT",product,1))die("fixture-tool-env");
     }
-    /* These groups compile against the pinned library, which git clone omits. */
-    if (co_has(g, "keyed", "s2") || tx_eqz(g, "reg-refuse") ||
-        tx_eqz(g, "reg-emit-target") || tx_eqz(g, "reg-dry") ||
-        tx_eqz(g, "slotleak")) {
-        if (cx_fmt(prep, sizeof prep, "cd '%s' && UNISACC_LAUNCHER=\"$COMMIT_GATE_FIXTURE_PRODUCT\" "
-                                      "sh tools/std-bootstrap.sh >/dev/null", clone) ||
-            sh(prep, out, sizeof out)) {
-            sy_eprintf("%s", out);
-            die("commit fixture standard library");
-        }
+    /* Materialize the pinned std library into every throwaway clone via std-materialize --copy (respects UNISACC_CXPKGS). */
+    if (cx_fmt(prep, sizeof prep, "sh ./unisacc.com tools/std-materialize.cx -- materialize --root '%s' --copy >/dev/null 2>&1", clone) ||
+        sh(prep, out, sizeof out)) {
+        ck_run_fail_tail(0, "check-commit-own.std-materialize", 1, out, (size_t)tx_len(out, sizeof out));
+        die("commit fixture standard library");
     }
     /* One case per batch: a single real commit costs ~30 s in this tool (its precommit gate plus git plus the
        checks), so two cases measure 60 s and cannot fit the 55 s budget.  Every case keeps its assertions and its
