@@ -32,6 +32,10 @@ on:
         type: string
         required: false
         default: ''
+      primitive_ab:
+        description: 'Run only the Windows std identity comparison on v0.2.20'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -47,7 +51,105 @@ env:
   APE_SHA: ${{ inputs.ape_sha256 }}
   COMMIT: ${{ inputs.commit }}
 jobs:
+  primitive-windows-ab:
+    if: inputs.primitive_ab && github.ref == 'refs/heads/v0.2.20'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            arch: x86_64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 4
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Fetch and verify private comparison fixtures
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE_TAG -cne 'v0.2.20' -or
+              $env:COMMIT -cne '23de7a427d23f5ca9115ec8b42a33642020641bf' -or
+              $env:APE_SHA -cne '2b95f5cdec20383f7424d37c7bde18ea0f7a645e6005fae6c530d4b9f6649dfc') { throw 'PRIMITIVE_AB input identity mismatch' }
+          if ((git rev-parse HEAD) -cne $env:COMMIT -or $LASTEXITCODE) { throw 'PRIMITIVE_AB checkout mismatch' }
+          $draft = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json isDraft --jq .isDraft
+          if ($LASTEXITCODE -or $draft -cne 'true') { throw 'PRIMITIVE_AB private draft required' }
+          $root = Join-Path $env:RUNNER_TEMP 'primitive-ab'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $hashes = @{
+            'e1a92b271-x86_64.exe' = 'e7499ba2e52672f18d150cc4f3b8a0558ca97dac26724a6f2b4a699becd4e6cc'
+            'e1a92b271-arm64.exe' = '511db1c9fe0ca3b9d1db8d6d124fd74f63c3f394eef2cf4f2464a87e3d8c9061'
+            '8bd10f444-x86_64.exe' = 'bc2e74d9895d08c3f017b8b64061de89e73ddc307683ae255f7366b9493afb19'
+            '8bd10f444-arm64.exe' = '228a432cd0a9e75e1a496e9ff7388f9f0210b7e0bee5292d277c3d078affbbc5'
+          }
+          foreach ($rev in 'e1a92b271', '8bd10f444') {
+            $file = "$rev-$env:ARCH.exe"
+            gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern $file --dir $root
+            if ($LASTEXITCODE) { throw "PRIMITIVE_AB download failed $file" }
+            if ((Get-FileHash (Join-Path $root $file)).Hash.ToLowerInvariant() -cne $hashes[$file]) {
+              throw "PRIMITIVE_AB digest mismatch $file"
+            }
+          }
+      - name: Require the same three native contracts red then green
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $root = Join-Path $env:RUNNER_TEMP 'primitive-ab'
+          $expect = Join-Path $PWD 'tests/primitive-expect.tsv'
+          if ((Get-FileHash $expect).Hash.ToLowerInvariant() -cne '7b0bd7fff49ad4144142c56999c40d85516e615a1ea1169db0e65b7af666aa79') {
+            throw 'PRIMITIVE_AB expectation digest mismatch'
+          }
+          New-Item -ItemType Directory -Path evidence | Out-Null
+          foreach ($rev in 'e1a92b271', '8bd10f444') {
+            $fixture = Join-Path $root $rev
+            New-Item -ItemType Directory -Path $fixture | Out-Null
+            [IO.File]::WriteAllText((Join-Path $fixture 'anchor'), 'A')
+            New-Item -ItemType Directory -Path (Join-Path $fixture 'anchor-dir') | Out-Null
+            New-Item -ItemType SymbolicLink -Path (Join-Path $fixture 'link') -Target (Join-Path $fixture 'anchor') | Out-Null
+            New-Item -ItemType Junction -Path (Join-Path $fixture 'junction') -Target (Join-Path $fixture 'anchor-dir') | Out-Null
+            $bin = Join-Path $root "$rev-$env:ARCH.exe"
+            $out = & $bin $expect $fixture
+            $rc = $LASTEXITCODE
+            $out | Tee-Object -FilePath "evidence/$rev.tsv"
+            $red = $rev -eq 'e1a92b271'
+            $status = if ($red) { 'FAIL' } else { 'PASS' }
+            $expectedRc = if ($red) { 1 } else { 0 }
+            if ($rc -ne $expectedRc) { throw "PRIMITIVE_AB unexpected exit rev=$rev rc=$rc" }
+            foreach ($case in 'file-identity', 'link-kind', 'open-nofollow') {
+              $prefix = "PRIMITIVE`ttarget=win/$env:ARCH`tcontract=$case`tstatus=$status`trc="
+              if (@($out | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) }).Count -ne 1) {
+                throw "PRIMITIVE_AB missing verdict rev=$rev case=$case status=$status"
+              }
+            }
+            $summary = "PRIMITIVE_CONFORM`ttarget=win/$env:ARCH`tcontracts=9`tfailed="
+            if ($red) { $summary += '[3-8]$' } else { $summary += '0$' }
+            if (@($out | Where-Object { $_ -cmatch "^$summary" }).Count -ne 1) { throw 'PRIMITIVE_AB missing complete summary' }
+            "PRIMITIVE_AB`tarch=$env:ARCH`tsys=$rev`texit=$rc`tsha256=$((Get-FileHash $bin).Hash.ToLowerInvariant())" |
+              Tee-Object -FilePath "evidence/$rev.identity.tsv"
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: primitive-ab-${{ matrix.arch }}
+          path: evidence/*.tsv
+          if-no-files-found: error
+          retention-days: 2
   workflow-identity:
+    if: "!inputs.primitive_ab"
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
