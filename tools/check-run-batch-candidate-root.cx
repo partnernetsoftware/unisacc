@@ -12,6 +12,7 @@
  * --runner swaps in another run-batch.cx (negative control: the pre-fix runner must fail case 1).
  * Prints one PASS/FAIL line per case and RUN_BATCH_CANDIDATE_ROOT checks=N failed=M; rc 0 only if M=0. */
 #pragma unisa use cxlib.toolprep
+#pragma cx use cxlib.harnessenv
 #pragma unisa use sys.fs
 #pragma unisa use sys.env
 #pragma unisa use sys.io
@@ -72,6 +73,11 @@ int main(int argc, char **argv) {
            "int main(int argc, char **argv) { int hc, hi; if (argc < 3) return 2;\n"
            "  hc = reg(argv[1], \"CANDIDATE_MARK\"); hi = reg(argv[1], \"INSTALLED_MARK\");\n"
            "  printf(\"%s\\n\", hc && !hi ? \"PROBE_CANDIDATE\" : hi && !hc ? \"PROBE_INSTALLED\" : \"PROBE_NEITHER\");\n"
+           "  FILE *env = fopen(\"parent-env-names\", \"r\"); char name[256]; int rows = 0, leaks = 0;\n"
+           "  if (!env) return 2;\n"
+           "  while (fgets(name, sizeof name, env)) { size_t n = strlen(name); if (!n || name[n - 1] != '\\n') return 2; name[n - 1] = 0; rows++; leaks += getenv(name) != 0; }\n"
+           "  if (ferror(env) || fclose(env)) return 2;\n"
+           "  printf(\"BATCH_ENV rows=%d leaks=%d control=%s\\n\", rows, leaks, getenv(\"UNISACC_RR_TIME\") ? \"present\" : \"absent\");\n"
            "  return 0; }\n");
     /* strict dev-product-v1 candidate: entry delegates to the installed product */
     pth(entry, dev, "entry"); pth(pkg, dev, "pkg-hdr.bin"); pth(nets, dev, "nets.bin"); pth(launch, dev, "unisacc.com");
@@ -98,12 +104,22 @@ int main(int argc, char **argv) {
            "probe.root\tnegative\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttools/probe.cx\n"
            "probe.cr-inst\tnegative\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttools/probe.cx\n");
     if (sy_setenv("UNISACC_TABLES", tabs, 1) || sy_setenv("UNISACC_BATCH_TIMES", "off", 1)) die("env");
+    pth(q, froot, "parent-env-names");
+    FILE *names = fopen(q, "w");
+    if (!names || sy_setenv("UNISACC_RR_TIME", "0", 1)) die("batch environment controls");
+    unsigned nenv = 0;
+    for (const char *const *name = hb_parent_names(); *name; name++, nenv++)
+        if (sy_setenv(*name, "2140000000", 1) || fprintf(names, "%s\n", *name) < 0) die("harness env fixture");
+    if (!nenv || fclose(names)) die("harness env fixture list");
     char pa[4400], pb[4400], pc[4400], inst[100];
     pth(pa, work, "a"); pth(pb, work, "b"); pth(pc, work, "c");
     if (sy_mkdir(pa, 0700) || sy_mkdir(pb, 0700) || sy_mkdir(pc, 0700)) die("parents");
     /* (3) first: learn the installed identity */
     run_batch(0, pc, "probe-cr-inst");
     ck(out_has("\tid=probe-cr-inst\tstatus=PASS\t"), "candidate-root-without-candidate-is-repo-root");
+    char clean_env[100];
+    ck(!cx_fmt(clean_env,sizeof clean_env,"BATCH_ENV rows=%u leaks=0 control=present\n",nenv) &&
+       out_has(clean_env), "strips-all-harness-rows-preserves-batch-control");
     inst[0] = 0; { char *c = last ? strstr(last, "\tcandidate=") : 0; if (c) { c += 11; int i = 0; while (c[i] && c[i] != '\t' && i < 99) { inst[i] = c[i]; i++; } inst[i] = 0; } }
     run_batch(dev, pa, "probe-cr");
     { char want[200]; int notinst = inst[0] && cx_fmt(want, sizeof want, "\tcandidate=%s\t", inst) == 0 && !out_has(want);
